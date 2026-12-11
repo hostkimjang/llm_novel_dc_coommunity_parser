@@ -22,6 +22,7 @@
 | 후보 재정렬·교정 | [재정렬과 교정](CANDIDATE_RERANKER_SHADOW_20261010_KO.md) · [inference 연결](R4_ACTUAL_BRIDGE_20261010_KO.md) |
 | 커뮤니티 지식 | [읽기 전용 지식 연결](COMMUNITY_KNOWLEDGE_READ_ONLY_20261010_KO.md) |
 | 분석 결과 검토 방법 | [스캔 결과 리뷰 안내](SCAN_RESULT_REVIEW_GUIDE.md) |
+| 차단 화면 솔버 | [solverkit 연결](BROWSER_SEARCH_SOLVER_KO.md) |
 
 ## 문서 작성
 

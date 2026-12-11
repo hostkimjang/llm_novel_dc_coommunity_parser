@@ -16458,3 +16458,12 @@ R4 상태는 **GENERAL_INFERENCE_LOCAL_VERIFIED_BROWSER_AND_ACTUAL_DATA_PENDING*
 - [ ] R6 정규 자동 복구와 native 결과의 화면 연결을 완료한다. 명시 provider와 same-call native guard 재판정·영속 예산은 위 로컬 검증 범위를 따른다. R7 production 적용은 보류한다.
 
 [일반 입력 API·실행 조건](../../out/development_plan_20261010/r4_general_inference_api_KO.md) · [실제80 준비 보고서](../../out/development_plan_20261010/actual80_preparation_v1/report_ko.md)
+
+## 2026-12-11 검색 차단 솔버 키트 접목 (browser-search)
+
+- [x] 접점을 조사했다. 웹 수집·검색 계층(`browser_search` fallback 서비스)에 Google("detected unusual traffic"·captcha 계열)과 Naver("자동입력 방지"·"보안 확인" 계열) 차단 감지·제공자 쿨다운이 이미 있고, 차단 관측 시 복구 수단이 없어 쿨다운(기본 2시간)만큼 검색 구멍이 생긴다는 점을 확인했다.
+- [x] vulnforge 이식 키트를 `src/solverkit`으로 반영하고, `browser_search/solver_bridge.py`가 차단 분기에서 해결 루프를 한 번 시도하도록 연결했다. 마스터 스위치는 `SOLVERKIT_SOLVER_ENABLED`(기본 false)이고, 꺼져 있으면 페이지·프로바이더·장부를 만지지 않으며 `/search` 응답 모양도 그대로다. 행동기(클릭·입력)는 키트 액션 화이트리스트대로 기본 off다.
+- [x] 미접목 지점을 문서에 남겼다. ucd(셀레니움) 경로는 페이지 표면이 달라 제외(어댑터는 향후 확장 지점), 배치 큐 모드는 이 서비스의 요청·응답 성격과 맞물리지 않아 미연결, 세션 재사용·게이트 영속화는 후순위다.
+- [x] 장부는 키트 규약(JSONL: ts_utc·purpose·토큰·latency_s·finish_reason·content_source)을 도입했다. 이 저장소의 `ledger/`는 공개 결정·복구 원장이라 스키마가 달라(VLM 호출 기록과 별도 영역) 디렉터리(`SOLVERKIT_LEDGER_DIR`)를 분리했다.
+- [x] 시험을 추가했다. `tests/test_browser_search_solver_bridge.py` 19건(브라우저·네트워크 없음): 기본 off 무개입, 엔진 허용목록, 페이지 표면 저하, 통과·실패·헬스게이트 에스컬레이션, 정규화 매핑, 장부 행 검증, 서버 배선 소스 검사. 기존 스위트 실행 결과는 워크스페이스 보고서(`works/2026-12-11/report-parser-graft.md`)에 기록했다.
+- [x] 문서를 갱신했다. [차단 화면 솔버](BROWSER_SEARCH_SOLVER_KO.md)(설정표·롤백·확장 지점), 이 체크리스트, [소스 구조](SOURCE_LAYOUT_KO.md), [검색·WARP 운영 안내](../warp_sharding.md)의 브라우저 검색 설정 표.

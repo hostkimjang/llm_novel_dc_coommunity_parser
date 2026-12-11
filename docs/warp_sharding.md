@@ -194,6 +194,8 @@ python expert_main.py tests/inputs/sample.jsonl --parallel 12
 | `BROWSER_SEARCH_PROVIDER_ORDER` | `cloak,naver` | 헤드리스 브라우저 검색 제공자 순서. 기본은 CloakBrowser를 먼저 쓰고 다음에 Naver 검색을 쓴다. `playwright`, `ucd` 같은 Google 직접 제공자를 여러 개 이어 붙이면 CAPTCHA가 날 때 연쇄 재시도가 늘 수 있으므로 기본값을 권장한다. |
 | `BROWSER_SEARCH_GOOGLE_MIN_INTERVAL_SEC` / `BROWSER_SEARCH_GOOGLE_JITTER_SEC` | `45` / `15` | shard별 Google 직접 브라우저 검색의 최소 간격과 무작위 추가 지연(초) |
 | `BROWSER_SEARCH_BLOCK_COOLDOWN_SEC` | `7200` | CAPTCHA나 차단 징후가 보이면 그 shard에서 Google 직접 브라우저 검색을 멈추는 시간(초) |
+| `BROWSER_SEARCH_SOLVER_ENGINES` | `google,naver` | 차단 화면에서 솔버 키트가 개입할 엔진. 마스터 스위치는 `SOLVERKIT_SOLVER_ENABLED`(기본 off)다 — [차단 화면 솔버](devs/BROWSER_SEARCH_SOLVER_KO.md) 참고. |
+| `SOLVERKIT_*`(솔버 키트) | 전부 기본값=off | 차단 화면 챌린지 솔버 설정(프로바이더 엔드포인트·모델·예산·행동기·장부). 기본값에서는 기존 차단 동작과 `/search` 응답 모양이 그대로다. |
 
 ## 운영 명령
 

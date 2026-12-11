@@ -2,6 +2,8 @@
 
 이 문서는 `src/llm_batch`의 모듈 배치와 패키지 책임, 현재 코드에 있는 교차 의존, 코드를 바꿀 때 지킬 규칙을 설명한다. 실행 흐름은 [아키텍처](../ARCHITECTURE.md)를 따른다.
 
+`src/llm_batch` 바깥의 `src/solverkit`은 vulnforge에서 이식한 검색 챌린지 솔버 키트다(자기완결·표준 라이브러리·원본 출처는 `src/solverkit/NOTICE.md`). `llm_batch` 본체는 이 패키지를 모르고, 연결 점은 `browser_search/solver_bridge.py` 한 곳이다 — 갱신·수정 규칙은 [차단 화면 솔버](BROWSER_SEARCH_SOLVER_KO.md)를 따른다.
+
 ## 루트 모듈
 
 `src/llm_batch` 바로 아래에는 다음 모듈이 있다.
