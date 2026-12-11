@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from llm_batch.browser_search import solver_bridge
+
 
 app = FastAPI(title="Browser Search Fallback")
 
@@ -612,7 +614,14 @@ def _parse_playwright_results(page: Any, limit: int) -> List[Dict[str, str]]:
     return _normalize_link_rows(rows, limit, engine="headless_google_playwright")
 
 
-def _perform_search_cloak(query: str, num_results: int) -> Dict[str, Any]:
+def _response_with_solver(response: Dict[str, Any], solver: Dict[str, Any]) -> Dict[str, Any]:
+    """솔버에 개입했을 때만 응답에 요약을 싣는다 — 기본(off)에서는 응답 모양이 그대로다."""
+    if solver.get("attempted"):
+        response["solver"] = solver
+    return response
+
+
+def _perform_search_cloak(query: str, num_results: int, purpose: str = "") -> Dict[str, Any]:
     provider = "cloak"
     if _provider_blocked(provider):
         return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
@@ -659,8 +668,19 @@ def _perform_search_cloak(query: str, num_results: int) -> Dict[str, Any]:
             html = page.content()
             current_url = page.url
             if _is_blocked_html(current_url, html):
-                _mark_google_direct_blocked()
-                return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
+                solver = solver_bridge.try_solve_blocked_page(
+                    page, engine="google", route=provider, query=query, purpose=purpose,
+                    count_results=lambda: len(_parse_playwright_results(page, n)))
+                if not solver.get("cleared"):
+                    _mark_google_direct_blocked()
+                    return _response_with_solver(
+                        {"results": [], "blocked": True, "raw_total": 0, "provider": provider}, solver)
+                results = _parse_playwright_results(page, n)
+                for item in results:
+                    item["engine"] = "headless_google_cloak"
+                return _response_with_solver(
+                    {"results": results, "blocked": False, "raw_total": len(results),
+                     "provider": provider}, solver)
             results = _parse_playwright_results(page, n)
             for item in results:
                 item["engine"] = "headless_google_cloak"
@@ -676,7 +696,7 @@ def _perform_search_cloak(query: str, num_results: int) -> Dict[str, Any]:
         return {"results": [], "blocked": False, "raw_total": 0, "error": str(exc), "provider": provider}
 
 
-def _perform_search_playwright(query: str, num_results: int) -> Dict[str, Any]:
+def _perform_search_playwright(query: str, num_results: int, purpose: str = "") -> Dict[str, Any]:
     provider = "playwright"
     if _provider_blocked(provider):
         return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
@@ -721,8 +741,17 @@ def _perform_search_playwright(query: str, num_results: int) -> Dict[str, Any]:
                 html = page.content()
                 current_url = page.url
                 if _is_blocked_html(current_url, html):
-                    _mark_google_direct_blocked()
-                    return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
+                    solver = solver_bridge.try_solve_blocked_page(
+                        page, engine="google", route=provider, query=query, purpose=purpose,
+                        count_results=lambda: len(_parse_playwright_results(page, n)))
+                    if not solver.get("cleared"):
+                        _mark_google_direct_blocked()
+                        return _response_with_solver(
+                            {"results": [], "blocked": True, "raw_total": 0, "provider": provider}, solver)
+                    results = _parse_playwright_results(page, n)
+                    return _response_with_solver(
+                        {"results": results, "blocked": False, "raw_total": len(results),
+                         "provider": provider}, solver)
                 results = _parse_playwright_results(page, n)
                 return {
                     "results": results,
@@ -765,7 +794,7 @@ def _perform_search_ucd(query: str, num_results: int) -> Dict[str, Any]:
         return {"results": [], "blocked": False, "raw_total": 0, "error": str(exc), "provider": provider}
 
 
-def _perform_search_naver(query: str, num_results: int) -> Dict[str, Any]:
+def _perform_search_naver(query: str, num_results: int, purpose: str = "") -> Dict[str, Any]:
     provider = "naver"
     if _provider_blocked(provider):
         return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
@@ -818,8 +847,17 @@ def _perform_search_naver(query: str, num_results: int) -> Dict[str, Any]:
                     or "nid.naver.com/login" in current_url.lower()
                 )
                 if naver_blocked:
-                    _mark_provider_blocked(provider, cooldown_sec=min(_block_cooldown_sec(), 1800))
-                    return {"results": [], "blocked": True, "raw_total": 0, "provider": provider}
+                    solver = solver_bridge.try_solve_blocked_page(
+                        page, engine="naver", route=provider, query=query, purpose=purpose,
+                        count_results=lambda: len(_parse_naver_results(page, n)))
+                    if not solver.get("cleared"):
+                        _mark_provider_blocked(provider, cooldown_sec=min(_block_cooldown_sec(), 1800))
+                        return _response_with_solver(
+                            {"results": [], "blocked": True, "raw_total": 0, "provider": provider}, solver)
+                    results = _parse_naver_results(page, n)
+                    return _response_with_solver(
+                        {"results": results, "blocked": False, "raw_total": len(results),
+                         "provider": provider}, solver)
                 results = _parse_naver_results(page, n)
                 return {
                     "results": results,
@@ -833,7 +871,7 @@ def _perform_search_naver(query: str, num_results: int) -> Dict[str, Any]:
         return {"results": [], "blocked": False, "raw_total": 0, "error": str(exc), "provider": provider}
 
 
-def _perform_search(query: str, num_results: int) -> Dict[str, Any]:
+def _perform_search(query: str, num_results: int, purpose: str = "") -> Dict[str, Any]:
     if _all_providers_blocked():
         return {"results": [], "blocked": True, "raw_total": 0, "cached": False}
 
@@ -841,13 +879,13 @@ def _perform_search(query: str, num_results: int) -> Dict[str, Any]:
     blocked_providers: List[str] = []
     for provider in PROVIDER_ORDER:
         if provider == "cloak":
-            result = _perform_search_cloak(query, num_results)
+            result = _perform_search_cloak(query, num_results, purpose)
         elif provider == "playwright":
-            result = _perform_search_playwright(query, num_results)
+            result = _perform_search_playwright(query, num_results, purpose)
         elif provider == "ucd":
             result = _perform_search_ucd(query, num_results)
         elif provider == "naver":
-            result = _perform_search_naver(query, num_results)
+            result = _perform_search_naver(query, num_results, purpose)
         else:
             continue
         if result.get("skipped"):
@@ -895,7 +933,7 @@ def search(request: BrowserSearchRequest) -> Dict[str, Any]:
         cached["cached"] = True
         return cached
 
-    result = _perform_search(query, n)
+    result = _perform_search(query, n, purpose=str(request.purpose or ""))
     if not result.get("blocked") and not result.get("error"):
         _cache_put(key, result)
     return result
@@ -914,6 +952,7 @@ def healthz() -> Dict[str, Any]:
         "block_cooldown_sec": _block_cooldown_sec(),
         "cache_size": len(_CACHE),
         "driver_alive": _DRIVER is not None,
+        "solver": solver_bridge.health_snapshot(),
     }
 
 
