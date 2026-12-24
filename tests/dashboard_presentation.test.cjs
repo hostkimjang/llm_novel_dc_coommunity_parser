@@ -635,6 +635,87 @@ test('완료 로그에 기록한 판정 사유는 구역별로 묶고 다음 결
   assert.match(html, /제목 확정 허용/);
 });
 
+// hybrid-m3 워커 로그의 실제 형식을 줄인 합성 자료다.
+const hybridLogLines = [
+  '='.repeat(70), '[W0][3158/9991] Agentic Pipeline 시작', '='.repeat(70), 'Post ID: 42', '제목: 예시', '', '─'.repeat(70),
+  '[19:36:50.959][llm-stream] verifier 토큰 생성 시작...',
+  '[llm_http_admission] {"active": 2, "event": "ACQUIRED", "limit": 2, "queue_ms": 11734.0, "transport_id": "a1"}',
+  '[llm_http_admission] {"event": "RELEASED", "http_ms": 2453.0, "transport_id": "a1"}',
+  '[19:37:06.064][llm-usage] ── verifier ──', '  prompt_tokens: 2992', '  completion_tokens: 107', '  total_tokens: 3099',
+  '  elapsed: 2.58s', '  response_tok/s: 41.45', '  prompt_tok/s: 1159.03',
+  '[mcp_search_admission] {"query": "실패한 <b>마법사</b>", "queue_wait_ms": 0.0, "http_status": 200, "error_type": null, "http_elapsed_ms": 1610.0}',
+  '', '[W0] Result (post_id=42):', '   is_relevant: True', '   title: 실패한 마법사', '   confidence: High', '   reason: 근거 확인', '',
+];
+
+test('hybrid-m3 결과·LLM·검색 줄을 제 종류로 분류하고 원문은 한 줄도 바꾸지 않는다', () => {
+  const records = ui.parseLogs(hybridLogLines);
+  assert.deepEqual(records.flatMap(record => record.lines), hybridLogLines);
+  const find = text => records.find(record => record.lines[0].includes(text));
+  assert.equal(find('Post ID: 42').stage, 'input');
+  for (const text of ['Result (post_id=42)', 'is_relevant:', 'title: 실패한', 'confidence:', 'reason:']) {
+    assert.equal(find(text).stage, 'result', text);
+    assert.equal(find(text).category, 'result', text);
+  }
+  for (const text of ['"ACQUIRED"', '"RELEASED"', 'prompt_tokens:', 'completion_tokens:', 'total_tokens:',
+    'elapsed:', 'response_tok/s:', 'prompt_tok/s:']) assert.equal(find(text).category, 'llm', text);
+  assert.equal(find('mcp_search_admission').category, 'search');
+  // 실제로 실패한 검색 요청은 주의·오류에 남긴다.
+  assert.equal(ui.parseLogs(['[mcp_search_admission] {"query": "x", "http_status": null, "error_type": "ReadTimeout"}'])[0].category, 'warning');
+  const raw = ui.renderLogs(records, { raw: true });
+  assert.equal((raw.match(/class="log-record/g) || []).length, hybridLogLines.length);
+  assert.doesNotMatch(raw, /log-rule|log-admission-raw|LLM 슬롯 확보/);
+  assert.ok(raw.includes('<pre>' + '='.repeat(70) + '</pre>'));
+});
+
+test('정리 보기는 빈 줄을 빼고 구분선을 선으로 바꾸며 요청 기록의 요약과 원문을 함께 보인다', () => {
+  const html = ui.renderLogs(ui.parseLogs(hybridLogLines));
+  assert.equal((html.match(/<hr class="log-rule">/g) || []).length, 3);
+  assert.doesNotMatch(html, /<pre>\s*<\/pre>|={10}|─{10}/);
+  // 첫 구분선만 있는 묶음에는 머리글이 없다.
+  assert.ok(html.startsWith('<hr class="log-rule"><details class="log-stage" open>'));
+  assert.match(html, /LLM 슬롯 확보 · 대기 11\.7초<span class="log-admission-raw">\[llm_http_admission\] \{&quot;active&quot;: 2/);
+  assert.match(html, /LLM 응답 완료 · HTTP 2\.5초<span class="log-admission-raw">/);
+  assert.match(html, /검색 슬롯 확보 · 대기 0\.0초 · HTTP 200 · 응답 1\.6초 · 검색어 실패한 &lt;b&gt;마법사&lt;\/b&gt;</);
+  assert.doesNotMatch(html, /<b>마법사/);
+  // 읽을 수 없는 JSON과 모르는 이벤트는 요약 없이 원문만 안전하게 표시한다.
+  for (const line of ['[llm_http_admission] {"event": <img src=x>}', '[llm_http_admission] {"event": "FUTURE"}', '[mcp_search_admission] 끊김']) {
+    const shown = ui.renderLogs(ui.parseLogs([line]), { grouped: false });
+    assert.doesNotMatch(shown, /log-admission-raw|<img/, line);
+    assert.ok(shown.includes('<pre>' + line.replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;') + '</pre>'), line);
+  }
+  assert.match(ui.renderLogs(ui.parseLogs(['', ' '])), /조건에 맞는 로그가 없습니다/);
+});
+
+test('닫는 줄이 빠진 JSON은 뒤에 오는 결과·요청 기록·구분선을 삼키지 않는다', () => {
+  // 서버의 로그 간격 제한으로 JSON의 중간이나 닫는 괄호가 빠진 메모리 로그다.
+  const tail = ['[mcp_search_admission] {"query": "x", "queue_wait_ms": 0.0, "http_status": 200}', '='.repeat(70),
+    '[llm_http_admission] {"event": "RELEASED", "http_ms": 2531.0}', '  prompt_tokens: 2917', '[W0] Result (post_id=42):',
+    '[W0][7/9991] Agentic Pipeline 시작', 'Post ID: 43'];
+  for (const broken of [['{'], ['{', '  "role": "닫히지 않은 문자열']]) for (const next of tail) {
+    const lines = [...broken, next, ...tail];
+    const records = ui.parseLogs(lines);
+    assert.deepEqual(records.flatMap(record => record.lines), lines);
+    assert.deepEqual(records[0].lines, broken, next);
+    assert.deepEqual(records.slice(-7).map(record => record.category), ['search', 'stage', 'llm', 'llm', 'result', 'stage', 'stage']);
+    const card = ui.renderWorkerLogTail(lines);
+    assert.doesNotMatch(card, /={10}/);
+    assert.match(card, /LLM 응답 완료 · HTTP 2\.5초/);
+  }
+  // 정상 JSON의 문자열 값에 같은 문구가 있어도 한 기록으로 유지한다.
+  const whole = ['{', '  "a": "Result (post_id=42):",', '  "prompt_tokens": 3,', '  "b": "=========="', '}'];
+  assert.equal(ui.parseLogs(whole).length, 1);
+  assert.equal(ui.parseLogs(whole)[0].category, 'json');
+});
+
+test('작업자 카드는 빈 줄과 구분선을 먼저 빼고 정해진 기록 수를 실제 내용으로 채운다', () => {
+  const lines = Array.from({ length: 30 }, (_, i) => [`[W0] 기록 ${i}`, '', '='.repeat(70)]).flat();
+  const html = ui.renderWorkerLogTail(lines, { tailLines: 90, maxRecords: 20 });
+  assert.deepEqual([...html.matchAll(/<pre>기록 (\d+)<\/pre>/g)].map(match => Number(match[1])), Array.from({ length: 20 }, (_, i) => i + 10));
+  assert.equal((html.match(/class="log-record/g) || []).length, 20);
+  assert.doesNotMatch(html, /log-rule/);
+  assert.match(ui.renderWorkerLogTail(['', '='.repeat(70)]), /아직 로그가 없습니다/);
+});
+
 test('로그는 긴 기록·JSON 응답·긴 판정 사유를 접지 않고 처음부터 펼쳐 보인다', () => {
   const longText = '가'.repeat(1200);
   const lines = [
@@ -1157,6 +1238,8 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
       assert.ok(body.includes(text), mode + ': ' + text);
     }
   }
+  // 제목이 두 줄을 넘어 잘려도 마우스를 올리면 전체를 읽을 수 있다.
+  assert.equal(get('modal-title').title, '#42 — 제목');
   assert.match(get('modal-body').innerHTML, /openHistoryRunLog/);
   assert.doesNotMatch(get('modal-body').innerHTML, /onclick="openPostLog/);
   assert.equal(context.modalHistoryRunKey, 'opaque-run');
@@ -1550,6 +1633,133 @@ test('이력 로그는 post ID 캐시와 현재 실행 로그를 사용하지 �
   assert.equal(context._logExport.run_id, 'past-run');
   assert.equal(get('log-json-copy').disabled, false);
   assert.match(get('log-modal-title').textContent, /선택 실행 로그/);
+});
+
+// 실제 로그 창 코드를 실행하고, 요청마다 응답 시점을 테스트가 정한다.
+function postLogView(cache = {}) {
+  const elements = new Map(), requests = [], saved = [];
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', style: {}, dataset: {},
+      querySelector: () => get(id + '-option') });
+    return elements.get(id);
+  };
+  const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const context = vm.createContext({
+    document: { getElementById: get, body: { style: {} }, querySelectorAll: () => [] }, DashboardPresentation: ui,
+    clearTimeout() {}, _logSearchTimer: null, _logRequestId: 0, _logRawLines: [], _logParsedSource: null, _logRecords: [],
+    _logFilter: 'all', _logPage: 0, _logExport: null, LOG_PAGE_SIZE: 200, encodeURIComponent, lastKnownStatus: { run_id: 'live' },
+    _cacheGetPostLog: id => cache[id] || null, _cacheSavePostLog: (id, payload) => saved.push([id, payload.source, payload.line_count]),
+    escHtml: value => String(value),
+    fetch: url => new Promise((resolve, reject) => requests.push({ url, reject,
+      reply: (status, body) => resolve({ ok: status < 400, status, headers: { get: () => 'application/json' }, json: async () => body, text: async () => '' }) })),
+  });
+  vm.runInContext(html.slice(html.indexOf('function setLogExport('), html.indexOf('function dkv(')), context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  // sourceEl은 textContent와 innerHTML 중 마지막에 쓴 값이 화면에 남는다.
+  const source = get('log-modal-source');
+  let notice = '';
+  for (const key of ['textContent', 'innerHTML']) Object.defineProperty(source, key, { get: () => notice, set: value => { notice = value; } });
+  return { context, get, requests, saved, settle, notice: () => notice, body: () => get('log-modal-body').innerHTML,
+    open: async (id, ...args) => { context.openPostLog(id, ...args); await settle(); },
+    reply: async (index, status, body) => { requests[index].reply(status, body); await settle(); } };
+}
+const memoryLog = id => ({ post_id: id, source: 'memory', lines: [`[W0] ${id} 메모리 하나`, `[llm-usage] ${id} 메모리 둘`] });
+const fileLog = (id, count = 5) => ({ post_id: id, source: 'expert_run_20261224_180524_454217_W0.log',
+  lines: Array.from({ length: count }, (_, i) => `[llm-usage] ${id} 파일 ${i}`) });
+
+test('메모리 로그를 먼저 보인 뒤 더 긴 파일 로그로 교체하고 검색어와 필터를 유지한다', async () => {
+  const view = postLogView();
+  await view.open(7);
+  await view.reply(0, 200, memoryLog(7));
+  assert.deepEqual(view.requests.map(request => request.url), ['/api/post_log/7', '/api/post_log/7?source=file']);
+  assert.match(view.body(), /7 메모리 하나/);
+  assert.match(view.notice(), /메모리 로그 2줄 · 일부 구간 · 로그 파일 확인 중/);
+  view.context._logFilter = 'llm';
+  view.get('log-search').value = '파일 3';
+  await view.reply(1, 200, fileLog(7));
+  assert.equal(view.context._logRawLines.length, 5);
+  assert.equal(view.context._logExport.source, 'expert_run_20261224_180524_454217_W0.log');
+  assert.equal(view.context._logExport.run_id, '20261224_180524_454217');
+  assert.match(view.notice(), /파일 로그 · expert_run_20261224_180524_454217_W0\.log/);
+  assert.equal(view.context._logFilter, 'llm');
+  assert.equal(view.get('log-search').value, '파일 3');
+  assert.equal(view.get('log-modal-count').textContent, '1 / 5줄');
+  assert.deepEqual(view.saved.at(-1), [7, 'expert_run_20261224_180524_454217_W0.log', 5]);
+  // 파일 로그가 더 길지 않으면 보던 줄을 바꾸지 않는다.
+  const same = postLogView();
+  await same.open(7);
+  await same.reply(0, 200, memoryLog(7));
+  await same.reply(1, 200, fileLog(7, 2));
+  assert.match(same.body(), /7 메모리 하나/);
+  assert.match(same.notice(), /로그 파일\(2줄\)에 추가 기록 없음/);
+});
+
+test('파일 로그 조회가 실패하면 보던 줄을 유지하고 실제 상태와 다시 확인을 보인다', async () => {
+  for (const [status, expected] of [[404, 'HTTP 404'], [500, 'HTTP 500'], [0, '서버 연결 실패']]) {
+    const view = postLogView({ 7: memoryLog(7) });
+    await view.open(7);
+    await view.reply(0, 200, memoryLog(7));
+    view.context._logFilter = 'llm';
+    view.get('log-search').value = '둘';
+    vm.runInContext('renderLogLines()', view.context);
+    const shown = view.body();
+    if (status) await view.reply(1, status, { post_id: 7, source: null, lines: [] });
+    else { view.requests[1].reject(new TypeError('Failed to fetch')); await view.settle(); }
+    assert.equal(view.body(), shown);
+    assert.ok(view.notice().includes(`메모리 로그 2줄 · 일부 구간 · 로그 파일 조회 실패 (${expected})`), view.notice());
+    assert.match(view.notice(), /onclick="openPostLog\(7, true\)">다시 확인<\/button>/);
+    assert.doesNotMatch(view.notice(), /캐시/);
+    // 다시 확인은 파일만 조회하며 결과가 올 때까지 화면·검색어·필터를 그대로 둔다.
+    await view.open(7, true);
+    assert.equal(view.requests.at(-1).url, '/api/post_log/7?source=file');
+    assert.equal(view.requests.length, 3);
+    assert.equal(view.body(), shown);
+    assert.equal(view.get('log-search').value, '둘');
+    await view.reply(2, 200, fileLog(7));
+    assert.equal(view.context._logRawLines.length, 5);
+    assert.equal(view.context._logFilter, 'llm');
+  }
+  // 서버에 로그가 전혀 없을 때만 브라우저 캐시를 쓰고 그 이유를 함께 적는다.
+  const cached = postLogView({ 7: memoryLog(7) });
+  await cached.open(7);
+  await cached.reply(0, 404, { post_id: 7, source: null, lines: [] });
+  assert.equal(cached.notice(), '(캐시: memory) · 서버 로그 조회 실패 · HTTP 404');
+  assert.equal(cached.requests.length, 1);
+});
+
+test('늦게 도착한 이전 게시글의 파일 로그는 새 게시글이나 닫은 창에 반영하지 않는다', async () => {
+  for (const status of [200, 404]) {
+    const view = postLogView();
+    await view.open(7);
+    await view.reply(0, 200, memoryLog(7));
+    await view.open(8);
+    await view.reply(2, 200, memoryLog(8));
+    const before = [view.body(), view.notice(), view.saved.length];
+    await view.reply(1, status, status === 200 ? fileLog(7) : { lines: [] });
+    assert.deepEqual([view.body(), view.notice(), view.saved.length], before);
+    assert.equal(view.context._logExport.post_id, 8);
+    await view.reply(3, 200, fileLog(8, 6));
+    assert.match(view.body(), /8 파일 5/);
+    assert.equal(view.context._logRawLines.length, 6);
+  }
+  const closed = postLogView();
+  await closed.open(7);
+  await closed.reply(0, 200, memoryLog(7));
+  vm.runInContext('closeLogModal()', closed.context);
+  await closed.reply(1, 200, fileLog(7));
+  assert.equal(closed.context._logRawLines.length, 0);
+  assert.equal(closed.context._logExport, null);
+  assert.equal(closed.saved.length, 1);
+});
+
+test('표의 고정 열 비율은 합계 100%를 넘지 않는다', () => {
+  const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const groups = [...html.matchAll(/<colgroup>([\s\S]*?)<\/colgroup>/g)];
+  assert.equal(groups.length, 3);
+  for (const [, columns] of groups) {
+    const total = [...columns.matchAll(/w-\[(\d+)%\]/g)].reduce((sum, match) => sum + Number(match[1]), 0);
+    assert.ok(total > 0 && total <= 100, String(total));
+  }
 });
 
 test('JSON 복사와 다운로드가 같은 로그를 쓰며 새 로그를 불러오면 이전 로그 공유를 막는다', async () => {

@@ -14,6 +14,8 @@ import os
 import re
 import socket
 import threading
+from collections import deque
+from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,7 +25,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .event_bus import monitor
-from .run_index import RunIndex, bound_manifest, bound_manifest_rows, direct_path, inside, official_result, row_meta
+from .run_index import (
+    RESULT_LIMIT, RunIndex, _row_bindings, bound_manifest, bound_manifest_rows,
+    direct_path, inside, official_result, row_meta,
+)
 from .recovery_view import bind_recovery_view_row, read_recovery_view
 from .recovery_provider_view import bind_recovery_provider_view_row, read_recovery_provider_view
 from .recovery_native_view import bind_recovery_native_view_row, read_recovery_native_view
@@ -173,6 +178,7 @@ def api_ingest(request: Request, payload: Dict[str, Any] = Body(...)):
             elif kind == "status_snapshot":
                 if monitor.load_status_snapshot(item.get("data") or {}) is not False:
                     accepted += 1
+                    _schedule_checkpoint_restore(monitor)
         except Exception:
             continue
 
@@ -242,27 +248,40 @@ async def api_results(
 ):
     """현재 실행의 게시글별 결과 요약 (페이지 단위 + 검색/필터)"""
     return JSONResponse(
-        _build_live_results_payload(offset=offset, limit=limit, order=order, q=q, relevance=relevance)
+        await asyncio.to_thread(_build_live_results_payload, offset=offset, limit=limit,
+                                order=order, q=q, relevance=relevance)
     )
 
 
 @app.get("/api/results/{post_id}")
 async def api_result_detail(post_id: int):
     """현재 실행 결과에서 특정 post_id의 상세 정보를 반환"""
+    status = monitor.get_status()
     summary = monitor.get_result_summary(post_id)
-
-    for path in _candidate_result_paths():
+    output, _ = _current_output_binding(status)
+    checkpoint_tried = False
+    for path in _candidate_result_paths(status):
         if not path.exists():
             continue
         try:
+            if path == output and not official_result(path) and path.stat().st_size > RESULT_LIMIT:
+                checkpoint_tried = True
+                detail = await asyncio.to_thread(_checkpoint_detail, status, output, post_id, summary)
+                if detail is not None and _binding_key(status) == _binding_key(monitor.get_status()):
+                    return JSONResponse(detail)
+                continue
             item = await asyncio.to_thread(_find_post_in_result_file, path, post_id)
         except (OSError, ValueError, RecursionError):
             return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
         if item is not None:
-            output, _ = _current_output_binding()
             return JSONResponse(await asyncio.to_thread(_to_live_detail, item, summary=summary, output_path=output or path))
 
-    if summary:
+    if output and not official_result(output) and not checkpoint_tried:
+        detail = await asyncio.to_thread(_checkpoint_detail, status, output, post_id, summary)
+        if detail is not None and _binding_key(status) == _binding_key(monitor.get_status()):
+            return JSONResponse(detail)
+
+    if summary and _binding_key(status) == _binding_key(monitor.get_status()):
         return JSONResponse(summary)
     return JSONResponse({"error": "not found"}, status_code=404)
 
@@ -377,14 +396,14 @@ def _is_final_result_file(path_or_name: Any) -> bool:
     return bool(_FINAL_RESULT_RE.fullmatch(name))
 
 
-def _current_output_binding() -> tuple[Optional[Path], bool]:
+def _current_output_binding(status=None) -> tuple[Optional[Path], bool]:
     """저장소 안의 현재 결과 경로와 조회 범위 지정 여부를 반환한다.
 
     현재 결과 경로가 지정됐다면 최종 JSON이 없어도 해당 경로만 사용한다.
     경로를 신뢰할 수 없을 때는 (None, True)를 반환해 다른 실행의 결과를 읽지 않게 한다.
     """
 
-    status = monitor.get_status()
+    status = monitor.get_status() if status is None else status
     output_name = str(status.get("output_file") or "").strip()
     if not output_name:
         return None, False
@@ -398,10 +417,10 @@ def _current_output_binding() -> tuple[Optional[Path], bool]:
     return output_path, True
 
 
-def _run_id_from_current_output(output_path: Path) -> Optional[str]:
+def _run_id_from_current_output(output_path: Path, binding=None) -> Optional[str]:
     """과거 실행의 시각을 가져오지 않고 현재 실행의 정확한 ID를 찾는다."""
     match = _FINAL_RESULT_RE.fullmatch(output_path.name)
-    binding = bound_manifest(output_path, _OUT_DIR)
+    binding = binding or bound_manifest(output_path, _OUT_DIR)
     if binding["binding_status"] == "MISMATCH":
         return None
     run_id = binding["summary"].get("run_id") or (match.group(1) if match else "")
@@ -421,6 +440,218 @@ def _run_id_from_current_output(output_path: Path) -> Optional[str]:
     return run_id
 
 
+def _binding_key(status):
+    return status.get("output_file"), status.get("run_id"), status.get("publication_scope_id")
+
+
+def _log_run_id(output: Path, status, binding) -> Optional[str]:
+    """작은 결과와 공식 결과는 기존 행 검증을 그대로 거친다."""
+    _, live_run, scope = _binding_key(status)
+    meta = binding["summary"]
+    if binding["binding_status"] == "MISMATCH" or (scope and meta.get("publication_scope_id") != scope):
+        return None
+    if output.is_file() and not official_result(output) and output.stat().st_size > RESULT_LIMIT:
+        if (binding.get("artifact_kind") == "RESULT" and isinstance(live_run, str)
+                and _FULL_RUN_ID_RE.fullmatch(live_run) and meta.get("run_id") == live_run
+                and isinstance(meta.get("publication_scope_id"), str) and meta["publication_scope_id"]):
+            return live_run
+        return None
+    run_id = _run_id_from_current_output(output, binding)
+    return run_id if not live_run or live_run == run_id else None
+
+
+class _AppendIndex:
+    """파일 핸들을 보관하지 않고 완결된 줄의 다음 바이트부터 갱신한다."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stamp = None
+        self.offset = 0
+        self.entries = {}
+
+    def reset(self):
+        self.entries.clear()
+        self.offset = 0
+
+    def update(self, stream):
+        st = os.fstat(stream.fileno())
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        if stamp == self.stamp:
+            return st.st_size
+        if self.stamp and (stamp[:2] != self.stamp[:2] or st.st_size <= self.stamp[3]):
+            self.reset()
+        stream.seek(self.offset)
+        while self.offset < st.st_size:
+            raw = stream.readline(st.st_size - self.offset)
+            if not raw.endswith(b"\n"):
+                break
+            self.accept(raw)
+            self.offset += len(raw)
+        self.stamp = stamp
+        return st.st_size
+
+
+def _worker_number(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+class _CheckpointIndex(_AppendIndex):
+    def __init__(self, path, run_id, scope):
+        super().__init__()
+        self.path, self.run_id, self.scope = path, run_id, scope
+
+    def parse(self, raw):
+        try:
+            row = json.loads(raw)
+            if row["status"] != "completed":
+                return None
+            item, commit, pid = row["result"], row["publication_commit"], row["post_id"]
+            meta = item["run_meta"]
+            if (type(pid) is not int or type(item["post_id"]) is not int or type(commit["post_id"]) is not int
+                    or item["post_id"] != pid or commit["post_id"] != pid
+                    or meta["run_id"] != self.run_id or commit["attempt_run_id"] != self.run_id
+                    or commit["publication_scope_id"] != self.scope
+                    or meta.get("publication_scope_id", self.scope) != self.scope
+                    or row.get("run_id", self.run_id) != self.run_id
+                    or row.get("publication_scope_id", self.scope) != self.scope
+                    or _row_bindings(meta, "run_id") != {self.run_id}
+                    or _row_bindings(meta, "publication_scope_id") - {self.scope}
+                    or row.get("global_idx") != commit.get("input_index")):
+                return None
+            worker = _worker_number(meta.get("worker_id"))
+            if (("worker_id" in row and row["worker_id"] != worker)
+                    or ("worker_id" in commit and commit["worker_id"] != worker)
+                    or ("worker_id" in meta and worker is None)):
+                return None
+            return item, worker
+        except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+            return None
+
+    def accept(self, raw):
+        parsed = self.parse(raw)
+        if not parsed:
+            return
+        item, worker = parsed
+        try:
+            summary = _to_history_summary(item)
+            summary["worker_id"] = worker
+            identity = (item.get("analysis_result") or {}).get("identity") or {}
+            for key in ("identity_state", "is_novel_related", "is_resolved_work_discussion",
+                        "title_resolution_state", "title_resolution_allowed", "primary_subject_type",
+                        "primary_subject_text", "reason"):
+                summary[key] = identity.get(key)
+        except (TypeError, AttributeError):
+            return
+        self.entries[item["post_id"]] = self.offset, len(raw), summary
+
+    def cached_worker(self, post_id):
+        # 로그 한 건 때문에 체크포인트 전체를 스캔하거나 복구 스레드를 기다리지 않는다.
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            entry = self.entries.get(post_id)
+            if self.stamp and entry:
+                st = self.path.stat()
+                if ((st.st_dev, st.st_ino) == self.stamp[:2]
+                        and (st.st_size > self.stamp[3] or (st.st_mtime_ns, st.st_size) == self.stamp[2:])):
+                    return entry[2]["worker_id"]
+        finally:
+            self.lock.release()
+
+    def lookup(self, post_id=None):
+        with self.lock, self.path.open("rb") as stream:
+            self.update(stream)
+            if post_id is None:
+                return [entry[2] for entry in self.entries.values()]
+            entry = self.entries.get(post_id)
+            if entry is None:
+                return None
+            offset, size, _ = entry
+            stream.seek(offset)
+            parsed = self.parse(stream.read(size))
+            if parsed and parsed[0]["post_id"] == post_id:
+                return parsed
+
+
+@lru_cache(maxsize=2)
+def _checkpoint_index(path, run_id, scope):
+    return _CheckpointIndex(path, run_id, scope)
+
+
+def _bound_checkpoint(output, status, binding, run_id):
+    _, live_run, scope = _binding_key(status)
+    if (not run_id or live_run != run_id or not isinstance(scope, str) or not scope
+            or official_result(output) or binding.get("artifact_kind") != "RESULT"
+            or binding["summary"].get("publication_scope_id") != scope
+            or binding["summary"].get("run_id") != run_id):
+        return None
+    path = direct_path(output.with_name(output.stem + "_checkpoint.jsonl"), _OUT_DIR)
+    if path and path.is_file():
+        return _checkpoint_index(path, run_id, scope)
+
+
+def _current_checkpoint(output, status):
+    if not status.get("run_id") or not status.get("publication_scope_id"):
+        return None
+    binding = bound_manifest(output, _OUT_DIR)
+    index = _bound_checkpoint(output, status, binding, status["run_id"])
+    if index and _log_run_id(output, status, binding) == status["run_id"]:
+        return index
+
+
+def _checkpoint_detail(status, output, post_id, summary):
+    try:
+        index = _current_checkpoint(output, status)
+        parsed = index and index.lookup(post_id)
+        if parsed:
+            item, worker = parsed
+            detail = _to_live_detail(item, summary=summary, output_path=output)
+            manifest = detail["run_manifest"]
+            if (manifest["binding_status"] in ("BOUND", "PARTIAL")
+                    and _binding_key(manifest["summary"])[1:] == _binding_key(status)[1:]):
+                detail["worker_id"] = worker
+                return detail
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+_restore_lock = threading.Lock()
+_restoring = set()
+
+
+def _schedule_checkpoint_restore(state):
+    status = state.get_status()
+    if (not all(isinstance(v, str) and v for v in _binding_key(status))
+            or status["done_count"] <= state.get_results(limit=0)["total"]):
+        return
+    key = _binding_key(status)
+
+    def restore():
+        try:
+            output, _ = _current_output_binding(status)
+            if not output or official_result(output):
+                return
+            index = _current_checkpoint(output, status)
+            if index:
+                summaries = index.lookup()
+                if _binding_key(bound_manifest(output, _OUT_DIR)["summary"])[1:] == key[1:]:
+                    state.restore_completed(key, summaries)
+        except (OSError, ValueError, RecursionError):
+            # 파일 교체 중이면 다음 스냅샷에서 재시도한다.
+            return
+        finally:
+            with _restore_lock:
+                _restoring.discard(key)
+
+    with _restore_lock:
+        if key in _restoring:
+            return
+        _restoring.add(key)
+    thread = threading.Thread(target=restore, name="dashboard-checkpoint", daemon=True)
+    thread.start()
+    return thread
+
+
 def _recent_final_result_paths() -> List[Path]:
     if not _OUT_DIR.exists():
         return []
@@ -431,9 +662,9 @@ def _recent_final_result_paths() -> List[Path]:
     ]
 
 
-def _candidate_result_paths() -> List[Path]:
+def _candidate_result_paths(status=None) -> List[Path]:
     candidate_paths: List[Path] = []
-    output_path, current_scope_declared = _current_output_binding()
+    output_path, current_scope_declared = _current_output_binding(status)
     if current_scope_declared:
         if output_path is None:
             return []
@@ -833,190 +1064,172 @@ async def api_log_detail(filename: str, tail: int = Query(300, ge=1, le=5000)):
 # ─── 게시글별 로그 추출 ────────────────────────────────────
 
 
+_POST_HEADER = re.compile(r"(?:^|[\]\s]|📌\s*)Post ID:\s*([0-9]+)\s*$")
+_PIPELINE_HEADER = re.compile(r"\[W\d+\]\[\d+/\d+\]\s+Agentic Pipeline 시작\s*$")
+_SEPARATOR = re.compile(r"={10,}")
+
+
+class _LogIndex(_AppendIndex):
+    def __init__(self):
+        super().__init__()
+        self.previous = deque(maxlen=3)
+        self.current = None
+        self.hybrid = False
+
+    def reset(self):
+        super().reset()
+        self.previous.clear()
+        self.current = None
+        self.hybrid = False
+
+    def header(self, text):
+        if "Post ID:" not in text:
+            return None
+        match = _POST_HEADER.search(text)
+        if not match:
+            return None
+        start = self.offset
+        if self.previous and self.previous[-1][1] == "separator":
+            start = self.previous[-1][0]
+            if (len(self.previous) == 3 and self.previous[0][1] == "separator"
+                    and self.previous[1][1] == "pipeline"):
+                return match[1], self.previous[0][0], True
+        elif match.start() and "📌" not in text and not text.startswith("["):
+            return None
+        # hybrid-m3 본문에 인용된 단독 Post ID는 다음 글의 경계가 아니다.
+        if not self.hybrid:
+            return match[1], start, False
+
+    def accept(self, raw):
+        text = raw.decode("utf-8-sig", errors="replace").strip()
+        header = self.header(text)
+        if header:
+            pid, start, self.hybrid = header
+            if self.current:
+                self.entries[self.current] = self.entries[self.current][0], start
+            self.current = pid
+            self.entries[pid] = start, None
+        kind = None
+        if _SEPARATOR.fullmatch(text):
+            kind = "separator"
+        elif _PIPELINE_HEADER.search(text):
+            kind = "pipeline"
+        self.previous.append((self.offset, kind))
+
+    def read(self, stream, post_id):
+        size = self.update(stream)
+        pid = str(post_id)
+        bounds = self.entries.get(pid)
+        # 개행 없는 마지막 헤더는 다음 append에서 숫자가 더 붙을 수 있다.
+        if size > self.offset:
+            stream.seek(self.offset)
+            header = self.header(stream.read(size - self.offset).decode("utf-8-sig", errors="replace").strip())
+            if header and header[0] == pid:
+                bounds = header[1], None
+            elif header and self.current == pid:
+                bounds = bounds[0], header[1]
+        if not bounds:
+            return None
+        start, end = bounds
+        stream.seek(start)
+        lines = stream.read((end or size) - start).decode("utf-8-sig", errors="replace").splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return lines
+
+
+@lru_cache(maxsize=64)
+def _log_index(filepath):
+    return _LogIndex()
+
+
 def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[str]]:
-    """로그 파일에서 지정한 게시글의 처리 구간을 추출한다.
-    시작 배너부터 완료 메시지 뒤의 토큰 요약과 구분선까지 포함한다.
-    """
-    filepath = inside(filepath, _LOG_DIR)
+    filepath = direct_path(filepath, _LOG_DIR)
     if filepath is None:
         return None
     try:
-        # 대용량 통합 로그를 한꺼번에 읽으면 파일 크기의 2~3배까지 메모리를 쓸 수 있다.
-        # 워커 로그부터 찾고 DASHBOARD_POST_LOG_MAX_FILE_MB를 초과한 파일은 건너뛴다.
-        try:
-            max_mb = float(os.environ.get("DASHBOARD_POST_LOG_MAX_FILE_MB", "200"))
-        except Exception:
-            max_mb = 200.0
-        if max_mb > 0 and filepath.stat().st_size > max_mb * 1024 * 1024:
-            return None
-        text = filepath.read_text(encoding="utf-8-sig")
-    except Exception:
+        max_mb = float(os.environ.get("DASHBOARD_POST_LOG_MAX_FILE_MB", "200"))
+    except ValueError:
+        max_mb = 200.0
+    index = _log_index(filepath)
+    try:
+        with index.lock, filepath.open("rb") as stream:
+            if max_mb > 0 and os.fstat(stream.fileno()).st_size > max_mb * 1024 * 1024:
+                return None
+            return index.read(stream, post_id)
+    except OSError:
         return None
 
-    lines = text.splitlines()
-    total = len(lines)
 
-    # 과거 로그에는 게시글 번호와 완료 문구 앞에 기호가 붙고, 새 로그에는 시각·워커 접두사가 붙을 수 있다.
-    post_id_header_re = re.compile(r"(?:^|[\]\s]|\U0001f4cc\s*)Post ID:\s*(\d+)\s*$")
+def _log_complete(lines, post_id):
+    result_seen = False
+    for line in lines:
+        if f"[OK] Post {post_id} 완료" in line or f"✅ Post {post_id} 완료" in line:
+            return True
+        if f"Result (post_id={post_id}):" in line:
+            result_seen = True
+        if result_seen and line.lstrip().startswith("reason:"):
+            return True
+    return False
 
-    def header_id(line: str) -> str:
-        match = post_id_header_re.search(line)
-        if match:
-            return match.group(1)
-        if "\U0001f4cc Post ID: " in line:
-            return line.partition("Post ID: ")[2].strip()
-        return ""
 
-    post_id_str = str(post_id)
-    marker_end = f"Post {post_id_str} 완료"
-
-    start_idx = None
-    for i, line in enumerate(lines):
-        if header_id(line) == post_id_str:
-            # 배너 시작(===…) 줄로 역추적 (최대 5줄)
-            banner_start = i
-            for back in range(1, 6):
-                if i - back >= 0 and lines[i - back].strip().startswith("=" * 10):
-                    banner_start = i - back
-                    break
-            start_idx = banner_start
-            break
-
-    if start_idx is None:
-        return None
-
-    # 완료 메시지 뒤의 구분선까지 찾는다.
-    end_idx = total  # 기본값: 파일 끝
-    found_end_marker = False
-    for i in range(start_idx + 1, total):
-        if f"[OK] {marker_end}" in lines[i] or f"\u2705 {marker_end}" in lines[i]:
-            found_end_marker = True
-            # 완료 마커 이후 추가 줄 포함 (토큰 요약, 구분선 등)
-            end_idx = i + 1
-            for j in range(i + 1, min(i + 80, total)):
-                end_idx = j + 1
-                # 다음 게시글 배너 시작이면 중단
-                if header_id(lines[j]) not in ("", post_id_str):
-                    end_idx = j  # 다음 게시글 배너 전까지
-                    break
-                if lines[j].strip().startswith("=" * 10):
-                    # 다음 게시글의 배너는 포함하지 않는다.
-                    if j + 1 < total and "Agentic Pipeline 시작" in lines[j + 1]:
-                        end_idx = j
-                        break
-            break
-
-    if not found_end_marker:
-        # 완료 마커를 못 찾은 경우 — 다음 게시글 시작 전까지
-        for i in range(start_idx + 5, total):
-            if header_id(lines[i]) not in ("", post_id_str):
-                end_idx = i
-                for back in range(1, 6):
-                    if i - back > start_idx and lines[i - back].strip().startswith("=" * 10):
-                        end_idx = i - back
-                        break
-                break
-
-    return lines[start_idx:end_idx]
+def _post_log_files(status, post_id, active, summary):
+    output, _ = _current_output_binding(status)
+    if not output:
+        return
+    binding = bound_manifest(output, _OUT_DIR)
+    run_id = _log_run_id(output, status, binding)
+    if not run_id:
+        return
+    worker = _worker_number((active or summary or {}).get("worker_id"))
+    if worker is None:
+        checkpoint = _bound_checkpoint(output, status, binding, run_id)
+        if checkpoint:
+            worker = checkpoint.cached_worker(post_id)
+    prefix = f"expert_run_{run_id}"
+    preferred = _LOG_DIR / f"{prefix}_W{worker}.log" if worker is not None else None
+    if preferred:
+        yield preferred
+    # 로그 디렉터리에 과거 실행이 많아도 현재 워커를 먼저 직접 조회한다.
+    parallel = binding["summary"].get("effective_parallel") or status.get("parallel_count")
+    tried = {preferred}
+    if type(parallel) is int and 1 < parallel <= 128:
+        for number in range(parallel):
+            path = _LOG_DIR / f"{prefix}_W{number}.log"
+            if path not in tried:
+                tried.add(path)
+                yield path
+    for path in sorted(_LOG_DIR.glob(f"{prefix}_W*.log")):
+        if path not in tried and re.fullmatch(rf"{prefix}_W[0-9]+\.log", path.name):
+            yield path
+    if (status.get("parallel_count") or 1) == 1 and (parallel or 1) == 1:
+        yield _LOG_DIR / f"{prefix}.log"
 
 
 @app.get("/api/post_log/{post_id}")
 def api_post_log(post_id: int, source: str = Query("auto", pattern="^(auto|file)$")):
-    """지정한 게시글의 처리 로그를 반환한다.
-
-    대용량 로그 파일을 읽는 동안에도 SSE와 상태 API가 응답해야 한다.
-    동기 함수로 선언하면 FastAPI가 스레드 풀에서 실행하므로 uvicorn 이벤트 루프를 막지 않는다.
-
-    검색 순서:
-    1. 현재 실행 중인 배치의 로그 (인메모리) — source=file이면 건너뜀
-    2. 워커별 로그 파일 (가장 최근 것부터)
-    3. 통합 로그 파일 (가장 최근 것부터)
-
-    인메모리 로그는 post_start 이후 워커 라인만 수집되어 시작 배너 등
-    앞부분이 빠질 수 있다. 전체 구간이 필요하면 source=file로 호출하면
-    로그 파일에서 배너~완료 요약까지 추출해 반환한다.
-    """
+    """같은 실행의 워커 원문을 우선하고, auto에서만 메모리 일부를 보완한다."""
+    status = monitor.get_status()
+    active = (status.get("active_posts") or {}).get(str(post_id))
+    summary = monitor.get_result_summary(post_id)
+    memory = monitor.get_post_logs(post_id) if source != "file" else []
     try:
-        # 1) 인메모리 (현재 실행 중인 배치)
-        if source != "file":
-            in_memory = monitor.get_post_logs(post_id)
-            if in_memory:
-                return JSONResponse({
-                    "post_id": post_id,
-                    "source": "memory",
-                    "lines": in_memory,
-                })
-
-        output_path, current_scope_declared = _current_output_binding()
-        current_run_id = (
-            _run_id_from_current_output(output_path)
-            if output_path is not None
-            else None
-        )
-
-        # 2) 워커별 로그 파일 탐색. current output이 선언된 경우 동일 run id로만
-        # 범위를 고정하며, 연결 정보가 없다고 과거 실행으로 넘어가지 않는다.
-        if _LOG_DIR.exists():
-            try:
-                worker_pattern = (
-                    f"expert_run_{current_run_id}_W*.log"
-                    if current_scope_declared and current_run_id
-                    else "expert_run_*_W*.log"
-                )
-                worker_logs = (
-                    sorted(
-                        _LOG_DIR.glob(worker_pattern),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    if (not current_scope_declared or current_run_id)
-                    else []
-                )
-            except OSError:
-                worker_logs = []
-
-            for wlog in worker_logs[:32]:  # 최근 32개까지만
-                extracted = _extract_post_log_from_file(wlog, post_id)
-                if extracted:
-                    return JSONResponse({
-                        "post_id": post_id,
-                        "source": wlog.name,
-                        "lines": extracted,
-                    })
-
-            # 3) 통합 로그 파일 탐색
-            try:
-                if current_scope_declared:
-                    main_logs = (
-                        [_LOG_DIR / f"expert_run_{current_run_id}.log"]
-                        if current_run_id
-                        else []
-                    )
-                    main_logs = [path for path in main_logs if path.exists()]
-                else:
-                    main_logs = sorted(
-                        _LOG_DIR.glob("expert_run_*.log"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    main_logs = [p for p in main_logs if "_W" not in p.name]
-            except OSError:
-                main_logs = []
-            for mlog in main_logs[:5]:
-                extracted = _extract_post_log_from_file(mlog, post_id)
-                if extracted:
-                    return JSONResponse({
-                        "post_id": post_id,
-                        "source": mlog.name,
-                        "lines": extracted,
-                    })
-
-        return JSONResponse({"post_id": post_id, "source": None, "lines": []}, status_code=404)
-    except Exception as exc:
-        return JSONResponse(
-            {"post_id": post_id, "error": f"{type(exc).__name__}: {exc}"},
-            status_code=500,
-        )
+        for path in _post_log_files(status, post_id, active, summary):
+            lines = _extract_post_log_from_file(path, post_id)
+            if not lines:
+                continue
+            if active and len(memory) >= len(lines):
+                break
+            if _binding_key(status) != _binding_key(monitor.get_status()):
+                memory = []
+                break
+            return JSONResponse({"post_id": post_id, "source": path.name, "lines": lines,
+                                 "partial": bool(active) or not _log_complete(lines, post_id)})
+    except (OSError, ValueError, RecursionError):
+        pass
+    if memory and _binding_key(status) == _binding_key(monitor.get_status()):
+        return JSONResponse({"post_id": post_id, "source": "memory", "lines": memory, "partial": True})
+    return JSONResponse({"post_id": post_id, "source": None, "lines": []}, status_code=404)
 
 
 # ─── SSE 스트림 ────────────────────────────────────────────

@@ -6,9 +6,9 @@
 <title>Expert — Pipeline Monitor</title>
 <meta name="color-scheme" content="light dark">
 <script src="/static/theme.js?v=20260922-reason-log-v1"></script>
-  <script src="/static/presentation.js?v=20261126-worker-flow-v1"></script>
+  <script src="/static/presentation.js?v=20261224-log-viewer-v1"></script>
 <link rel="stylesheet" href="/static/utilities.css?v=20260922-reason-log-v1">
-<link rel="stylesheet" href="/static/dashboard.css?v=20261126-worker-flow-v1">
+<link rel="stylesheet" href="/static/dashboard.css?v=20261224-log-viewer-v1">
 </head>
 <body>
 <a href="#main-content" class="skip-link">본문으로 건너뛰기</a>
@@ -184,7 +184,7 @@
           </div>
         </div>
         <div class="overflow-auto max-h-[50vh]">
-          <table class="w-full text-xs table-fixed min-w-[1100px]">
+          <table class="w-full text-xs table-fixed result-table">
             <colgroup>
               <col class="w-[44px]">
               <col class="w-[92px]">
@@ -251,9 +251,9 @@
     <!-- History Detail -->
     <div id="history-detail" class="hidden">
       <div class="glass rounded-xl p-4 mb-4">
-        <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center justify-between mb-3 gap-3">
           <h3 class="text-sm font-semibold text-slate-300"><span id="history-detail-title">-</span></h3>
-          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-white">닫기</button>
+          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-white shrink-0">닫기</button>
         </div>
         <p id="history-run-summary" class="text-xs text-slate-400 mb-3"></p>
         <details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
@@ -283,7 +283,7 @@
           </div>
         </div>
         <div class="overflow-auto max-h-[60vh]">
-          <table class="w-full text-xs table-fixed min-w-[1100px]">
+          <table class="w-full text-xs table-fixed result-table">
             <colgroup>
               <col class="w-[44px]">
               <col class="w-[92px]">
@@ -353,15 +353,15 @@
         </div>
       </div>
       <div class="overflow-auto max-h-[65vh]">
-        <table class="w-full text-xs table-fixed min-w-[980px]">
+        <table class="w-full text-xs table-fixed result-table">
           <colgroup>
             <col class="w-[64px]">
-            <col class="w-[30%]">
-            <col class="w-[18%]">
-            <col class="w-[20%]">
-            <col class="w-[14%]">
-            <col class="w-[12%]">
+            <col class="w-[24%]">
             <col class="w-[16%]">
+            <col class="w-[16%]">
+            <col class="w-[12%]">
+            <col class="w-[12%]">
+            <col class="w-[20%]">
           </colgroup>
           <thead class="text-slate-400 sticky top-0 bg-slate-800/90">
             <tr>
@@ -390,7 +390,7 @@
   <div class="modal-panel">
     <div class="modal-header">
       <div class="min-w-0">
-        <div id="modal-title" class="text-base font-bold truncate"></div>
+        <div id="modal-title" class="text-base font-bold"></div>
         <div id="modal-subtitle" class="text-xs text-slate-400 mt-0.5"></div>
       </div>
       <div class="flex items-center gap-1 shrink-0">
@@ -1427,6 +1427,8 @@ async function loadLiveResults(page = 0) {
     liveCurrentPage = requestPage;
     liveInitialPageLoaded = true;
     livePendingRestoreItems = [];
+    // 필터를 바꿔도 맨 위 글이 같을 수 있다. 새로 조회한 목록은 항상 전체를 다시 그린다.
+    _lastRenderedTopPostId = null;
     renderLiveResults();
     if (liveCurrentPage === 0) _cacheSaveResults();
   } catch (err) {
@@ -1673,9 +1675,14 @@ function changeSlangDbPage(delta) {
 }
 
 // ─── SSE Connection ─────────────────────────────
+let sseReconnectTimer = null;  // 재연결 예약은 항상 하나만 둔다
+
 function connectSSE() {
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
   if (sse) { try { sse.close(); } catch {} }
-  sse = new EventSource('/sse');
+  const source = new EventSource('/sse');
+  sse = source;
   
   sse.onopen = () => {
     sseReconnectAttempts = 0;
@@ -1727,12 +1734,15 @@ function connectSSE() {
   };
   
   sse.onerror = () => {
+    // 이미 교체한 연결의 늦은 오류와 예약 뒤 반복되는 오류는 무시한다.
+    if (source !== sse || sseReconnectTimer !== null) return;
+    try { source.close(); } catch {}
     sseReconnectAttempts++;
     document.getElementById('conn-status').className = 'text-xs px-2 py-1 rounded-full bg-red-900 text-red-300';
     document.getElementById('conn-status').textContent = `● 재연결 중... (${sseReconnectAttempts})`;
-    // 지수 백오프: 2s → 4s → 8s → max 30s
-    const delay = Math.min(2000 * Math.pow(2, sseReconnectAttempts - 1), 30000);
-    setTimeout(connectSSE, delay);
+    // 지수 백오프: 2s → 4s → max 8s
+    const delay = Math.min(2000 * Math.pow(2, sseReconnectAttempts - 1), 8000);
+    sseReconnectTimer = setTimeout(connectSSE, delay);
   };
 }
 
@@ -1805,6 +1815,12 @@ function renderStorageProgress(data) {
 }
 
 // ─── Event Handlers ─────────────────────────────
+// hybrid-m3은 expert_phase 대신 expert_start·expert_done을 보낸다. 화면의 단계 이름으로 바꿔 같은 흐름을 쓴다.
+const HYBRID_STAGES = {
+  gatekeeper: 'gatekeeper', decoder: 'decoder', verifier: 'verifier', critic: 'critic',
+  subjectfocusverifier: 'verifier', unifiedevidenceverifier: 'verifier',
+};
+
 function handleEvent(msg) {
   const { type, data } = msg;
   
@@ -1916,6 +1932,15 @@ function handleEvent(msg) {
           addFlowEntry(data.expert, data.recall, data.from, data.reason);
         }
       }
+      break;
+    }
+
+    case 'expert_start':
+    case 'expert_done': {
+      const name = String(data.expert || '').toLowerCase();
+      if (!Object.hasOwn(HYBRID_STAGES, name)) break;  // 모르는 단계 이름은 무시한다
+      handleEvent({ ...msg, type: 'expert_phase',
+        data: { ...data, expert: HYBRID_STAGES[name], status: type === 'expert_start' ? 'running' : 'done' } });
       break;
     }
 
@@ -2554,7 +2579,9 @@ async function copyTextToClipboard(text) {
 }
 
 function showModalLoading(title, subtitle = '') {
-  document.getElementById('modal-title').textContent = title;
+  const titleEl = document.getElementById('modal-title');
+  titleEl.textContent = title;
+  titleEl.title = title;  // 두 줄을 넘는 제목은 잘리므로 마우스를 올리면 전체를 보여 준다
   document.getElementById('modal-subtitle').textContent = subtitle;
   document.getElementById('modal-body').innerHTML = '<div class="text-center text-slate-500 py-12">상세 정보를 불러오는 중...</div>';
   _updateModalNavButtons();
@@ -2634,7 +2661,9 @@ function showModal(d, mode) {
   // 헤더
   const titleText = d.title || '(제목 없음)';
   const postId = d.post_id || '-';
-  document.getElementById('modal-title').textContent = `#${postId} — ${titleText}`;
+  const titleEl = document.getElementById('modal-title');
+  titleEl.textContent = `#${postId} — ${titleText}`;
+  titleEl.title = titleEl.textContent;
   
   const sub = [];
   if (d.author) sub.push(escHtml(d.author));
@@ -2936,6 +2965,8 @@ function downloadLogJson() {
 
 async function openPostLog(postId, preferFile = false, runKey = '') {
   const requestId = ++_logRequestId;
+  // 같은 게시글의 로그를 보는 중이면 화면을 비우지 않고 파일 로그만 다시 확인한다.
+  if (preferFile && !runKey && _logExport?.post_id === postId) return upgradePostLog(postId, requestId);
   const liveRunId = lastKnownStatus.run_id;
   const body = document.getElementById('log-modal-body');
   const titleEl = document.getElementById('log-modal-title');
@@ -2970,8 +3001,8 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     btn.setAttribute('aria-pressed', String(selected));
   });
   
-  // 헬퍼: 캐시에서 로드 시도
-  function _tryLoadFromCache() {
+  // 헬퍼: 캐시에서 로드 시도. reason은 서버에서 받지 못한 실제 이유다.
+  function _tryLoadFromCache(reason) {
     if (runKey) return false;
     const cached = _cacheGetPostLog(postId);
     const payload = DashboardPresentation.logExportPayload(cached, { postId, cached: true });
@@ -2979,7 +3010,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       setLogExport(payload);
       _logRawLines = payload.lines;
       const src = payload.source || '캐시';
-      sourceEl.textContent = `(캐시: ${src})`;
+      sourceEl.textContent = `(캐시: ${src}) · 서버 로그 조회 실패 · ${reason}`;
       sourceEl.style.color = '#f59e0b';
       renderLogLines();
       return true;
@@ -2997,7 +3028,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     const ct = resp.headers.get('content-type') || '';
     if (!ct.includes('application/json')) {
       // 캐시 폴백
-      if (_tryLoadFromCache()) return;
+      if (_tryLoadFromCache(`HTTP ${resp.status}`)) return;
       body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--warning)">
         서버가 JSON 대신 ${escHtml(ct || 'unknown')} 응답을 반환했습니다. (HTTP ${resp.status})<br>
         <span style="font-size:12px;color:var(--muted)">expert_main.py를 재시작하면 해결됩니다.</span>
@@ -3010,7 +3041,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       const errText = await resp.text();
       if (requestId !== _logRequestId) return;
       // 캐시 폴백
-      if (_tryLoadFromCache()) return;
+      if (_tryLoadFromCache(`HTTP ${resp.status}`)) return;
       body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">서버 오류 (HTTP ${resp.status}): ${escHtml(errText.slice(0, 200))}</div>`;
       sourceEl.textContent = '';
       return;
@@ -3025,7 +3056,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     
     if (!payload) {
       // 서버에 없으면 캐시 시도
-      if (_tryLoadFromCache()) return;
+      if (_tryLoadFromCache(`HTTP ${resp.status}`)) return;
       body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted)">이 게시글의 처리 로그를 찾을 수 없습니다.<br><span style="font-size:11px;color:var(--muted)">로그 파일이 삭제되었거나 아직 처리하지 않은 게시글일 수 있습니다.</span></div>';
       sourceEl.textContent = '';
       return;
@@ -3033,20 +3064,23 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     
     setLogExport(payload);
     _logRawLines = payload.lines;
-    // 인메모리 로그는 post_start 이후 라인만 수집되어 앞뒤가 잘릴 수 있다 —
-    // 파일에서 전체 구간(배너~완료 요약)을 다시 불러오는 버튼 제공.
-    if (!runKey && data.source === 'memory') {
-      sourceEl.innerHTML = `(메모리에 보관한 로그 · 일부 구간만 포함) <button onclick="openPostLog(${postId}, true)" class="text-xs px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200">파일 로그 불러오기</button>`;
+    const isPartial = data.partial === true;
+    const safePostId = Number.isSafeInteger(Number(postId)) ? Number(postId) : 0;
+    if (isPartial) {
+      sourceEl.innerHTML = `(${escHtml(data.source || '?')} · 진행 중 일부) <button type="button" class="log-source-retry" onclick="openPostLog(${safePostId}, true)">다시 확인</button>`;
     } else {
       sourceEl.textContent = `(${data.source || '?'})`;
     }
-    // 로그를 localStorage에 캐시 (서버 종료 후에도 열람 가능)
-    if (!runKey) _cacheSavePostLog(postId, payload);
+    // 로그를 localStorage에 캐시 (진행 중 일부 로그는 고정 캐시하지 않음)
+    if (!runKey && !isPartial) _cacheSavePostLog(postId, payload);
     renderLogLines();
+    // 인메모리 로그는 post_start 이후 라인만 수집되어 앞뒤가 잘릴 수 있다 —
+    // 먼저 보여 준 뒤 파일에서 전체 구간(배너~완료 요약)을 이어서 확인한다.
+    if (!runKey && data.source === 'memory') upgradePostLog(postId, requestId);
   } catch (err) {
     if (requestId !== _logRequestId) return;
     // 네트워크 오류 → 캐시 폴백
-    if (_tryLoadFromCache()) return;
+    if (_tryLoadFromCache('서버 연결 실패')) return;
     
     const isNetErr = err.message.includes('Failed to fetch') || err.message.includes('NetworkError');
     if (isNetErr) {
@@ -3060,6 +3094,42 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     }
     sourceEl.textContent = '';
   }
+}
+
+// 파일 로그가 지금 보는 로그보다 길면 교체한다. 실패하면 보던 줄을 그대로 두고 실제 상태를 알린다.
+// 어느 경우에도 검색어·필터·보기 방식은 건드리지 않는다.
+async function upgradePostLog(postId, requestId) {
+  const sourceEl = document.getElementById('log-modal-source');
+  sourceEl.style.color = '';
+  sourceEl.textContent = `메모리 로그 ${_logRawLines.length.toLocaleString()}줄 · 일부 구간 · 로그 파일 확인 중…`;
+  let payload = null, status = 0, isPartial = false;
+  try {
+    const resp = await fetch(`/api/post_log/${postId}?source=file`);
+    status = resp.status;
+    if (resp.ok) {
+      const fileData = await resp.json();
+      isPartial = fileData?.partial === true;
+      payload = DashboardPresentation.logExportPayload(fileData, { postId });
+    }
+  } catch {}
+  // 그사이 다른 로그를 열었거나 창을 닫았으면 늦게 온 응답을 버린다.
+  if (requestId !== _logRequestId) return;
+  const safePostId = Number.isSafeInteger(Number(postId)) ? Number(postId) : 0;
+  if (payload && payload.line_count > _logRawLines.length) {
+    setLogExport(payload);
+    _logRawLines = payload.lines;
+    if (isPartial) {
+      sourceEl.innerHTML = `(파일 로그 · 진행 중 일부 · ${escHtml(payload.source || '?')}) <button type="button" class="log-source-retry" onclick="openPostLog(${safePostId}, true)">다시 확인</button>`;
+    } else {
+      sourceEl.textContent = `(파일 로그 · ${payload.source || '?'})`;
+      _cacheSavePostLog(postId, payload);
+    }
+    renderLogLines();
+    return;
+  }
+  const result = payload ? `로그 파일(${payload.line_count.toLocaleString()}줄)에 추가 기록 없음`
+    : `로그 파일 조회 실패 (${status ? `HTTP ${status}` : '서버 연결 실패'})`;
+  sourceEl.innerHTML = `메모리 로그 ${_logRawLines.length.toLocaleString()}줄 · 일부 구간 · ${result} <button type="button" class="log-source-retry" onclick="openPostLog(${safePostId}, true)">다시 확인</button>`;
 }
 
 function renderLogLines() {

@@ -233,6 +233,7 @@ h2 { margin:3px 0 0; }
 #live-page-info { font-size:10px; min-width:90px; }
 #live-page-buttons:empty { display:none; }
 table { border-collapse:collapse; }
+.result-table { min-width:820px; }
 thead { color:var(--muted); background:var(--surface-soft) !important; z-index:1; }
 th { font-weight:500; font-size:10px; padding:11px 10px !important; border-bottom:1px solid var(--line); white-space:nowrap; }
 td { color:var(--secondary); border-bottom:1px solid var(--line); padding:12px 10px !important; font-size:11px; }
@@ -257,14 +258,18 @@ tr.row-noise { color:var(--muted); }
 #history-list > div:hover { border-color:var(--accent-line); }
 .app-footer { max-width:1680px; padding:10px 38px 28px; margin:auto; color:var(--muted); display:flex; justify-content:space-between; gap:15px; font-size:9px; }
 .modal-overlay { position:fixed; inset:0; background:#07101399; backdrop-filter:blur(5px); z-index:900; display:flex; align-items:center; justify-content:center; padding:20px; }
-.modal-panel, .log-modal-panel { width:min(1100px,95vw); max-height:90vh; display:flex; flex-direction:column; background:var(--surface); border:1px solid var(--line); border-radius:13px; box-shadow:0 30px 80px #00000035; animation:modalIn .18s ease; }
-.log-modal-panel { width:min(1500px,96vw); }
+.modal-panel, .log-modal-panel { width:min(1100px,100%); min-width:0; max-height:min(90dvh,100%); display:flex; flex-direction:column; background:var(--surface); border:1px solid var(--line); border-radius:13px; box-shadow:0 30px 80px #00000035; animation:modalIn .18s ease; }
+/* 로그 창은 높이를 고정한다. 줄 수나 필터·페이지에 따라 창 크기가 바뀌지 않는다. */
+.log-modal-panel { width:min(1500px,100%); height:min(960px,90dvh); }
 .modal-header, .log-modal-header { display:flex; align-items:center; justify-content:space-between; gap:15px; padding:18px 23px; border-bottom:1px solid var(--line); flex-shrink:0; }
 .modal-header > div:first-child { flex:1; }
-.modal-body { padding:24px; overflow:auto; }
-.log-modal-body { overflow:auto; padding:15px 0; }
+.log-modal-header > div:first-child { flex:1; min-width:0; }
+.modal-body { flex:1 1 auto; min-height:0; padding:24px; overflow:auto; }
+.log-modal-body { flex:1 1 auto; min-height:0; overflow:auto; padding:15px 0; }
 .modal-close { width:30px; height:30px; display:flex; align-items:center; justify-content:center; background:var(--surface-hover); color:var(--secondary); border-radius:6px; font-size:20px; flex-shrink:0; }
 .modal-close:hover { background:var(--danger); color:#fff; }
+#modal-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; }
+#history-detail-title, .history-run-card span, #modal-subtitle, #batch-failure-detail, #slang-db-body td { overflow-wrap:anywhere; }
 .detail-section { margin-bottom:20px; }
 .detail-section-title { color:var(--secondary); font-size:12px; font-weight:600; margin-bottom:10px; }
 .detail-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:13px 20px; }
@@ -295,6 +300,8 @@ tr.row-noise { color:var(--muted); }
 .log-filter-bar { display:flex; gap:5px; align-items:center; flex-wrap:wrap; }
 .log-filter-btn { border:1px solid var(--line); color:var(--muted); padding:4px 9px; border-radius:5px; font-size:10px; }
 .log-filter-btn.active { color:var(--accent); border-color:var(--accent-line); background:var(--accent-soft); }
+.log-source-retry { border:1px solid var(--line); border-radius:5px; margin-left:4px; padding:2px 8px; color:var(--secondary); }
+.log-source-retry:hover { background:var(--surface-hover); color:var(--ink); }
 .reason-cards { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .reason-card { min-width:0; border:1px solid var(--line); border-radius:9px; padding:16px; background:var(--surface-soft); }
 .reason-card h4 { font-size:13px; color:var(--ink); font-weight:650; margin:0 0 12px; }
@@ -334,6 +341,8 @@ tr.row-noise { color:var(--muted); }
 .log-record { padding:8px 12px; border-bottom:1px solid var(--line); min-width:0; }
 .log-record:last-child { border-bottom:0; }
 .log-record pre { margin:3px 0 0; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; }
+.log-rule { height:0; margin:6px 12px; border:0; border-top:1px dashed var(--line); }
+.log-admission-raw { display:block; color:var(--muted); font-size:10px; }
 .log-reason-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }
 .log-reason-title { font-size:11px; font-weight:600; }
 .log-reason .reason-cards { margin-top:8px; gap:8px; }

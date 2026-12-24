@@ -28,6 +28,11 @@ _LLM_STREAM_PHASES = frozenset({"queued", "start", "progress", "end", "error"})
 _LLM_SESSION_STALE_S = 30.0  # 이 시간 동안 소식이 없는 세션은 생성 중·대기 수에서 뺀다
 _LOG_SSE_WORKER_MIN_INTERVAL = 0.1  # 진행 줄의 워커별 SSE 최소 간격(초)
 _PROGRESS_LOG_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2}")
+_RESULT_LINE = re.compile(r"^\s*(?:\[W\d+\]\s+Result \(post_id=\d+\):|(?:is_relevant|title|confidence|reason):)")
+_HYBRID_STAGES = {
+    "gatekeeper": "gatekeeper", "decoder": "decoder", "verifier": "verifier", "critic": "critic",
+    "subjectfocusverifier": "verifier", "unifiedevidenceverifier": "verifier",
+}
 _WORKER_ACTIVITIES = frozenset({"image_fetch", "image_analysis", "search", "result_prepare"})
 _STORAGE_FIELDS = ("flushed_count", "pending_count", "failed_count", "next_save_idx")
 
@@ -193,14 +198,13 @@ class MonitorState:
         self.relevant_done_count: int = 0
         self.noise_done_count: int = 0
         # post_complete 중복 적용 방지 (forwarder at-least-once 재전송/스냅샷+백로그 중복)
-        self._summary_post_ids: set = set()
+        self._summary_by_id: Dict[int, Dict[str, Any]] = {}
 
         # 최근 로그 라인 (ring buffer)
-        self._log_lines: List[str] = []
-        self._max_log_lines: int = 500
+        self._log_lines: deque[str] = deque(maxlen=500)
 
         # 워커별 로그 라인 (병렬 모드용)
-        self._worker_log_lines: Dict[int, List[str]] = {}  # worker_id → [lines]
+        self._worker_log_lines: Dict[int, deque[str]] = {}  # worker_id → [lines]
 
         # 파이프라인 실행 흐름 로그 (현재 게시글 — 순차 모드용)
         self._flow_log: List[Dict[str, Any]] = []
@@ -247,8 +251,9 @@ class MonitorState:
             if data.get("worker_id") is None:
                 data["worker_id"] = getattr(self._log_worker, "worker_id", -1)
         timestamp = datetime.now().isoformat()
-        if event_type in {"post_start", "worker_activity", "storage_progress"}:
-            data = {**data, "at_epoch": _progress_event_epoch(data, timestamp)}
+        if event_type in {"post_start", "worker_activity", "storage_progress", "expert_start", "expert_done"}:
+            # 로컬 시각을 ISO 문자열로 왕복하면 스냅샷보다 1µs 미만 과거로 잘릴 수 있다.
+            data = {**data, "at_epoch": _progress_event_epoch(data, None)}
         if self._handle_event(event_type, data, timestamp) is False:
             return
 
@@ -281,8 +286,8 @@ class MonitorState:
         if event_type == "llm_stream":
             data = dict(data)
         timestamp = ts or datetime.now().isoformat()
-        if event_type in {"post_start", "worker_activity", "storage_progress"}:
-            data = {**data, "at_epoch": _progress_event_epoch(data, timestamp)}
+        if event_type in {"post_start", "worker_activity", "storage_progress", "expert_start", "expert_done"}:
+            data = {**data, "at_epoch": _progress_event_epoch(data, ts)}
         if self._handle_event(event_type, data, timestamp) is False:
             return False
         self._broadcast({
@@ -329,14 +334,17 @@ class MonitorState:
             captured_at = _progress_epoch(snapshot.get("active_snapshot_at"))
             if not new_output and captured_at is not None and captured_at < self._active_snapshot_at:
                 return False
-            if new_output:
+            if new_output or (incoming_run and self.run_id and incoming_run != self.run_id):
+                self._post_log_lines.clear()
+                self._worker_log_lines.clear()
+                self._log_lines.clear()
                 self.batch_failure = None
                 self.batch_status = "IDLE"
                 self.run_id = ""
                 self.publication_scope_id = None
                 self.done_count = self.relevant_done_count = self.noise_done_count = 0
                 self.post_summaries = []
-                self._summary_post_ids = set()
+                self._summary_by_id = {}
                 self.active_posts = {}
                 self._active_snapshot_at = 0.0
                 self.storage_progress = None
@@ -381,12 +389,24 @@ class MonitorState:
                 except Exception:
                     pass
             summaries = snapshot.get("post_summaries")
-            if isinstance(summaries, list) and len(summaries) > len(self.post_summaries):
-                self.post_summaries = list(summaries)
-                self._summary_post_ids.update(
-                    s.get("post_id") for s in self.post_summaries
-                    if isinstance(s, dict) and s.get("post_id") is not None
-                )
+            if isinstance(summaries, list) and (len(summaries) > len(self.post_summaries)
+                    or int(snapshot.get("done_count", 0) or 0) > len(self.post_summaries)):
+                merged = []
+                merged_by_id = {}
+                for item in summaries:
+                    if isinstance(item, dict) and type(item.get("post_id")) is int:
+                        pid = item["post_id"]
+                        if pid not in merged_by_id:
+                            copy_item = dict(item)
+                            merged_by_id[pid] = copy_item
+                            merged.append(copy_item)
+                for existing in self.post_summaries:
+                    pid = existing.get("post_id")
+                    if type(pid) is int and pid not in merged_by_id:
+                        merged_by_id[pid] = existing
+                        merged.append(existing)
+                self.post_summaries = merged
+                self._summary_by_id = merged_by_id
             # 이미 받은 이벤트보다 누계가 줄지 않도록 더 큰 값을 택한다.
             # 요약 리스트가 500건 캡으로 잘려도 진행률은 이 값으로 유지된다.
             self.done_count = max(self.done_count, int(snapshot.get("done_count", 0) or 0))
@@ -414,16 +434,10 @@ class MonitorState:
         """로그 라인을 링버퍼/워커별/게시글별 버퍼에 저장 (락 포함)."""
         with self._lock:
             self._log_lines.append(line)
-            if len(self._log_lines) > self._max_log_lines:
-                self._log_lines = self._log_lines[-self._max_log_lines:]
-            # 워커별 저장 (병렬 모드)
             if worker_id >= 0:
                 if worker_id not in self._worker_log_lines:
-                    self._worker_log_lines[worker_id] = []
-                wlog = self._worker_log_lines[worker_id]
-                wlog.append(line)
-                if len(wlog) > self._max_log_lines:
-                    self._worker_log_lines[worker_id] = wlog[-self._max_log_lines:]
+                    self._worker_log_lines[worker_id] = deque(maxlen=500)
+                self._worker_log_lines[worker_id].append(line)
             # 게시글별 저장 (워커가 현재 처리 중인 게시글에 연결)
             if worker_id >= 0 and worker_id in self._active_post_by_worker:
                 pid = self._active_post_by_worker[worker_id]
@@ -465,7 +479,9 @@ class MonitorState:
         # SSE 쓰로틀 (폭주 방지). 진행 줄은 워커마다 따로 세어 다른 워커의 LLM 응답 줄에
         # 밀려 빠지지 않게 하고, 그 밖의 줄(LLM 응답 JSON 조각 등)은 전체 간격을 쓴다.
         now = time.time()
-        if _is_progress_log_line(line):
+        if _RESULT_LINE.match(line):
+            pass  # 판정과 네 줄 요약은 한꺼번에 출력되므로 간격 제한을 적용하지 않는다.
+        elif _is_progress_log_line(line):
             last_ts = self._log_sse_worker_last_ts.get(worker_id, 0.0)
             if now - last_ts < _LOG_SSE_WORKER_MIN_INTERVAL:
                 return
@@ -559,14 +575,24 @@ class MonitorState:
         q: 제목/공식제목/post_id 부분일치 검색 (대소문자 무시)
         relevance: all | relevant | noise
         """
+        needle = str(q or "").strip().lower()
         with self._lock:
+            if not needle and relevance == "all":
+                total = len(self.post_summaries)
+                if order == "desc":
+                    stop = max(0, total - offset)
+                    page = self.post_summaries[max(0, stop - limit):stop]
+                    page.reverse()
+                else:
+                    page = self.post_summaries[offset:offset + limit]
+                return {"items": page, "total": total, "offset": offset, "limit": limit,
+                        "has_more": offset + limit < total, "q": needle, "relevance": relevance}
             items = list(self.post_summaries)
 
         if relevance == "relevant":
             items = [it for it in items if it.get("is_relevant")]
         elif relevance == "noise":
             items = [it for it in items if not it.get("is_relevant")]
-        needle = str(q or "").strip().lower()
         if needle:
             def _match(it: Dict[str, Any]) -> bool:
                 return (
@@ -590,13 +616,28 @@ class MonitorState:
             "relevance": relevance,
         }
 
-    def get_result_summary(self, post_id: int) -> Optional[Dict[str, Any]]:
-        """특정 post_id의 요약 정보를 반환합니다."""
+    def get_result_by_post_id(self, post_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
-            for item in reversed(self.post_summaries):
-                if item.get("post_id") == post_id:
-                    return dict(item)
-        return None
+            item = self._summary_by_id.get(post_id)
+            return dict(item) if item is not None else None
+
+    get_result_summary = get_result_by_post_id
+
+    def restore_completed(self, binding, summaries):
+        """스냅샷 누락분만 앞에 붙인다. 복구 중 들어온 이벤트와 누계는 유지한다."""
+        with self._lock:
+            if binding != (self.output_file, self.run_id, self.publication_scope_id):
+                return
+            remaining = self.done_count - len(self.post_summaries)
+            missing = []
+            for item in summaries:
+                if len(missing) >= remaining:
+                    break
+                pid = item["post_id"]
+                if pid not in self._summary_by_id and pid not in self.active_posts:
+                    self._summary_by_id[pid] = item
+                    missing.append(item)
+            self.post_summaries[:0] = missing
 
     def get_logs(self, n: int = 200, worker_id: int = -1) -> List[str]:
         """최근 로그 n줄
@@ -607,8 +648,8 @@ class MonitorState:
         """
         with self._lock:
             if worker_id >= 0 and worker_id in self._worker_log_lines:
-                return self._worker_log_lines[worker_id][-n:]
-            return self._log_lines[-n:]
+                return list(self._worker_log_lines[worker_id])[-n:]
+            return list(self._log_lines)[-n:]
 
     def get_post_logs(self, post_id: int) -> List[str]:
         """특정 post_id의 인메모리 처리 로그를 반환합니다.
@@ -726,6 +767,13 @@ class MonitorState:
         self._search_stats_workers = merged
         self._sum_search_stats()
 
+    def _trim_post_logs(self) -> None:
+        while len(self._post_log_lines) > 200:
+            oldest = next((pid for pid in self._post_log_lines if pid not in self.active_posts), None)
+            if oldest is None:
+                break
+            del self._post_log_lines[oldest]
+
     def _restore_active_posts(self, active: Dict[str, Any], captured_at: float) -> None:
         self._active_snapshot_at = captured_at
         if not self.batch_running:
@@ -737,20 +785,29 @@ class MonitorState:
             if not isinstance(entry, dict):
                 continue
             post_id, worker = entry.get("post_id"), entry.get("worker_id")
-            if type(post_id) is not int or type(worker) is not int or post_id in self._summary_post_ids:
+            if type(post_id) is not int or type(worker) is not int or post_id in self._summary_by_id:
                 continue
             prior = self.active_posts.get(post_id)
             if prior is not None and self._active_post_observed_at(prior) > captured_at:
                 restored[post_id] = prior
             else:
                 restored[post_id] = deepcopy(entry)
+                restored[post_id].setdefault("flow_log", [])
+                prior_at = _progress_epoch((prior or {}).get("expert_updated_at"))
+                if prior_at and prior_at > (_progress_epoch(entry.get("expert_updated_at")) or 0.0):
+                    for key in ("expert", "expert_status", "expert_updated_at", "flow_log", "flow_dropped"):
+                        if key in prior:
+                            restored[post_id][key] = prior[key]
         for post_id, prior in self.active_posts.items():
-            if post_id not in restored and post_id not in self._summary_post_ids and (
+            if post_id not in restored and post_id not in self._summary_by_id and (
                 self._active_post_observed_at(prior) > captured_at
             ):
                 restored[post_id] = prior
         self.active_posts = restored
-        self._active_post_by_worker.update({entry["worker_id"]: post_id for post_id, entry in restored.items()})
+        for pid, entry in restored.items():
+            self._active_post_by_worker[entry["worker_id"]] = pid
+            self._post_log_lines.setdefault(pid, [])
+        self._trim_post_logs()
 
     @staticmethod
     def _active_post_observed_at(entry: Dict[str, Any]) -> float:
@@ -965,7 +1022,7 @@ class MonitorState:
                 self.done_count = 0
                 self.relevant_done_count = 0
                 self.noise_done_count = 0
-                self._summary_post_ids = set()
+                self._summary_by_id = {}
                 self.active_posts = {}
                 self._active_snapshot_at = 0.0
                 self.storage_progress = None
@@ -996,7 +1053,7 @@ class MonitorState:
             elif event_type == "post_start":
                 post_id = data.get("post_id")
                 started = _progress_event_epoch(data, timestamp)
-                if (self.batch_status in {"COMPLETED", "INCOMPLETE"} or post_id in self._summary_post_ids
+                if (self.batch_status in {"COMPLETED", "INCOMPLETE"} or post_id in self._summary_by_id
                         or started < self._active_snapshot_at):
                     return False
                 existing = self.active_posts.get(post_id)
@@ -1026,10 +1083,7 @@ class MonitorState:
                     worker_id = data.get("worker_id", 0)
                     self._post_log_lines[post_id] = []
                     self._active_post_by_worker[worker_id] = post_id
-                    # 오래된 로그 정리 (최대 200개 게시글 보관)
-                    if len(self._post_log_lines) > 200:
-                        oldest = list(self._post_log_lines.keys())[0]
-                        del self._post_log_lines[oldest]
+                    self._trim_post_logs()
 
                 # 순차 모드 호환: flow_log 초기화
                 if self.parallel_count <= 1:
@@ -1043,9 +1097,14 @@ class MonitorState:
                     return False
                 return self._accept_storage_progress(data, _progress_event_epoch(data, timestamp))
 
-            elif event_type == "expert_phase":
+            elif event_type in {"expert_phase", "expert_start", "expert_done"}:
                 expert = data.get("expert", "")
                 status = data.get("status", "")
+                if event_type != "expert_phase":
+                    expert = _HYBRID_STAGES.get(str(expert).lower())
+                    if not expert:
+                        return
+                    status = "running" if event_type == "expert_start" else "done"
                 post_id = data.get("post_id")
 
                 # 병렬 모드: 해당 게시글의 전문가 상태 갱신
@@ -1109,7 +1168,12 @@ class MonitorState:
                     if self.active_posts[post_id].get("flow_dropped"):
                         summary["flow_dropped"] = self.active_posts[post_id]["flow_dropped"]
                     # active_posts에서 제거
+                    if summary["worker_id"] is None:
+                        summary["worker_id"] = self.active_posts[post_id].get("worker_id")
                     del self.active_posts[post_id]
+                    if post_id in self._post_log_lines:
+                        self._post_log_lines[post_id] = self._post_log_lines.pop(post_id)
+                    self._trim_post_logs()
                 else:
                     summary = self._make_post_summary(data)
                     summary["flow_log"] = list(self._flow_log)
@@ -1118,10 +1182,10 @@ class MonitorState:
                 # 중복으로 같은 post_complete가 두 번 들어와도 카운터/토큰이
                 # 이중 가산되지 않는다. (내장 모드에서는 post_id가 중복 emit되지
                 # 않으므로 동작 변화 없음)
-                if post_id is not None and post_id in self._summary_post_ids:
+                if post_id is not None and post_id in self._summary_by_id:
                     return
                 if post_id is not None:
-                    self._summary_post_ids.add(post_id)
+                    self._summary_by_id[post_id] = summary
 
                 self.post_summaries.append(summary)
                 self.done_count += 1

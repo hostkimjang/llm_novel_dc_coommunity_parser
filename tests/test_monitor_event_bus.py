@@ -251,5 +251,76 @@ class MonitorLlmThroughputTest(unittest.TestCase):
             monitor.add_log('    "query": "b",', worker_id=2)
             self.assertEqual(len(sent), 4)
 
+class DashboardScaleTest(unittest.TestCase):
+    def test_hybrid_snapshot_keeps_phase_and_resumes_worker_logs(self):
+        source = MonitorState()
+        source.emit("batch_start", {"output_file": "one.json", "run_id": "one", "parallel_count": 2})
+        source.emit("post_start", {"post_id": 42, "worker_id": 0})
+        for expert, expected in (
+            ("Gatekeeper", "gatekeeper"), ("DECODER", "decoder"), ("Verifier", "verifier"),
+            ("Critic", "critic"), ("SubjectFocusVerifier", "verifier"), ("UnifiedEvidenceVerifier", "verifier"),
+        ):
+            data = {"expert": expert, "post_id": 42}
+            source.ingest_event("expert_start", data)
+            state = MonitorState()
+            state.load_status_snapshot(source.get_status())
+            entry = state.active_posts[42]
+            self.assertEqual((entry["expert"], entry["expert_status"]), (expected, "running"))
+            self.assertEqual(entry["flow_log"][-1]["expert"], expected)
+            state.ingest_event("expert_done", data)
+            self.assertEqual(entry["expert_status"], "done")
+            state.ingest_event("expert_start", {"post_id": 42, "expert": "unknown"})
+            self.assertEqual(entry["expert_status"], "done")
+        state.ingest_log("after restore", 0)
+        state.load_status_snapshot(state.get_status())
+        self.assertEqual(state.get_post_logs(42), ["after restore"])
+        state.load_status_snapshot({"output_file": "two.json", "run_id": "two"})
+        state.ingest_log("other run", 0)
+        self.assertEqual(state.get_post_logs(42), [])
+
+    def test_active_log_survives_eviction_and_result_lines_survive_throttle(self):
+        state = MonitorState()
+        state.emit("post_start", {"post_id": 1, "worker_id": 0})
+        state.ingest_log("long running", 0)
+        for pid in range(2, 203):
+            state.emit("post_start", {"post_id": pid, "worker_id": 1})
+            state.ingest_log(str(pid), 1)
+            state.emit("post_complete", {"post_id": pid})
+        self.assertEqual(len(state._post_log_lines), 200)
+        self.assertEqual(state.get_post_logs(1), ["long running"])
+        self.assertEqual(state.get_post_logs(2), [])
+        for i in range(510):
+            state.ingest_log(str(i), 1)
+        for wid in (-1, 1):
+            self.assertEqual(state.get_logs(501, wid), list(map(str, range(10, 510))))
+        lines = ["[W0] Result (post_id=1):", "   is_relevant: True", "   title: 제목",
+                 "   confidence: High", "   reason: 근거"]
+        with patch("llm_batch.monitor.event_bus.time.time", return_value=123.0), patch.object(
+                state, "_forwarder") as forwarder:
+            for line in ["first", "throttled", *lines]:
+                state.add_log(line, 0)
+            self.assertEqual([call.args[0]["line"] for call in forwarder.enqueue.call_args_list],
+                             ["first", *lines])
+
+    def test_unfiltered_pages_and_id_lookup_do_not_copy_or_scan_all_summaries(self):
+        class SliceOnly(list):
+            def __iter__(self):
+                raise AssertionError("full scan")
+
+            def __reversed__(self):
+                raise AssertionError("full reverse")
+
+        state = MonitorState()
+        state.load_status_snapshot({"post_summaries": [{"post_id": i} for i in range(10000)],
+                                    "done_count": 10000})
+        state.post_summaries = SliceOnly(state.post_summaries)
+        self.assertEqual(state.get_result_by_post_id(7), {"post_id": 7})
+        self.assertEqual(state.get_results(offset=9998, limit=5)["items"], [{"post_id": 1}, {"post_id": 0}])
+        self.assertEqual(state.get_results(offset=10001)["items"], [])
+        self.assertEqual(state.get_results(offset=7, limit=1, order="asc")["items"], [{"post_id": 7}])
+        state.emit("batch_start", {"run_id": "new"})
+        self.assertIsNone(state.get_result_summary(7))
+
+
 if __name__ == "__main__":
     unittest.main()

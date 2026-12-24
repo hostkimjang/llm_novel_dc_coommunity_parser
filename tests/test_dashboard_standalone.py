@@ -105,7 +105,7 @@ class DashboardStaticUiContractTest(unittest.TestCase):
         version = "20260922-reason-log-v1"
         for name in ("theme.js", "presentation.js", "utilities.css", "dashboard.css"):
             with self.subTest(name=name):
-                asset_version = "20261126-worker-flow-v1" if name in {"presentation.js", "dashboard.css"} else version
+                asset_version = "20261224-log-viewer-v1" if name in {"presentation.js", "dashboard.css"} else version
                 self.assertIn(f"/static/{name}?v={asset_version}", html)
 
     def test_modal_json_copy_sanitizes_internal_warning_and_has_fallback(self):
@@ -687,7 +687,7 @@ class ServerIngestEndpointTest(unittest.TestCase):
         self.assertEqual(self._fresh.total_posts, 2)
         self.assertEqual(self._fresh.search_hits, 3)
         # worker_id=0이 -1(메인)로 오귀속되지 않아야 한다 (`0 or -1` 회귀 방지)
-        self.assertEqual(self._fresh._worker_log_lines.get(0), ["line-1"])
+        self.assertEqual(list(self._fresh._worker_log_lines[0]), ["line-1"])
 
     def test_ingest_log_broadcasts_every_line_without_throttle(self):
         # 발신 측이 이미 50ms 쓰로틀을 적용했으므로 수신 측은 전부 SSE 브로드캐스트
@@ -835,6 +835,39 @@ class DetectExternalDashboardTest(unittest.TestCase):
 
 
 class ExtractPostLogHeaderTest(unittest.TestCase):
+    def test_index_append_split_banner_rotation_and_completion_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server_module, "_LOG_DIR", Path(tmp)):
+            path = Path(tmp) / "expert_run_20261224_120000_1_W0.log"
+            banner = "==========\n[W0][1/2] Agentic Pipeline 시작\n==========\nPost ID: "
+            first = banner + "1\n내용\n\nPost ID: 78\n  본문 Post ID: 77\n[W0] Result (post_id=1):\n   reason: 근거"
+            path.write_bytes((first + "\n\n==========\n").encode())
+            read = server_module._extract_post_log_from_file
+            self.assertIn("   reason: 근거", read(path, 1))
+            index = server_module._log_index(path.resolve())
+            more = (banner.split("\n", 1)[1] + "10\n[OK] Post 1 완료\n").encode()
+            with patch.object(index, "accept", wraps=index.accept) as scan:
+                read(path, 1)
+                self.assertEqual(scan.call_count, 0)
+                with path.open("ab") as stream:
+                    stream.write(more[:6])
+                read(path, 1)
+                with path.open("ab") as stream:
+                    stream.write(more[6:])
+                self.assertEqual(read(path, 1), first.splitlines())
+                self.assertEqual(scan.call_count, more.count(b"\n"))
+            self.assertIsNone(read(path, 77))
+            self.assertIsNone(read(path, 78))
+            self.assertFalse(server_module._log_complete(read(path, 10), 10))
+            self.assertEqual(read(path, 10)[0], "==========")
+            path.write_bytes(b"Post ID: 12\nshort")
+            self.assertIsNone(read(path, 1))
+            self.assertEqual(read(path, 12), ["Post ID: 12", "short"])
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(b"Post ID: 15\nreplacement is longer\n")
+            replacement.replace(path)
+            self.assertIsNone(read(path, 12))
+            self.assertEqual(read(path, 15)[-1], "replacement is longer")
+
     def test_extracts_post_log_for_prefixed_midline_and_legacy_headers(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "expert_run_20261224_120000_W1.log"

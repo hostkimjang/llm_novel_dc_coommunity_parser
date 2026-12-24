@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 import llm_batch.monitor.server as server_module
+from llm_batch.monitor.event_bus import MonitorState
 
 
 class _State:
@@ -260,6 +262,120 @@ class CurrentLogBindingContract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 404)
         payload = json.loads(response.body)
         self.assertEqual(payload["lines"], [])
+
+
+class LargeDashboardRunTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.output = self.root / "results_10000.json"
+        self.output.write_bytes(b" " * 128 + b"[]")
+        self.checkpoint = self.root / "results_10000_checkpoint.jsonl"
+        self.rid = "20261224_180524_454217"
+        self.binding = dict(output_file=str(self.output), run_id=self.rid, publication_scope_id="scope")
+        self.manifest = self.root / "results_10000_manifest.json"
+        self.manifest.write_text(json.dumps(self.binding), encoding="utf-8")
+        self.log = self.root / f"expert_run_{self.rid}_W0.log"
+        self.log.write_text("Post ID: 1\nfile\n[OK] Post 1 완료\n", encoding="utf-8")
+        self.state = MonitorState()
+        self.state.emit("batch_start", dict(self.binding, parallel_count=12))
+        self.enterContext(patch.multiple(server_module, monitor=self.state, _OUT_DIR=self.root,
+                                         _LOG_DIR=self.root, RESULT_LIMIT=128))
+
+    def row(self, pid, **changes):
+        item = _result(pid, f"title {pid}", "High")[0]
+        item["run_meta"] = {"run_id": self.rid, "worker_id": 0, "worker_log_file": "../ignored.log"}
+        commit = dict(post_id=pid, attempt_run_id=self.rid, publication_scope_id="scope", input_index=pid)
+        row = dict(post_id=pid, global_idx=pid, status="completed", publication_commit=commit, result=item)
+        row.update(changes)
+        return json.dumps(row).encode() + b"\n"
+
+    async def test_large_file_requires_live_manifest_and_never_parses_for_logs(self):
+        def fetch():
+            return server_module.api_post_log(1, "file").status_code
+        with patch.object(server_module, "_load_result_file", side_effect=AssertionError("full parse")):
+            self.assertEqual(fetch(), 200)
+            for change in ({"run_id": ""}, {"run_id": "other"}, {"output_file": ""},
+                           {"publication_scope_id": "other"}):
+                with patch.multiple(self.state, **change):
+                    self.assertEqual(fetch(), 404)
+            with patch.object(server_module, "official_result", return_value=True), patch.object(
+                    server_module, "_load_result_file", side_effect=ValueError("digest")) as loader:
+                self.assertEqual(fetch(), 404)
+                loader.assert_called_once()
+        self.output.write_text('[{"run_meta":{"run_id":"conflict"}}]', encoding="utf-8")
+        self.assertEqual(fetch(), 404)
+        self.output.write_bytes(b"[]")
+        self.assertEqual(fetch(), 200)
+
+    async def test_auto_prefers_worker_and_marks_memory_and_active_partial(self):
+        state = self.state
+        state.emit("post_start", {"post_id": 1, "worker_id": 0})
+        for i in range(4):
+            state.ingest_log(str(i), 0)
+        active = json.loads(server_module.api_post_log(1, "auto").body)
+        self.assertEqual((active["source"], active["partial"]), ("memory", True))
+        state.emit("post_complete", {"post_id": 1})
+        with patch.object(Path, "glob", side_effect=AssertionError("worker already known")):
+            result = json.loads(server_module.api_post_log(1, "auto").body)
+            self.assertEqual((result["source"], result["partial"]), (self.log.name, False))
+        self.log.unlink()
+        (self.root / f"expert_run_{self.rid}.log").write_bytes(b"Post ID: 1\nmixed\n")
+        self.assertEqual(server_module.api_post_log(1, "file").status_code, 404)
+        fallback = json.loads(server_module.api_post_log(1, "auto").body)
+        self.assertEqual((fallback["source"], fallback["partial"]), ("memory", True))
+
+    async def test_detail_only_reads_complete_bound_checkpoint_rows_and_updates_offsets(self):
+        self.checkpoint.write_bytes(self.row(1) + b"bad\n" + self.row(2, status="failed")
+                                    + self.row(3, global_idx=4) + self.row(4).replace(b"scope\"", b"other\"")
+                                    + self.row(5).replace(self.rid.encode(), b"other", 1)
+                                    + self.row(6).replace(b'"post_id": 6', b'"post_id": 66', 1)
+                                    + self.row(7)[:-1])
+        transport = httpx.ASGITransport(app=server_module.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            result = await client.get("/api/results/1")
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["official_title"], "title 1")
+            self.assertEqual(result.json()["worker_id"], 0)
+            for pid in range(2, 8):
+                self.assertEqual((await client.get(f"/api/results/{pid}")).status_code, 404)
+            with self.checkpoint.open("ab") as stream:
+                stream.write(b"\n")
+            self.assertEqual((await client.get("/api/results/7")).status_code, 200)
+            with patch.object(Path, "glob", side_effect=AssertionError("worker indexed")):
+                self.assertEqual(server_module.api_post_log(1, "file").status_code, 200)
+            self.state.publication_scope_id = "other"
+            self.assertEqual((await client.get("/api/results/1")).status_code, 404)
+
+    async def test_ingest_restores_missing_summaries_once_without_recounting(self):
+        self.checkpoint.write_bytes(self.row(1) + self.row(1) + self.row(2) + self.row(3, status="failed"))
+        snapshot = dict(self.binding, done_count=502, relevant_count=400, noise_count=102,
+                        post_summaries=[{"post_id": i} for i in range(3, 503)],
+                        token_usage={"total_tokens": 900})
+        threads = []
+        schedule = server_module._schedule_checkpoint_restore
+
+        def capture(state):
+            threads.append(schedule(state))
+
+        with patch.dict(os.environ, {"DASHBOARD_STANDALONE": "1", "DASHBOARD_INGEST_TOKEN": ""}), patch.object(
+                server_module, "_schedule_checkpoint_restore", capture):
+            transport = httpx.ASGITransport(app=server_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r = await client.post("/api/ingest", json={"items": [{"kind": "status_snapshot", "data": snapshot}]})
+                self.assertEqual(r.json()["accepted"], 1)
+        threads[0].join(5)
+        self.assertFalse(threads[0].is_alive())
+        self.state.ingest_event("post_complete", {"post_id": 1, "token_usage": {"total_tokens": 999}})
+        self.assertEqual(self.state.get_results()["total"], 502)
+        self.assertEqual(self.state.get_result_summary(2)["worker_id"], 0)
+        self.assertEqual(self.state.done_count, 502)
+        self.assertEqual(self.state.token_usage["total_tokens"], 900)
+        self.assertEqual(self.state.relevant_done_count, 400)
+        self.state.emit("batch_start", {"output_file": "new.json", "run_id": "different"})
+        self.state.restore_completed(server_module._binding_key(snapshot), [{"post_id": 1}])
+        self.assertIsNone(self.state.get_result_summary(1))
 
 
 if __name__ == "__main__":

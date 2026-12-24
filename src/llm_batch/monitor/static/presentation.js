@@ -1254,6 +1254,18 @@
     return { time: time?.[1] || '', worker, message };
   }
 
+  // hybrid-m3 로그에서 형식이 정해진 줄
+  const RESULT_LINE = /^Result \(post_id=\d+\):/;
+  const RULE_LINE = /^\s*[=─━—-]{10,}\s*$/;
+  const LLM_STAT_LINE = /^\s*(?:(?:prompt|completion|total)_tokens|elapsed|(?:response|prompt)_tok\/s):/;
+
+  // JSON 안에는 올 수 없는 줄. 닫는 괄호가 빠진 JSON을 여기서 끊어 다음 기록을 삼키지 않게 한다.
+  function startsNewRecord(message) {
+    return RESULT_LINE.test(message) || RULE_LINE.test(message) || LLM_STAT_LINE.test(message)
+      || /^\[(?:llm_http|mcp_search)_admission\]|^\[\d+\/\d+\] Agentic Pipeline 시작|^Post ID: |^reason:|^\s*\[(?:WARN|ERR|OK)\]/.test(message)
+      || isPostComplete(message);
+  }
+
   // 과거 로그의 기호는 판독할 때만 인식하고 원문은 보존한다.
   function isPostComplete(message) {
     return /(?:\[OK\]|\u2705)\s*Post.*완료/.test(message);
@@ -1261,7 +1273,8 @@
 
   function stageOf(message, time = '') {
     if (isPostComplete(message) || (message.startsWith('Post ') && message.includes('token usage'))
-        || /\uD83D\uDCCA\s*Post.*token usage/.test(message)) return 'result';
+        || /\uD83D\uDCCA\s*Post.*token usage/.test(message)
+        || RESULT_LINE.test(message)) return 'result';
     if (/VLM|\bOCR\b|\uD83D\uDDBC/.test(message)) return 'vlm';
     if ((!time && (message.startsWith('Post ID:') || message.startsWith('제목:'))) || message.includes('Agentic Pipeline 시작')
         || /\uD83D\uDCCC Post ID:|\uD83D\uDCDD 제목:|\uD83E\uDD16 \[W/.test(message)) return 'input';
@@ -1272,8 +1285,12 @@
   }
 
   function categoryOf(message) {
+    // 형식이 정해진 줄은 먼저 분류한다. 작품 제목이나 검색어에 든 '실패' 같은 낱말을 오류로 읽지 않는다.
+    if (RESULT_LINE.test(message) || /^\s*(?:is_relevant|official_title|title|confidence|reason):/.test(message)) return 'result';
+    if (LLM_STAT_LINE.test(message) || /^\[llm_http_admission\]/.test(message)) return 'llm';
+    if (/^\[mcp_search_admission\]/.test(message)) return /"error_type": ?"/.test(message) ? 'warning' : 'search';
     if (/\[(?:WARN|ERR)\]|\u26A0|\u274C|\b(?:error|exception|failed|traceback)\b|오류|실패/i.test(message)) return 'warning';
-    if (isPostComplete(message) || /token usage|^\s*(?:is_relevant|official_title|confidence|reason):/.test(message)) return 'result';
+    if (isPostComplete(message) || /token usage/.test(message)) return 'result';
     if (/\[llm-(?:debug|stream|usage|context)\]/.test(message)) return 'llm';
     if (/검색|\bsearch\b|\bfetch\b/i.test(message)) return 'search';
     return 'stage';
@@ -1311,7 +1328,7 @@
       run_id: typeof runId === 'string' && runId ? runId : null,
       source,
       cached,
-      truncated: source === 'memory' || (runTail && data.lines.length >= 500)
+      truncated: source === 'memory' || data.partial === true || (runTail && data.lines.length >= 500)
         ? true : (typeof data.truncated === 'boolean' ? data.truncated : null),
       line_count: data.lines.length,
       lines: data.lines,
@@ -1352,7 +1369,8 @@
       }
       reasonRecord = null;
       // 중간에 끊긴 JSON 다음의 타임스탬프 로그를 JSON에 삼키지 않는다.
-      if (pending && (prefix.time || prefix.worker) && !(prefix.time === pending.record.time && prefix.worker === pending.record.worker)) finishJson();
+      if (pending && (startsNewRecord(prefix.message)
+          || ((prefix.time || prefix.worker) && !(prefix.time === pending.record.time && prefix.worker === pending.record.worker)))) finishJson();
       if (pending) {
         pending.record.lines.push(raw); pending.record.end = index + 1;
         pending.parts.push(prefix.message); scanJson(prefix.message);
@@ -1383,6 +1401,28 @@
     return records;
   }
 
+  // 정리 보기에서만 빈 줄을 빼고 구분선을 선으로 바꾼다. 기록과 원문 보기에는 모든 줄이 남는다.
+  const isBlankRecord = record => record.lines.length === 1 && !record.message.trim();
+  const isRuleRecord = record => record.lines.length === 1 && RULE_LINE.test(record.message);
+
+  // 요청 슬롯 기록(JSON)의 요약. 형식이 다르면 null을 돌려 원문만 보여 준다.
+  function admissionSummary(message) {
+    const [, kind, source] = message.match(/^\[(llm_http|mcp_search)_admission\]\s*(\{.*\})\s*$/) || [];
+    if (!kind) return null;
+    let data;
+    try { data = JSON.parse(source); } catch { return null; }
+    const seconds = (label, ms) => typeof ms === 'number' && ms >= 0 ? `${label} ${(ms / 1000).toFixed(1)}초` : '';
+    const join = (...parts) => parts.filter(Boolean).join(' · ');
+    if (kind === 'llm_http') {
+      if (data.event === 'ACQUIRED') return join('LLM 슬롯 확보', seconds('대기', data.queue_ms));
+      if (data.event === 'RELEASED') return join('LLM 응답 완료', seconds('HTTP', data.http_ms));
+      return null;
+    }
+    const outcome = data.error_type ? `요청 실패 ${data.error_type}` : data.http_status ? `HTTP ${data.http_status}` : '';
+    return join('검색 슬롯 확보', seconds('대기', data.queue_wait_ms), outcome,
+      seconds('응답', data.http_elapsed_ms), data.query ? `검색어 ${data.query}` : '');
+  }
+
   // 로그 기록은 접지 않는다. 여러 줄 JSON, 긴 기록, 완료 로그의 판정 사유도 처음부터 펼쳐 보여 준다.
   function renderLogRecord(record, raw = false) {
     const text = raw ? record.lines.join('\n') : record.pretty ?? record.lines.map(line => logPrefix(line).message).join('\n');
@@ -1391,12 +1431,18 @@
       return `<div class="log-record log-result log-reason"><div class="log-reason-head">${metadata}<span class="log-reason-title">판정 사유</span></div>${renderReason(record.reason, { raw: false })}</div>`;
     }
     const tone = record.category === 'stage' ? 'progress' : record.category;
-    return `<div class="log-record log-${tone}">${raw ? '' : metadata}<pre>${esc(text)}</pre></div>`;
+    const summary = raw || record.lines.length > 1 ? null : admissionSummary(record.message);
+    const content = summary ? `${esc(summary)}<span class="log-admission-raw">${esc(text)}</span>` : esc(text);
+    return `<div class="log-record log-${tone}">${raw ? '' : metadata}<pre>${content}</pre></div>`;
   }
 
   function renderLogs(records, { grouped = true, raw = false } = {}) {
-    if (!records.length) return '<p class="presentation-empty">조건에 맞는 로그가 없습니다.</p>';
-    if (raw || !grouped) return records.map(record => renderLogRecord(record, raw)).join('');
+    const empty = '<p class="presentation-empty">조건에 맞는 로그가 없습니다.</p>';
+    if (!records.length) return empty;
+    if (raw) return records.map(record => renderLogRecord(record, true)).join('');
+    const tidy = list => list.filter(record => !isBlankRecord(record))
+      .map(record => isRuleRecord(record) ? '<hr class="log-rule">' : renderLogRecord(record)).join('');
+    if (!grouped) return tidy(records) || empty;
     const groups = [];
     for (const record of records) {
       let group = groups.at(-1);
@@ -1405,7 +1451,12 @@
       }
       group.records.push(record);
     }
-    return groups.map(group => `<details class="log-stage" open><summary><span>${esc(STAGES[group.stage] || group.stage)}</span><span class="log-stage-meta">${esc(group.worker)} · ${group.records[0].start}–${group.records.at(-1).end}줄</span></summary><div>${group.records.map(record => renderLogRecord(record)).join('')}</div></details>`).join('');
+    return groups.map(group => {
+      const content = tidy(group.records);
+      // 구분선만 있는 묶음에는 머리글을 붙이지 않는다.
+      if (group.records.every(record => isBlankRecord(record) || isRuleRecord(record))) return content;
+      return `<details class="log-stage" open><summary><span>${esc(STAGES[group.stage] || group.stage)}</span><span class="log-stage-meta">${esc(group.worker)} · ${group.records[0].start}–${group.records.at(-1).end}줄</span></summary><div>${content}</div></details>`;
+    }).join('') || empty;
   }
 
   // ─── LLM 처리 속도(TPS) 표시 ───────────────────────
@@ -1667,9 +1718,11 @@
 
   // 작업자 카드의 최근 로그. 끝부분만 해석해 전체 흐름과 같은 표시 규칙으로 그린다.
   function renderWorkerLogTail(lines, { tailLines = 120, maxRecords = 40 } = {}) {
-    const tail = (lines || []).slice(-tailLines);
-    if (!tail.length) return '<p class="presentation-empty">아직 로그가 없습니다.</p>';
-    return renderLogs(parseLogs(tail).slice(-maxRecords), { grouped: false });
+    // 빈 줄과 구분선을 먼저 빼서 정해진 기록 수를 실제 내용으로 채운다.
+    const records = parseLogs((lines || []).slice(-tailLines))
+      .filter(record => !isBlankRecord(record) && !isRuleRecord(record));
+    if (!records.length) return '<p class="presentation-empty">아직 로그가 없습니다.</p>';
+    return renderLogs(records.slice(-maxRecords), { grouped: false });
   }
 
   // 새로고침 직후 불러온 서버 로그(fetched)와 그사이 SSE로 받은 줄(current)을 겹치지 않게 합친다.
