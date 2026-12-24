@@ -252,8 +252,7 @@ def _manifest_value(raws: Mapping[str, bytes], pins: Mapping[str, str], *, creat
 
 
 def _validate_manifest_bytes(manifest_raw: bytes, raws: Mapping[str, bytes]) -> dict[str, Any]:
-    # The envelope is attacker-presented too.  Reject its type/size before
-    # hashing or decoding any (potentially very large) child artifact.
+    # 외부에서 받은 봉투도 신뢰하지 않는다. 큰 하위 산출물을 해시하거나 해석하기 전에 봉투의 타입과 크기를 검사한다.
     if type(manifest_raw) is not bytes or len(manifest_raw) > MAX_MANIFEST_BYTES:
         raise P0PresentedAContextAnnotationPacketV2Error(
             "packet manifest must be exact bytes within output cap"

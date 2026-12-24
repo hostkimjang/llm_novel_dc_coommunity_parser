@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import json
 import re
-import textwrap
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .prompts import BLIND_REREAD_PROMPT, TARGETED_EXPLANATION_PROMPT
+from ..domain.confidence import canonical_confidence_label, confidence_is
 
 
 WORK_DISCUSSION_TYPES = {
@@ -137,16 +137,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 
 def _normalize_confidence(value: Any) -> str:
-    raw = str(value or "").strip().lower()
-    if raw in {"max"}:
-        return "Max"
-    if raw in {"high"}:
-        return "High"
-    if raw in {"medium", "mid"}:
-        return "Medium"
-    if raw in {"low"}:
-        return "Low"
-    return "None"
+    return canonical_confidence_label(value)
 
 
 def _normalize_discussion_type(value: Any) -> str:
@@ -600,7 +591,8 @@ def parse_worker_logs(log_prefix: Path) -> Dict[str, Any]:
                     _append_excerpt(summary, raw)
                     continue
 
-                done_match = done_re.search(raw)
+                # 구형 로그와 같은 기준으로 집계하되 발췌문에는 원래 로그를 남긴다.
+                done_match = done_re.search(raw.replace("[OK] Post ", "✅ Post ", 1))
                 if done_match:
                     current_pid = _safe_int(done_match.group(1))
                     summary = ensure(current_pid)
@@ -651,7 +643,7 @@ def parse_worker_logs(log_prefix: Path) -> Dict[str, Any]:
                 if stage_complete_handled:
                     continue
 
-                query_match = query_re.search(raw)
+                query_match = query_re.search(raw.replace("] 검색: ", "] 🔍 검 ", 1))
                 if query_match:
                     summary["queries"].append(
                         {
@@ -1030,7 +1022,7 @@ class AuditRunner:
             search_labels.append("community_overfit")
         if (
             row.get("pipeline_is_relevant")
-            and row.get("pipeline_confidence") in {"High", "Medium"}
+            and confidence_is(row.get("pipeline_confidence"), "high", "medium")
             and not row.get("pipeline_heretic_url")
             and _safe_int(row.get("reason_evidence_diversity")) <= 2
         ):
@@ -1145,7 +1137,7 @@ class AuditRunner:
             risk_labels.append("coverage_gap")
 
         if blind:
-            blind_high = blind.get("confidence") in {"High", "Medium"}
+            blind_high = confidence_is(blind.get("confidence"), "high", "medium")
             if mismatch_class in {"relevance_disagreement", "title_disagreement"} and blind_high:
                 risk_labels.append("body_understanding_failure")
             if (
@@ -1174,7 +1166,7 @@ class AuditRunner:
             risk_labels.append("search_thrash_or_underreach")
 
         if (
-            row.get("pipeline_confidence") in {"High", "Medium"}
+            confidence_is(row.get("pipeline_confidence"), "high", "medium")
             and (_safe_int(row.get("reason_evidence_diversity")) <= 1 or not row.get("pipeline_heretic_url"))
             and mismatch_class != "match"
         ):

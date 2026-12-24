@@ -16,7 +16,7 @@ import marshal
 from pathlib import Path
 import re
 from types import MappingProxyType, ModuleType
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 from llm_batch.grounding import p0_actual_a_event_bytes as a_event_bytes
 from llm_batch.grounding import p0_actual_packet_contract as packet_contract
@@ -685,7 +685,7 @@ def _execute_packet_supervisor_state(
         expected_validator_measurement_manifest
     )
 
-    # Preflight every caller pin before touching the packet directory.
+    # 패킷 디렉터리에 접근하기 전에 호출자가 지정한 고정값을 모두 검사한다.
     for step_index in range(len(_STEP_SPECS)):
         _measure_and_match(expected_measurements, step_index)
 

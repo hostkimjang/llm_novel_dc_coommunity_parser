@@ -468,6 +468,22 @@ class PromotionDecision:
         return payload
 
 
+PUBLICATION_STATUSES: Tuple[str, ...] = ("published", "candidate_held", "rejected")
+
+
+def publication_status_for_decision(decision: PromotionDecision) -> str:
+    """공개 결정을 공개 여부 하나로 줄인다. 작품 식별 confidence와 따로 읽는 값이다.
+
+    ``published``는 제목을 공개했다는 뜻이다. ``candidate_held``는 후보를 남겼지만
+    공개하지 않았다는 뜻이다(``candidate_only``·``hold``). ``rejected``는 공개할 후보가 없다는 뜻이다.
+    """
+    if decision.publish_allowed:
+        return "published"
+    if decision.candidate_preserved:
+        return "candidate_held"
+    return "rejected"
+
+
 @dataclass(frozen=True)
 class PublishIdentity:
     official_title: Optional[str] = None
@@ -4563,6 +4579,36 @@ def edition_markers_in_text(value: Any) -> Tuple[str, ...]:
     )
 
 
+# 게시글이 괄호 없이 써도 특정 판본을 가리키는 표현. '연재'·'e'처럼 일반 문장에도
+# 흔한 짧은 표지는 괄호 표기만 인정한다.
+_EDITION_BARE_NAME_MARKERS = frozenset(
+    {"연재본", "단행본", "개정판", "합본", "특별판", "완전판", "전자책", "이북"}
+)
+
+
+def unnamed_edition_suffix_markers(
+    suffix_components: Iterable[Any], display_title: Any, source_text: Any,
+) -> Tuple[str, ...]:
+    """Return edition markers that only an official display title adds.
+
+    Every suffix component of the display title must be a bracketed edition
+    marker, and the original source text must name none of them, either
+    bracketed or as a distinctive bare word.  Otherwise the display suffix is
+    treated as ordinary title identity and an empty tuple is returned.
+    """
+    suffix = [str(component or "").casefold() for component in suffix_components or ()]
+    markers = edition_markers_in_text(display_title)
+    if not suffix or not markers or any(component not in markers for component in suffix):
+        return ()
+    normalized = unicodedata.normalize("NFKC", str(source_text or "")).casefold()
+    if set(markers).intersection(edition_markers_in_text(normalized)):
+        return ()
+    compact = re.sub(r"\s+", "", normalized)
+    if any(marker in compact for marker in set(markers).intersection(_EDITION_BARE_NAME_MARKERS)):
+        return ()
+    return markers
+
+
 def edition_markers_for_candidate_in_text(value: Any, candidate_title: str) -> Tuple[str, ...]:
     """Compatibility wrapper for a single original-text source."""
     return edition_markers_for_candidate_from_sources((("post_body", value),), candidate_title)
@@ -5392,6 +5438,7 @@ def apply_publish_contract(
     identity["publish_ledger"] = publish_ledger
     identity["publish_contract_input_fingerprint"] = contract.input_fingerprint
     identity["publish_contract_version"] = contract.contract_version
+    identity["publication_status"] = publication_status_for_decision(decision)
     identity["title_resolution_allowed"] = contract.trace.post_gate_identity.title_resolution_allowed
     identity["title_resolution_state"] = contract.trace.post_gate_identity.title_resolution_state
     identity["work_resolution"] = contract.trace.post_gate_identity.work_resolution

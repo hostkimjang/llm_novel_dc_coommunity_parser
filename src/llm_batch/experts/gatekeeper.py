@@ -19,11 +19,12 @@ from .prompts import (
 )
 from .utils import parse_json_with_think_removal, _ts, get_kiwi
 from ..grounding.candidate_generation import record_candidate_stage_receipt
+from ..domain.confidence import expert_confidence_label
 
 
 class GatekeeperExpert:
     """
-    🎭 Gatekeeper - Community Culture Analyst
+    Gatekeeper - Community Culture Analyst
     
     Responsibilities:
     - Classify posts (noise, work discussion, recommendation, etc.)
@@ -35,7 +36,7 @@ class GatekeeperExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Gatekeeper"
-        self.emoji = "🎭"
+        self.emoji = "GK"
         
         # Kiwi 형태소 분석기 (프로세스 전역 싱글톤)
         self.kiwi = get_kiwi()
@@ -83,7 +84,7 @@ class GatekeeperExpert:
         comments = comments or []
         rules_config = rules_config or {}
         
-        # Build post JSON for prompt
+        # 프롬프트에 넣을 게시글 JSON 구성
         post_json = self._build_post_json(post, comments)
         # 원본 OCR catalog와 원시 packet은 보존한다. 첫 모델 입력에서만 근거가 연결되지 않은 이름을 분리한다.
         deferred_identity, prompt_images = [], []
@@ -141,7 +142,7 @@ class GatekeeperExpert:
                 else block for block in post.get("content_blocks", [])
             ]
         
-        # Format prompt
+        # 프롬프트 구성
         user_prompt = GATEKEEPER_PROMPT.format(
             post_json=json.dumps(post_json, ensure_ascii=False, indent=2)
         )
@@ -149,7 +150,7 @@ class GatekeeperExpert:
         print(f"[{_ts()}][{self.emoji}] {self.name} 분석 시작: post_id={post.get('post_id')}", file=sys.stderr)
         
         try:
-            # Call LLM
+            # 모델 호출
             result = self._call_llm(
                 user_prompt,
                 post=identity_post,
@@ -158,7 +159,7 @@ class GatekeeperExpert:
             )
             result = self._remove_unsupported_author_ip_claim(result, post, comments)
             
-            # Enhance with Kiwi morphological analysis
+            # Kiwi 형태소 분석으로 보완
             if self.use_kiwi:
                 title = post.get("title", "")
                 kiwi_entities = self._extract_morphemes_kiwi(title)
@@ -167,26 +168,26 @@ class GatekeeperExpert:
             # 약칭을 임의의 정식 제목으로 자동 완성하는 초기 오염을 정리한다.
             result = self._prune_speculative_alias_expansions(result, identity_post)
             
-            # 🚨 코드 레벨 보강: 댓글에서 제목 답변 후보 추출
+            # 코드 레벨 보강: 댓글에서 제목 답변 후보 추출
             result = self._postprocess_comment_titles(result, post, comments, ctx=ctx)
             
-            # 🔥 이미지 전용 게시글 코드 레벨 감지
+            # 이미지 전용 게시글 코드 레벨 감지
             result = self._detect_image_only_post(result, identity_post, ctx=ctx)
             
-            # 🆕 장르 접두사 태그 파싱 (TS), BL) 등)
+            # 장르 접두사 태그 파싱 (TS), BL) 등)
             result = self._parse_genre_prefix_tags(result, post)
 
-            # 🆕 제목이 사실상 본문 1행 역할을 하는 커뮤니티 문체 감지
+            # 제목이 사실상 본문 1행 역할을 하는 커뮤니티 문체 감지
             # (예: "즉사무림 은영이 너무 불쌍해" + "어렵게 생긴 가족을 위해 죽는다니")
             result = self._detect_title_body_continuation(result, post, comments)
             
-            # 🆕 회차 번호 감지 (N화/N회/N일차 → 연재 작품 앵커)
+            # 회차 번호 감지 (N화/N회/N일차 → 연재 작품 앵커)
             result = self._detect_episode_numbers(result, post, comments)
             
-            # 🆕 제목 마스킹 감지 (ㅁㅁ, ■■ → 해독 불가 플래그)
+            # 제목 마스킹 감지 (ㅁㅁ, ■■ → 해독 불가 플래그)
             result = self._detect_title_masking(result, post)
             
-            # 🆕 Phase 11j: 장르 토론 / 추천 요청 코드 레벨 감지
+            # Phase 11j: 장르 토론 / 추천 요청 코드 레벨 감지
             result = self._detect_genre_discussion_patterns(result, post, comments)
 
             # 의견 접두사/잔여부 문맥이 준비된 뒤 다시 한 번 제목 후보를 정제한다.
@@ -196,19 +197,19 @@ class GatekeeperExpert:
                 _detected_entities.get("possible_titles") or [],
             )
             
-            # 🆕 플랫폼 기능/장애 불만 패턴 감지
+            # 플랫폼 기능/장애 불만 패턴 감지
             result = self._detect_meta_platform_issue_patterns(result, post, comments)
             
-            # 🆕 다작/순서 질문 감지 (작가 전작 순서, A->B->C 체인 등)
+            # 다작/순서 질문 감지 (작가 전작 순서, A->B->C 체인 등)
             result = self._detect_multi_work_order_patterns(result, post, comments)
             
             elapsed = time.time() - start_time
             
-            # 제안 2: Gatekeeper의 신뢰도를 ctx에 저장
+            # 제안 2: Gatekeeper가 스스로 매긴 confidence 라벨을 ctx에 저장
             if ctx:
-                confidence_str = result.get("confidence", "medium")
-                confidence_map = {"high": 0.8, "medium": 0.6, "low": 0.4}
-                ctx.expert_confidence["gatekeeper"] = confidence_map.get(confidence_str, 0.6)
+                ctx.expert_confidence["gatekeeper"] = expert_confidence_label(
+                    result.get("confidence"), default="medium"
+                )
             
             print(f"[{_ts()}][{self.emoji}] {self.name} 완료 ({elapsed:.1f}s): "
                   f"is_noise={result.get('is_noise')}, post_type={result.get('post_type')}", 
@@ -219,7 +220,7 @@ class GatekeeperExpert:
         except Exception as e:
             elapsed = time.time() - start_time
             print(f"[{_ts()}][{self.emoji}] {self.name} 오류 ({elapsed:.1f}s): {e}", file=sys.stderr)
-            # Return safe default
+            # 오류 시 기본값 반환
             return self._default_result(str(e))
     
     @staticmethod
@@ -263,7 +264,7 @@ class GatekeeperExpert:
 
     def _build_post_json(self, post: Dict[str, Any], comments: List[str]) -> Dict[str, Any]:
         """Build simplified post JSON for the prompt."""
-        # Extract text content
+        # 본문 텍스트 추출
         content_texts = []
         image_evidence = []
         enriched_image_urls = {
@@ -314,7 +315,7 @@ class GatekeeperExpert:
             "post_ip": post.get("post_ip") or post.get("author_ip") or post.get("ip") or None,
             "content": content_texts,
             "title_body_joined_preview": title_body_joined,
-            "comments": comments[:10],  # Limit comments
+            "comments": comments[:10],  # 댓글 수 제한
         }
         if image_evidence:
             result["image_evidence"] = image_evidence
@@ -331,7 +332,7 @@ class GatekeeperExpert:
         if comment_dialogue:
             result["comment_dialogue_context"] = comment_dialogue[:10]
         
-        # 🔥 이미지 전용 게시글 정보 추가
+        # 이미지 전용 게시글 정보 추가
         if total_blocks > 0:
             result["_content_stats"] = {
                 "total_blocks": total_blocks,
@@ -468,7 +469,7 @@ class GatekeeperExpert:
             if sum(item.endswith("쨩") for item in friends) < 2:
                 return []
             original = " ".join([title, *items])
-            # An explicit source relation takes priority over list shape.
+            # 목록 형태보다 출처에 명시된 관계를 우선한다.
             if re.search(r"\d{1,3}(?:\.\d{1,3}){1,3}\s*(?:은|는|=|→|:|의\s*별명은)\s*\S+쨩", original):
                 return []
             return friends
@@ -510,7 +511,7 @@ class GatekeeperExpert:
             {"role": "user", "content": user_prompt},
         ]
         
-        # Use streaming for progress visibility
+        # 진행 상황을 볼 수 있도록 스트리밍을 사용한다.
         response_text = self.llm._stream_chat_http(
             messages=messages,
             tag="gatekeeper",
@@ -518,7 +519,7 @@ class GatekeeperExpert:
             max_tokens=self._resolve_max_tokens(),
         )
         
-        # Parse JSON
+        # JSON 해석
         return self._parse_json_response(response_text)
     
     def _parse_json_response(self, text: str) -> Dict[str, Any]:
@@ -578,7 +579,7 @@ class GatekeeperExpert:
         candidates = set()
         
         try:
-            # Tokenize with Kiwi
+            # Kiwi로 토큰 분리
             result = self.kiwi.tokenize(title)
             
             # Extract nouns (명사)
@@ -586,18 +587,18 @@ class GatekeeperExpert:
                 form = token.form
                 tag = token.tag
                 
-                # Include all noun types
+                # 모든 명사 유형 포함
                 if tag in ('NNG', 'NNP', 'NNB'):  # 일반명사, 고유명사, 의존명사
                     if len(form) >= 2:  # 2글자 이상
                         candidates.add(form)
                 
-                # Include foreign words (SL, SH, SN)
+                # 외국어와 숫자(SL, SH, SN) 포함
                 elif tag in ('SL', 'SH', 'SN'):  # 외국어, 한자, 숫자
                     if len(form) >= 1:  # 1글자 이상 (영문 약어 포함)
                         candidates.add(form)
             
             # Extract compound patterns (복합 명사 패턴)
-            # Split title into all possible 2+ character segments
+            # 제목에서 두 글자 이상인 모든 연속 구간을 추출한다.
             # OPT: 공백/구두점/조사만으로 구성된 세그먼트는 제외
             _JOSA_CHARS = set('을를이가는은의에서와과도만으로부터')
             raw_segments: list[str] = []
@@ -674,14 +675,14 @@ class GatekeeperExpert:
         detected = llm_result.get("detected_entities") or {}
         llm_titles = detected.get("possible_titles") or []
         
-        # Combine and deduplicate (preserve order: LLM first, then Kiwi)
-        combined = list(llm_titles)  # Start with LLM results
+        # 결과를 합친 뒤 순서를 유지하며 중복을 제거한다.
+        combined = list(llm_titles)  # 모델 결과를 Kiwi보다 앞에 둔다.
         
         for entity in kiwi_entities:
             if entity not in combined:
                 combined.append(entity)
         
-        # 🆕 커뮤니티 접두어 패턴 정제: "소신발언)", "스포)" 등 제거
+        # 커뮤니티 접두어 패턴 정제: "소신발언)", "스포)" 등 제거
         from ..domain.rules import COMMUNITY_PREFIX_PATTERNS
         cleaned = []
         for title in combined:
@@ -699,7 +700,7 @@ class GatekeeperExpert:
                 if _stripped not in cleaned:
                     cleaned.append(_stripped)
                 print(
-                    f"[{_ts()}][{self.emoji}] 🏷️ 커뮤니티 접두어 제거: '{_t}' → '{_stripped}'",
+                    f"[{_ts()}][{self.emoji}] 커뮤니티 접두어 제거: '{_t}' → '{_stripped}'",
                     file=sys.stderr,
                 )
             else:
@@ -715,7 +716,7 @@ class GatekeeperExpert:
         detected = llm_result.get("detected_entities") or {}
         combined = detected.get("possible_titles") or combined
 
-        # Update result
+        # 결과 갱신
         detected["possible_titles"] = combined
         llm_result["detected_entities"] = detected
         
@@ -795,7 +796,7 @@ class GatekeeperExpert:
             ]
             result["detected_entities"] = detected
             print(
-                f"[{_ts()}][{self.emoji}] 🧹 추정 확장 제목 제거: {removed[:4]}",
+                f"[{_ts()}][{self.emoji}] 추정 확장 제목 제거: {removed[:4]}",
                 file=sys.stderr,
             )
 
@@ -865,7 +866,7 @@ class GatekeeperExpert:
             result["detected_entities"] = detected
             result["key_terms"] = filtered_key_terms
             print(
-                f"[{_ts()}][{self.emoji}] 🧹 DC 의견 문장조각 후보 제거: {removed[:5]}",
+                f"[{_ts()}][{self.emoji}] DC 의견 문장조각 후보 제거: {removed[:5]}",
                 file=sys.stderr,
             )
 
@@ -928,7 +929,7 @@ class GatekeeperExpert:
                 if not (isinstance(tok, str) and tok.strip() in removed_set)
             ]
             print(
-                f"[{_ts()}][{self.emoji}] 🧹 중첩 제목 파편 제거: {removed[:6]}",
+                f"[{_ts()}][{self.emoji}] 중첩 제목 파편 제거: {removed[:6]}",
                 file=sys.stderr,
             )
         return result
@@ -1011,13 +1012,11 @@ class GatekeeperExpert:
         post_text = " ".join([title, *body_parts])
         post_norm = norm(post_text)
 
-        # Mere repetition in the body may be ordinary opinion. Reuse the
-        # surface only when Gatekeeper already named it as a work or the post
-        # explicitly relates it to a title/alias.
+        # 본문에서 반복되는 말은 단순한 감상일 수 있다. Gatekeeper가 작품으로 분류했거나
+        # 게시글에서 제목이나 약칭과 직접 연결한 표현만 다시 쓴다.
         if candidate_norm in post_norm and candidate_norm in {norm(anchor) for anchor in (post_anchors or [])}:
             return "post_title_anchor"
-        # The caller checks affirmative relation clauses separately. Do not
-        # infer a relation from two surfaces merely co-occurring in the packet.
+        # 관계를 확인하는 긍정문은 호출부에서 따로 검사한다. 두 표현이 함께 등장했다는 이유만으로 관계를 추론하지 않는다.
         if re.search(
             r"(?:제목|작품명|소설명|원제|풀네임|정식\s*명칭)\s*(?:이|가|은|는)?\s*(?:뭐|무엇|뭔|알려|찾|궁금)|"
             r"(?:제목|작품명|소설명|원제|풀네임)\s*[?？]|"
@@ -1175,7 +1174,7 @@ class GatekeeperExpert:
         
         if comment_title_candidates:
             print(
-                f"[{_ts()}][{self.emoji}] 📝 댓글 제목 후보 추출: {comment_title_candidates}"
+                f"[{_ts()}][{self.emoji}] 댓글 제목 후보 추출: {comment_title_candidates}"
                 f"{' (possible_titles 보류)' if not _allow_comment_title_merge else ''}",
                 file=sys.stderr,
             )
@@ -1252,15 +1251,15 @@ class GatekeeperExpert:
         if not first_body:
             return result
 
-        # Basic noise guards: links/code-like body are not continuation signals.
+        # 링크나 코드처럼 보이는 본문은 제목에서 이어진 문장으로 보지 않는다.
         first_body_norm = first_body.replace(" ", "")
         if first_body_norm.startswith("http") or first_body_norm.startswith("www."):
             return result
         if re.search(r"[{}<>]|```", first_body):
             return result
 
-        # Heuristic: title looks like an unfinished lead and body starts as continuation.
-        # Keep this broad and language-generic for Korean community posts.
+        # 제목이 미완성 문장처럼 보이고 본문이 그 뒤를 잇는지 확인한다.
+        # 한국어 커뮤니티의 다양한 표현을 포괄하도록 특정 문구에 한정하지 않는다.
         unfinished_suffix = (
             "는데", "ㄴ데", "지만", "더니", "같은데", "인듯", "인 거", "인가", "인가요",
             "너무", "진짜", "왜", "어떻게", "불쌍해", "아쉽네", "맞지", "맞는듯",
@@ -1285,7 +1284,7 @@ class GatekeeperExpert:
         result["context_clues"] = context_clues
 
         print(
-            f"[{_ts()}][{self.emoji}] 🧩 제목-본문 연속문 감지: "
+            f"[{_ts()}][{self.emoji}] 제목-본문 연속문 감지: "
             f"title='{title_core[:28]}', body='{first_body[:28]}'",
             file=sys.stderr,
         )
@@ -1376,7 +1375,7 @@ class GatekeeperExpert:
             result["post_type"] = "recommendation"
 
         print(
-            f"[{_ts()}][{self.emoji}] 🧭 다작/순서질문 감지: "
+            f"[{_ts()}][{self.emoji}] 다작/순서질문 감지: "
             f"order_hits={order_hits[:4]}, arrow={has_arrow_chain}, "
             f"author_focus={has_author_focus}, list_like={list_like_count} "
             f"→ post_type '{old_type}' -> '{result.get('post_type')}'",
@@ -1520,7 +1519,7 @@ class GatekeeperExpert:
     def get_search_queries(self, result: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Extract search queries from result, sorted by priority."""
         requests = result.get("search_requests", [])
-        # Sort by priority (1=highest)
+        # 우선순위순 정렬(1이 가장 높음)
         return sorted(requests, key=lambda x: x.get("priority", 99))
 
     def _detect_image_only_post(
@@ -1530,7 +1529,7 @@ class GatekeeperExpert:
         ctx: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        🔥 이미지 전용 게시글 코드 레벨 감지
+        이미지 전용 게시글 코드 레벨 감지
         
         content_blocks가 모두 이미지(type=image)이고 텍스트가 없는 경우,
         LLM이 이를 감지하지 못했을 때 코드 레벨에서 image_post로 강제 분류.
@@ -1589,7 +1588,7 @@ class GatekeeperExpert:
             result["noise_reason"] = None
             result["post_type"] = "work_discussion"
             print(
-                f"[{_ts()}][{self.emoji}] 🖼️ 작품상세 스샷 감지: "
+                f"[{_ts()}][{self.emoji}] 작품상세 스샷 감지: "
                 f"post_type='{current_post_type}' → 'work_discussion' (image-only 예외)",
                 file=sys.stderr,
             )
@@ -1617,7 +1616,7 @@ class GatekeeperExpert:
         if image_blocks and total_text_len < 10:
             if work_surface_signal:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🖼️ 이미지 전용 가드 스킵: "
+                    f"[{_ts()}][{self.emoji}] 이미지 전용 가드 스킵: "
                     f"작품상세 스샷 강신호 감지 (image={len(image_blocks)}, text={total_text_len}자)",
                     file=sys.stderr,
                 )
@@ -1637,7 +1636,7 @@ class GatekeeperExpert:
             )
             
             print(
-                f"[{_ts()}][{self.emoji}] 🖼️ 이미지 전용 감지: "
+                f"[{_ts()}][{self.emoji}] 이미지 전용 감지: "
                 f"post_type='{old_type}' → 'image_post' "
                 f"(image={len(image_blocks)}, text={total_text_len}자)",
                 file=sys.stderr,
@@ -1653,7 +1652,7 @@ class GatekeeperExpert:
         post: Dict[str, Any],
     ) -> Dict[str, Any]:
         """
-        🆕 장르 접두사 태그 파싱
+        장르 접두사 태그 파싱
         
         DC 갤러리 관행: 제목 앞에 "TS) 골렘이 어떻게 우는거지" 형태로
         장르 태그를 붙이는 패턴. 또한 "챗생사) 꺾였구나" 같이 약칭+) 형태도 포함.
@@ -1685,7 +1684,7 @@ class GatekeeperExpert:
                 genre_hints.append(genre_hint)
                 remaining_title = remaining_title[len(prefix):].strip()
                 print(
-                    f"[{_ts()}][{self.emoji}] 🏷️ 장르 접두사 감지: '{prefix}' → 힌트='{genre_hint}'",
+                    f"[{_ts()}][{self.emoji}] 장르 접두사 감지: '{prefix}' → 힌트='{genre_hint}'",
                     file=sys.stderr,
                 )
                 break
@@ -1715,12 +1714,12 @@ class GatekeeperExpert:
                             possible_titles.append(abbrev)
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧹 접두사 약칭 제외: '{abbrev})' "
+                            f"[{_ts()}][{self.emoji}] 접두사 약칭 제외: '{abbrev})' "
                             f"(DC 의견 태그로 판단, key_terms/possible_titles 미추가)",
                             file=sys.stderr,
                         )
                     print(
-                        f"[{_ts()}][{self.emoji}] 🏷️ 약칭 접두사 감지: '{abbrev})' "
+                        f"[{_ts()}][{self.emoji}] 약칭 접두사 감지: '{abbrev})' "
                         f"→ 나머지='{remaining_after[:30]}'",
                         file=sys.stderr,
                     )
@@ -1745,12 +1744,12 @@ class GatekeeperExpert:
                             possible_titles.append(nested_abbrev)
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧹 중첩 접두사 제외: '{nested_abbrev})' "
+                            f"[{_ts()}][{self.emoji}] 중첩 접두사 제외: '{nested_abbrev})' "
                             f"(DC 의견 태그로 판단)",
                             file=sys.stderr,
                         )
                     print(
-                        f"[{_ts()}][{self.emoji}] 🏷️ 중첩 접두사 감지: '{nested_abbrev})'",
+                        f"[{_ts()}][{self.emoji}] 중첩 접두사 감지: '{nested_abbrev})'",
                         file=sys.stderr,
                     )
         
@@ -1775,7 +1774,7 @@ class GatekeeperExpert:
         comments: List[str],
     ) -> Dict[str, Any]:
         """
-        🆕 회차 번호 감지 (N화/N회/N일차 등)
+        회차 번호 감지 (N화/N회/N일차 등)
         
         "수호룡 550화", "■■세계 1234회", "방티알 1034일차" 등의 패턴.
         회차 숫자가 있으면 "연재 작품 논의"가 거의 확실하므로 강한 앵커 신호로 본다.
@@ -1833,7 +1832,7 @@ class GatekeeperExpert:
                     and not character_anchors
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 📺 회차 후보 보류: "
+                        f"[{_ts()}][{self.emoji}] 회차 후보 보류: "
                         f"'{matched_text}' (title-body continuation + 편 단위 수량 가능성)",
                         file=sys.stderr,
                     )
@@ -1851,7 +1850,7 @@ class GatekeeperExpert:
             if result.get("is_noise") and result.get("post_type") != "image_post":
                 ep_text = all_matches[0]["matched_text"]
                 print(
-                    f"[{_ts()}][{self.emoji}] 📺 회차 번호 감지 + noise 해제: "
+                    f"[{_ts()}][{self.emoji}] 회차 번호 감지 + noise 해제: "
                     f"'{ep_text}' → 연재 작품 논의 확실",
                     file=sys.stderr,
                 )
@@ -1861,7 +1860,7 @@ class GatekeeperExpert:
                     result["post_type"] = "work_discussion"
             else:
                 print(
-                    f"[{_ts()}][{self.emoji}] 📺 회차 번호 감지: "
+                    f"[{_ts()}][{self.emoji}] 회차 번호 감지: "
                     f"'{all_matches[0]['matched_text']}' (작품 앵커 신호)",
                     file=sys.stderr,
                 )
@@ -1876,9 +1875,9 @@ class GatekeeperExpert:
         post: Dict[str, Any],
     ) -> Dict[str, Any]:
         """
-        🆕 제목 마스킹 감지 (ㅁㅁ세계, ■■세계 등)
+        제목 마스킹 감지 (ㅁㅁ세계, ■■세계 등)
         
-        갤러리 사용자가 의도적으로 작품명을 ㅁㅁ, ■■ 등으로 가리는 패턴.
+        갤러리 사용자가 의도적으로 작품명을 ㅁㅁ, ■등으로 가리는 패턴.
         이 경우 Decoder가 해독을 시도해도 정보 자체가 없으므로,
         "해독 불가"를 정당한 판정으로 인정하는 플래그를 설정.
         
@@ -1900,7 +1899,7 @@ class GatekeeperExpert:
                 result["context_clues"] = context_clues
                 
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔒 제목 마스킹 감지: "
+                    f"[{_ts()}][{self.emoji}] 제목 마스킹 감지: "
                     f"'{mask_pattern}' in '{title[:30]}' → 해독 불가 플래그 설정",
                     file=sys.stderr,
                 )
@@ -1919,7 +1918,7 @@ class GatekeeperExpert:
         comments: List[str],
     ) -> Dict[str, Any]:
         """
-        🆕 Phase 11j: 장르 토론 / 추천 요청 코드 레벨 감지
+        Phase 11j: 장르 토론 / 추천 요청 코드 레벨 감지
         
         LLM이 놓치는 장르 토론 패턴을 코드 레벨에서 감지하여
         context_clues에 플래그를 설정. 후속 전문가가 이를 참고.
@@ -1968,7 +1967,7 @@ class GatekeeperExpert:
                 context_clues["dc_opinion_prefix"] = kw
                 context_clues["dc_opinion_remainder"] = pat.sub("", title).strip()
                 print(
-                    f"[{_ts()}][{self.emoji}] 🏷️ DC 의견 접두사 감지: "
+                    f"[{_ts()}][{self.emoji}] DC 의견 접두사 감지: "
                     f"'{kw})' in '{title[:40]}' → 작품명 아닌 의견 태그",
                     file=sys.stderr,
                 )
@@ -1993,7 +1992,7 @@ class GatekeeperExpert:
             context_clues["genre_discussion_indicators"] = _genre_indicators_found
             context_clues["genre_archetypes_in_title"] = _archetype_in_title
             print(
-                f"[{_ts()}][{self.emoji}] 🎭 장르 토론 제목 감지: "
+                f"[{_ts()}][{self.emoji}] 장르 토론 제목 감지: "
                 f"아키타입={_archetype_in_title}, 지시어={_genre_indicators_found} "
                 f"in '{title[:40]}'",
                 file=sys.stderr,
@@ -2009,7 +2008,7 @@ class GatekeeperExpert:
             _flags.append("recommendation_request:llm_intent")
             context_clues["is_recommendation_request"] = True
             print(
-                f"[{_ts()}][{self.emoji}] 🔍 추천 요청(LLM 신호) 감지: "
+                f"[{_ts()}][{self.emoji}] 추천 요청(LLM 신호) 감지: "
                 f"post_type='{result.get('post_type')}', "
                 f"is_asking_recommendation={bool(context_clues.get('is_asking_recommendation'))}",
                 file=sys.stderr,
@@ -2030,7 +2029,7 @@ class GatekeeperExpert:
                     _flags.append(f"genre_negation:{neg_pat}")
                     context_clues["genre_negation_detected"] = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 장르 소재 부정 표현: "
+                        f"[{_ts()}][{self.emoji}] 장르 소재 부정 표현: "
                         f"'{neg_pat}' + 장르키워드 → 소재 토론 확정",
                         file=sys.stderr,
                     )
@@ -2046,7 +2045,7 @@ class GatekeeperExpert:
             context_clues["is_comparison_post"] = True
             context_clues["comparison_type"] = _comparison_match.group(1)
             print(
-                f"[{_ts()}][{self.emoji}] ⚖️ 비교 패턴 감지: "
+                f"[{_ts()}][{self.emoji}] 비교 패턴 감지: "
                 f"'신작...{_comparison_match.group(1)}' in '{title[:40]}' "
                 f"→ 비교 대상은 주제가 아님",
                 file=sys.stderr,
@@ -2070,7 +2069,7 @@ class GatekeeperExpert:
                 context_clues["comparison_type"] = _comp_type
                 context_clues["comparison_target"] = _comp_target
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚖️ 본문 비교 패턴 감지: "
+                    f"[{_ts()}][{self.emoji}] 본문 비교 패턴 감지: "
                     f"'{_comp_target} {_comp_type}' → 비교 대상은 주제가 아님",
                     file=sys.stderr,
                 )
@@ -2088,7 +2087,7 @@ class GatekeeperExpert:
             context_clues["numeric_author_id"] = _author_num
             context_clues["numeric_author_suffix"] = _author_suffix
             print(
-                f"[{_ts()}][{self.emoji}] 🔢 숫자 작가 닉네임 감지: "
+                f"[{_ts()}][{self.emoji}] 숫자 작가 닉네임 감지: "
                 f"'{_author_num}{_author_suffix}' → 작가 닉네임이지 작품명이 아님",
                 file=sys.stderr,
             )
@@ -2131,7 +2130,7 @@ class GatekeeperExpert:
             if current_post_type in ("work_discussion", "unknown"):
                 result["post_type"] = "genre_discussion"
             print(
-                f"[{_ts()}][{self.emoji}] 🧪 역할어/평가문 기반 트로프 일반론 감지: "
+                f"[{_ts()}][{self.emoji}] 역할어/평가문 기반 트로프 일반론 감지: "
                 f"roles={_role_hits[:4]}, eval={_eval_hits[:4]} "
                 f"→ post_type '{current_post_type}' -> '{result.get('post_type')}'",
                 file=sys.stderr,
@@ -2153,7 +2152,7 @@ class GatekeeperExpert:
             if _strong_genre and current_post_type not in ("genre_discussion", "noise"):
                 result["post_type"] = "genre_discussion"
                 print(
-                    f"[{_ts()}][{self.emoji}] 🎭 post_type 보정: "
+                    f"[{_ts()}][{self.emoji}] post_type 보정: "
                     f"'{current_post_type}' → 'genre_discussion' (장르토론+부정표현)",
                     file=sys.stderr,
                 )
@@ -2256,7 +2255,7 @@ class GatekeeperExpert:
         result["search_requests"] = search_requests
 
         print(
-            f"[{_ts()}][{self.emoji}] 🧰 meta_platform 이슈 감지: "
+            f"[{_ts()}][{self.emoji}] meta_platform 이슈 감지: "
             f"post_type='{old_type}'→'{result.get('post_type')}', "
             f"is_noise={old_noise}→{result.get('is_noise')}, "
             f"keywords={context_clues.get('platform_issue_keywords')}",

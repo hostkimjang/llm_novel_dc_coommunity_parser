@@ -338,7 +338,7 @@ RETURN ONLY THE JSON OUTPUT.
 
 class DiscourseAnalyzer:
     """
-    📖 Discourse Analyzer - 담론 분석가
+    Discourse Analyzer - 담론 분석가
     
     역할:
     - 글의 도메인 컨텍스트 파악 (웹소설 vs 의료 vs 기술 vs 일상)
@@ -350,7 +350,7 @@ class DiscourseAnalyzer:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "DiscourseAnalyzer"
-        self.emoji = "📖"
+        self.emoji = "DISC"
     
     def analyze(
         self,
@@ -377,10 +377,10 @@ class DiscourseAnalyzer:
         post = post or {}
         comments = comments or []
         
-        # Build post JSON
+        # 게시글을 JSON으로 구성한다.
         post_json = self._build_post_json(post, comments)
         
-        # Format prompt
+        # 프롬프트 구성
         user_prompt = DISCOURSE_PROMPT.format(
             post_json=json.dumps(post_json, ensure_ascii=False, indent=2)
         )
@@ -447,7 +447,7 @@ class DiscourseAnalyzer:
             if raw_domain_evidence and all(isinstance(v, (int, float)) for v in raw_domain_evidence):
                 numeric_domain_evidence = True
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ discourse domain_evidence 숫자 배열 감지 → 문자열 증거로 정리",
+                    f"[{_ts()}][{self.emoji}] [WARN] discourse domain_evidence 숫자 배열 감지 → 문자열 증거로 정리",
                     file=sys.stderr,
                 )
             for item in raw_domain_evidence:
@@ -460,7 +460,7 @@ class DiscourseAnalyzer:
         if numeric_domain_evidence and not domain_evidence:
             domain_evidence = self._fallback_domain_evidence(post_json)
             print(
-                f"[{_ts()}][{self.emoji}] 🛡️ discourse domain_evidence 복구: "
+                f"[{_ts()}][{self.emoji}] discourse domain_evidence 복구: "
                 f"{len(domain_evidence)}개 (title/content 기반)",
                 file=sys.stderr,
             )
@@ -877,7 +877,7 @@ OUTPUT JSON:
                 return parsed
         except Exception as exc:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ semantic seed review 실패: {exc}",
+                f"[{_ts()}][{self.emoji}] [WARN] semantic seed review 실패: {exc}",
                 file=sys.stderr,
             )
         return None
@@ -1009,8 +1009,8 @@ OUTPUT JSON:
                 "state": "author_names_image_title", "source": "author_spans",
                 "matched_title": shared_title,
             }
-        # A deictic title with no independent body points at the attachment;
-        # a serialized-work title plus a separate opinion does not.
+        # 독립적인 본문 없이 지시어만 담긴 제목은 첨부물을 가리킨다.
+        # 연재 작품명에 별도의 의견이 붙은 경우는 제외한다.
         title = str(post_json.get("title") or "").strip()
         body = [str(item or "").strip() for item in (post_json.get("content") or []) if str(item or "").strip()]
         image_reference = bool(re.search(
@@ -1744,7 +1744,7 @@ OUTPUT JSON:
             "author_spans": author_spans[:16],
             "quoted_evidence": quoted_evidence[:12],
             "image_evidence": image_evidence[:12],
-            "comments": comments[:15],  # More comments for better context
+            "comments": comments[:15],  # 맥락 파악을 위해 댓글을 더 포함한다.
         }
         comment_context = post.get("comment_context_lines") or []
         if comment_context:
@@ -1768,7 +1768,7 @@ OUTPUT JSON:
         ctx: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Call LLM and parse JSON response."""
-        print(f"[{_ts()}][llm-stream] ▶ {self.name.lower()} 토큰 생성 시작...", file=sys.stderr)
+        print(f"[{_ts()}][llm-stream] {self.name.lower()} 토큰 생성 시작...", file=sys.stderr)
         
         try:
             system_content = build_discourse_system_prompt(
@@ -1797,7 +1797,7 @@ OUTPUT JSON:
                 max_tokens=_max_tokens,
             )
             
-            # Parse JSON (handle any formatting issues)
+            # 형식 오류를 보정하며 JSON을 읽는다.
             result = parse_json_with_think_removal(response_text)
             
             return result
@@ -1904,7 +1904,7 @@ OUTPUT JSON:
             analysis["consistency_note"] = f"{cur_note} | {note}".strip(" |")
 
         print(
-            f"[{_ts()}][{self.emoji}] 🛡️ 매체 과단정 보정: speculative={sorted(speculative_groups)}",
+            f"[{_ts()}][{self.emoji}] 매체 과단정 보정: speculative={sorted(speculative_groups)}",
             file=sys.stderr,
         )
         return analysis

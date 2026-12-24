@@ -10,13 +10,12 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import threading
 import time
 import uuid
 
 from ..ledger.recovery_provider_journal import (
-    RecoveryProviderJournal, RecoveryProviderJournalError, canonical_bytes,
+    RecoveryProviderJournal, canonical_bytes,
     canonical_sha256, configuration, request_identity, require, FLAGS,
 )
 from ..ledger import recovery_execution_journal as files

@@ -137,4 +137,31 @@ def build_arg_parser(*, add_help: bool) -> argparse.ArgumentParser:
         action="store_true",
         help="Allow Docker shard up/recreate in small goal/test runs. Requires --auto-up-shards or --auto-recreate-shards.",
     )
+    parser.add_argument(
+        "--pipeline-engine",
+        choices=["agentic", "hybrid-m3", "hybrid-m3-fast"],
+        default="agentic",
+        help="실행 파이프라인 엔진 선택 (기본: agentic; hybrid-m3=카탈로그+T1/T2+메타게이트+좁은반증검증기; hybrid-m3-fast=업그레이드1 단독)",
+    )
+    parser.add_argument(
+        "--hybrid-catalog",
+        default=None,
+        help="hybrid-m3 엔진용 SQLite 작품 카탈로그 경로 (예: catalog_v25.sqlite)",
+    )
+    parser.add_argument(
+        "--hybrid-official-catalog",
+        default=None,
+        help="hybrid-m3 공식 플랫폼 스냅샷 SQLite 경로. 선택한 상품은 현재 공식 상세 페이지로 검증합니다.",
+    )
+    parser.add_argument(
+        "--hybrid-meta-cache",
+        default=None,
+        help="hybrid-m3 엔진용 공식 페이지 메타데이터 캐시 JSON 경로(선택)",
+    )
+    parser.add_argument(
+        "--hybrid-adversarial",
+        choices=["on", "off"],
+        default=None,
+        help="hybrid-m3 2단계 좁은 반증 검증기 사용 여부 (미지정 시 hybrid-m3=on, hybrid-m3-fast=off)",
+    )
     return parser

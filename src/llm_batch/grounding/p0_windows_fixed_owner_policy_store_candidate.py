@@ -22,7 +22,6 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 from typing import Any, Mapping
 
 from . import p0_external_owner_asymmetric_signature as asymmetric

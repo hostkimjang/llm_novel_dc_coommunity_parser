@@ -27,7 +27,7 @@ import hmac
 import json
 import re
 import uuid
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from . import p0_windows_native_observer_profile_contract as observer_profile
 from . import p0_windows_owner_deployment_projection as deployment
@@ -109,9 +109,8 @@ _FORBIDDEN_VERIFIER_SIDS = _BROAD_OR_PRIVILEGED_GROUP_SIDS | {
     "S-1-5-18",  # LocalSystem
 }
 
-# Order of the NIST P-256 curve.  Detached signatures must be structurally
-# canonical (including low-S) even though this component does not verify the
-# signature against a bootstrap key.
+# NIST P-256 곡선의 위수다. 이 구성 요소에서 초기 키로 서명을 검증하지 않더라도
+# 분리 서명은 low-S를 포함한 표준 구조를 따라야 한다.
 _P256_ORDER = int(
     "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551",
     16,

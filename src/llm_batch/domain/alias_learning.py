@@ -7,6 +7,8 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 
+from .confidence import confidence_rank
+
 
 SCHEMA = "source_bound_alias_learning_v3"
 EXTERNAL_SCHEMA = "source_bound_alias_learning_v4"
@@ -15,7 +17,6 @@ _ASSERTION_KEYS = {"title", "alias_surface", "support_surface", "source_url", "s
                    "source_row_sha256", "source_text_sha256", "assertion_sentence_sha256"}
 _WORD = r"0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_"
 _PARTICLE = r"(?:에서|에게|한테|으로|하고|처럼|까지|부터|은|는|이|가|을|를|의|도|만|에|와|과|랑|로)?"
-_RANK = {"max": 4, "high": 3, "medium": 2, "mid": 2, "low": 1}
 
 
 def _key(value):
@@ -27,7 +28,7 @@ def _sha(value):
 
 
 def _rank(value):
-    return _RANK.get(value.lower().strip(), 0) if isinstance(value, str) else 0
+    return confidence_rank(value, numeric=False)
 
 
 def capture_alias_source(post):

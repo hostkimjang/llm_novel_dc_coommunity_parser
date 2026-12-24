@@ -15,7 +15,7 @@ from ..ledger.publication_commit import (
     PUBLICATION_COMMIT_EVENT_SCHEMA, PublicationCommitRegistry, build_publication_scope_descriptor,
     commit_publication_result, validate_publication_result_commit,
 )
-from ..ledger.recovery_provider_journal import canonical_bytes, canonical_sha256
+from ..ledger.recovery_provider_journal import canonical_sha256
 from ..ledger.recovery_native_journal import require
 from ..measurement.recovery_native_source import read_native_provider_evidence
 from .recovery_native_context import NativeRecoveryCapture, require_evidence

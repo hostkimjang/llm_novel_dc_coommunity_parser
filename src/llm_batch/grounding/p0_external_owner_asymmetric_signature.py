@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import ctypes
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -364,9 +363,9 @@ def public_key_fingerprint_sha256(
     y = _decode_base64(
         public_key_y_base64, length=32, label="public_key_y_base64"
     )
-    # RFC 5480 id-ecPublicKey + prime256v1, uncompressed SEC1 point.  Pinning
-    # the canonical DER SubjectPublicKeyInfo avoids provider-specific blob
-    # fingerprints while CNG still consumes the exact same X/Y coordinates.
+    # RFC 5480의 id-ecPublicKey와 prime256v1, 압축하지 않은 SEC1 점을 사용한다.
+    # 표준 DER SubjectPublicKeyInfo로 지문을 고정해 공급자별 바이너리 형식에 따른 차이를 없앤다.
+    # CNG에는 동일한 X, Y 좌표를 전달한다.
     return hashlib.sha256(_P256_SPKI_PREFIX + x + y).hexdigest()
 
 

@@ -15,7 +15,6 @@ Evidence-Based Re-Interpretation Specialist.
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -174,7 +173,7 @@ RETURN ONLY THE JSON."""
 
 class SynthesizerExpert:
     """
-    🔬 Synthesizer — 증거 기반 종합 재해석기
+    Synthesizer — 증거 기반 종합 재해석기
 
     모든 전문가 분석 완료 후, 축적된 증거를 바탕으로
     원본 게시글을 처음부터 다시 읽고 심층 해석합니다.
@@ -183,7 +182,7 @@ class SynthesizerExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Synthesizer"
-        self.emoji = "🔬"
+        self.emoji = "SYN"
 
     @staticmethod
     def _hidden_reference_dicts(hidden: Any) -> List[Dict[str, Any]]:

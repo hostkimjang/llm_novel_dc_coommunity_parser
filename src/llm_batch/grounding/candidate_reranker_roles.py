@@ -31,8 +31,8 @@ _SUCCESS = frozenset({"OBSERVED", "NO_MATCH", "AMBIGUOUS"})
 _NOT_EXECUTED = frozenset({"NOT_EXECUTED", "ERROR", "LIMIT_EXCEEDED", "INVALID_INPUT"})
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{0,95}\Z")
-# One explicit particle, optionally followed by a bounded topic/additive/polite
-# tail. The entire suffix must terminate at a non-word boundary: 은행/이름 fail.
+# 명시적인 조사 하나 뒤에 제한된 길이의 주제·첨가·공손 표현을 허용한다.
+# 접미사 전체가 단어 경계에서 끝나야 하므로 ‘은행’, ‘이름’은 제외한다.
 _PARTICLES = ("은", "는", "이", "가", "을", "를", "의", "도", "만", "과", "와",
               "랑", "이랑", "보다", "처럼", "에서", "에게", "한테", "에", "로", "으로",
               "부터", "까지", "께서", "께", "밖에")
@@ -121,7 +121,7 @@ def observe_preselection_roles(frozen_view):
             by_title.setdefault(title, set()).add(index)
     counts = dict.fromkeys(_COUNT_KEYS, 0)
     counts.update(candidates=len(candidates), unique_titles=len(by_title))
-    # Fragment order, then source character offsets give stable observations.
+    # 조각 순서와 원문 문자 위치 순으로 관측값을 정렬한다.
     for fragment in view["source_view"]["fragments"]:
         text, matches = fragment["text"], []
         for title in sorted(by_title):
@@ -139,8 +139,8 @@ def observe_preselection_roles(frozen_view):
                 matches.append((start, end, title))
         matches.sort()
         ambiguous = {index for index, (_, _, title) in enumerate(matches) if len(by_title[title]) != 1}
-        # All connected overlapping intervals are ambiguous, including same-ID
-        # titles. No arbitrary longest-title or first-candidate tie breaking.
+        # 같은 ID의 제목도 구간이 연달아 겹치면 모두 모호한 것으로 본다.
+        # 가장 긴 제목이나 첫 후보를 임의로 선택하지 않는다.
         cluster, high = [], -1
         for index, (start, end, _) in enumerate(matches):
             if start >= high:
@@ -172,7 +172,7 @@ def observe_preselection_roles(frozen_view):
         reasons.append("AMBIGUOUS_TITLE_SPANS_UNBOUND")
     if not counts["observations"]:
         reasons.append("NO_BOUND_TITLE_MENTION")
-    # Includes the existing byte-size and role caps; never silently truncate.
+    # 기존 바이트와 역할 수 한도를 적용한다. 초과한 내용을 임의로 자르지 않는다.
     view = _validate_view(view)
     return view, _metadata(status, reasons, view, counts)
 

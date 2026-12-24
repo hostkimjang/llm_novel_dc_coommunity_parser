@@ -26,11 +26,13 @@ class PostInput(BaseModel):
     ip: Optional[str] = None
     author_ip: Optional[str] = None
     post_ip: Optional[str] = None
+    author_id: Optional[str] = None  # 작성자 계정 식별자(수집된 경우). 댓글 화자 판별에만 쓴다.
     created_at: Optional[str] = None
     url: Optional[str] = None
     content_blocks: List[ContentBlock] = Field(default_factory=list)
     page_no: Optional[int] = None
     comments: List[Any] = Field(default_factory=list)  # Staged pipeline용 comments
+    comment_metadata: Optional[List[Dict[str, Any]]] = None  # 평문 댓글과 같은 순서의 화자 메타(수집된 경우)
     judge_seed: Optional[Dict[str, Any]] = None
     search_results: Optional[List[Dict[str, Any]]] = None
     source_search_results: Optional[List[Dict[str, Any]]] = None
@@ -114,10 +116,9 @@ class PickvelIdentity(BaseModel):
     """
 
     is_relevant: bool
-    # Legacy `is_relevant` remains the core-work-discussion boolean.
-    # These fields separate broader novel-community relevance from resolved
-    # single-work identity so unresolved/memory-query posts are not forced into
-    # either title pollution or plain noise.
+    # is_relevant는 기존대로 작품 자체를 논의하는지 나타낸다.
+    # 커뮤니티 관련성과 단일 작품 식별 여부를 분리해, 작품명을 기억하지 못하거나
+    # 아직 식별하지 못한 글에 제목을 억지로 붙이거나 잡음으로 버리지 않는다.
     is_novel_related: Optional[bool] = None
     is_resolved_work_discussion: Optional[bool] = None
     title_resolution_state: Optional[Literal[
@@ -134,6 +135,24 @@ class PickvelIdentity(BaseModel):
     ]] = None
     title_resolution_allowed: Optional[bool] = None
     novel_identity: Optional[NovelIdentity] = None
+    # novel_identity.confidence 하나에 섞여 있던 세 가지 뜻을 따로 둔다. 기존 값은 호환용으로 그대로 둔다.
+    # identity_confidence: 공개 게이트 전에 판단 대상 제목(공개 제목, 없으면 보류한 후보)에 매긴 판단 등급이다.
+    #   Max는 게시글 속 공식 URL로 확정했다는 표시였으므로 High로 접고 evidence_tier에 남긴다. 판단 대상이 없으면 null이다.
+    # evidence_tier: 판단 대상 제목을 받치는 근거 종류다. 판단 대상이 없으면 none이다.
+    # publication_status: 공개 계약의 결론이다. 제목 공개(published), 후보만 보류(candidate_held), 공개할 후보 없음(rejected).
+    identity_confidence: Optional[Literal["None", "Low", "Medium", "High"]] = None
+    evidence_tier: Optional[Literal[
+        "post_official_url",
+        "official_detail",
+        "official_search",
+        "listing",
+        "community",
+        "mixed",
+        "llm_only",
+        "unknown",
+        "none",
+    ]] = None
+    publication_status: Optional[Literal["published", "candidate_held", "rejected"]] = None
     discussion_type: Optional[Literal[
         # === is_relevant=true 가능 ===
         "review",            # 작품 분석/평가
@@ -229,17 +248,13 @@ class PickvelIdentity(BaseModel):
         "image",
     ]]] = None
     consistency_flags: Optional[List[str]] = None
-    # Compact public search-hit preview for qualitative review packets.
-    # Full raw search payloads are intentionally not stored here.
+    # 정성 검토용으로 검색 결과 일부만 공개한다. 원본 응답 전체는 저장하지 않는다.
     search_evidence_catalog: Optional[List[Dict[str, Any]]] = None
-    # Compact per-post search health counters used to distinguish clean
-    # no-evidence cases from degraded upstream/search-zero cases.
+    # 게시글별 검색 상태로 근거가 없는 경우와 검색 장애로 결과를 얻지 못한 경우를 구분한다.
     search_health: Optional[Dict[str, Any]] = None
-    # Compact public VLM/OCR preview for qualitative review packets.
-    # This keeps image evidence reviewable without scraping worker logs/reasons.
+    # 워커 로그나 판정 사유를 뒤지지 않고 이미지 근거를 검토할 수 있도록 VLM/OCR 요약을 공개한다.
     image_evidence_catalog: Optional[List[Dict[str, Any]]] = None
-    # Public VLM/OCR execution counters for row-level auditability.
-    # These separate "image evidence text exists" from "VLM/OCR actually ran".
+    # 이미지 근거 텍스트가 있어도 VLM/OCR을 실행했다고 단정할 수 없어 행별 실행 횟수를 공개한다.
     vlm_enabled: Optional[bool] = None
     ocr_enabled: Optional[bool] = None
     vlm_enrichment_used: Optional[bool] = None
@@ -248,8 +263,7 @@ class PickvelIdentity(BaseModel):
     vlm_chunks_sent: Optional[int] = None
     vlm_total_bytes: Optional[int] = None
     image_enrichment_limitations: Optional[List[str]] = None
-    # Candidate references kept for audit even when non-core pruning removes
-    # public title_candidates to avoid unsafe final-title promotion.
+    # 핵심 작품과 무관한 title_candidates를 최종 제목에서 제외해도 감사용 후보 참조는 남긴다.
     candidate_preservation_sources: Optional[List[Dict[str, Any]]] = None
     candidate_ledger: Optional[Dict[str, Any]] = None
     promotion_decision: Optional[Dict[str, Any]] = None
@@ -394,9 +408,8 @@ class PickvelOutputItemV2(BaseModel):
     post_id: int
     identity: PickvelIdentity
     analysis: Optional[PickvelAnalysis] = None
-    # Internal, bounded semantic channels for post-publication BatchContext learning.
-    # Arbitrary prompts/pages are omitted. Qualified alias witnesses may retain
-    # bounded allowlisted source-row fields for exact consumer re-verification.
+    # 공개 후 BatchContext 학습에 필요한 정보만 제한적으로 남긴다. 프롬프트와 페이지 원문은 제외한다.
+    # 약칭 근거가 요건을 충족하면 재검증에 필요한 원본 행의 허용 필드만 보존한다.
     batch_context_learning_envelope: Optional[Dict[str, Any]] = None
 
     @field_validator("batch_context_learning_envelope", mode="before")

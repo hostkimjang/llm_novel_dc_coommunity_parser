@@ -184,10 +184,13 @@ def test_bounded_executor_drops_injected_queries_without_disabling_existing_filt
 def test_bounded_executor_does_not_replace_denied_query_with_source_probe(tmp_path, monkeypatch):
     pipeline, ctx, external, calls, fetches, _, _ = _case(tmp_path, monkeypatch, denied=True)
     fallback = Mock(side_effect=AssertionError('거절된 bounded 요청의 대체 질의 생성 금지'))
+    monitor = Mock()
+    monkeypatch.setattr(pipeline.orchestrator, '_emit_monitor', monitor)
     monkeypatch.setattr('llm_batch.experts.orchestrator.source_anticipation_probe', fallback)
     assert _probe(pipeline, ctx) == ''
     assert fallback.call_count == 0
     assert calls == [] and fetches == [] and external.attempts == []
+    assert not any(call.args[0] == 'worker_activity' for call in monitor.call_args_list)
 
 
 def test_default_executor_still_allows_normal_request_expansion(tmp_path, monkeypatch):
@@ -198,6 +201,12 @@ def test_default_executor_still_allows_normal_request_expansion(tmp_path, monkey
     def injected(_context, requests, **_kwargs):
         return [*requests, {'query': extra_query, 'purpose': PURPOSE, 'priority': 2}]
     monkeypatch.setattr(orch, '_inject_title_led_official_detail_search_requests', injected)
+    monitor = Mock()
+    monkeypatch.setattr(orch, '_emit_monitor', monitor)
     orch._execute_searches([{'query': QUERY, 'purpose': PURPOSE, 'priority': 1}], ctx.post_id, ctx=ctx)
     assert [query for query, _purpose, _kwargs in calls] == [QUERY, extra_query]
     assert external.attempts == []
+    activities = [call.args[1] for call in monitor.call_args_list if call.args[0] == 'worker_activity']
+    assert [event['state'] for event in activities] == ['start', 'done']
+    assert all(event['activity'] == 'search' and event['post_id'] == ctx.post_id
+               and event['worker_id'] == orch.worker_id for event in activities)

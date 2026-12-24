@@ -178,8 +178,7 @@ def _solve(rows: Any, config: dict) -> dict:
                 status = "INTERIOR_BRACKET_CONVERGED"
                 break
         _require(status != "ITERATION_LIMIT", "SOLVER_NOT_CONVERGED")
-        # Include the identity in a final bracket containing it, so an exactly
-        # optimal identity is never replaced by a numerically worse midpoint.
+        # 항등값이 마지막 탐색 구간에 들어 있으면 후보에 포함해 최적값을 오차가 더 큰 중간값으로 바꾸지 않는다.
         beta = 1.0 if lower <= 1.0 <= upper else lower + (upper - lower) / 2.0
     final = _objective(rows, beta)
     _require(final[0] <= initial[0] + 1e-12 * max(1.0, initial[0]), "NLL_INCREASED")
@@ -237,7 +236,7 @@ def _bound_events(events, manifest, policy) -> tuple:
     assignments = sorted((a for a in manifest.assignments if a.split == "CALIBRATION"),
                          key=lambda a: a.example_id)
     events = validate_calibration_fit_events(events, expected_example_ids=[a.example_id for a in assignments])
-    # Reconstruct after validation: all later evidence uses owned immutable events.
+    # 검증 후 이벤트를 불변 객체로 다시 만들어 이후 모든 근거에 사용한다.
     events = tuple(CalibrationFitEvent.from_dict(e.to_dict()) for e in events)
     _require(events[0].calibration_manifest_sha256 == manifest.manifest_sha256,
              "EVENT_CAL_MANIFEST_MISMATCH")

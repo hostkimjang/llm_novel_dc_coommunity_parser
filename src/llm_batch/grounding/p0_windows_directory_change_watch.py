@@ -645,9 +645,7 @@ def _completion_for(resources: _WatchResources, timeout_ms: int) -> _Completion:
         )
     if error in {_WAIT_TIMEOUT, _ERROR_IO_INCOMPLETE}:
         return _Completion("CLEANUP_TIMEOUT", error_stage="completion_wait", winerror=error)
-    # The event belongs exclusively to this one issued request.  Once it is
-    # signaled, an operation-specific failure is terminal even though it makes
-    # the observation unacceptable.
+    # 이 이벤트는 해당 요청 하나에만 속한다. 신호가 온 뒤 작업이 실패하면 관측값을 채택할 수 없어도 요청은 끝난 것이다.
     return _Completion(
         "ERROR",
         error_stage="GetOverlappedResultEx",
@@ -684,8 +682,7 @@ def _start_quarantine_reaper(
                 if not resources.closed:
                     time.sleep(0.05)
             except BaseException:
-                # Strong retention in _QUARANTINED preserves the OVERLAPPED
-                # and buffer.  Retry with backoff instead of releasing them.
+                # _QUARANTINED가 OVERLAPPED와 버퍼의 참조를 유지한다. 해제하지 않고 간격을 늘리며 재시도한다.
                 time.sleep(0.1)
         with _QUARANTINE_LOCK:
             if resources.closed:
@@ -698,7 +695,7 @@ def _start_quarantine_reaper(
             daemon=True,
         ).start()
     except BaseException:
-        # Strong retention in _QUARANTINED is safer than freeing live I/O.
+        # 진행 중인 입출력 자원을 해제하지 않도록 _QUARANTINED에 강한 참조를 남긴다.
         return
 
 

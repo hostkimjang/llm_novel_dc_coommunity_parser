@@ -11,7 +11,6 @@ handled by the caller as non-interfering diagnostics.
 from dataclasses import asdict
 import hashlib
 import json
-import time
 from typing import Any, Mapping
 
 from .stage_budget import StageBudgetBinding, StageBudgetEvent, build_shadow_stage_budget_receipt

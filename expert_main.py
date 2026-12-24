@@ -18,21 +18,26 @@ import io
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
 from queue import Queue, Empty
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Iterable, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
-# Resolve project imports before a reused virtualenv's editable installation.
-# Adding this path later cannot replace an already imported llm_batch package.
+# 재사용한 가상환경에 다른 llm_batch가 설치돼 있어도 이 저장소를 먼저 읽는다.
+# 패키지를 불러온 뒤에는 경로 순서를 바꿔도 소용없다.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+# 최초 실행에서는 짝 비교 복구 경로와 기존 공개 결정 WAL을 사용하지 않는다.
+if __name__ == "__main__" and sys.argv[1:2] == ["--single-exposure-plan"]:
+    from llm_batch.measurement.single_exposure_measurement import expert_cli
+    raise SystemExit(expert_cli(sys.argv[1:]))
 
 from llm_batch.runtime.attempt_failure import (
     preserve_rejected_publication, drain_failed_workers, close_worker_logs,
@@ -325,6 +330,12 @@ def _prebound_execution_measurement(environment: Mapping[str, str], config: Mapp
             raise ValueError(f"prebound measurement {field} mismatch")
     result = {"execution_envelope_policy": bound["execution_envelope_policy"], "run_spec_file_binding": bound["run_spec_file_binding"]}
     if "execution_policy_binding" in bound:
+        hybrid = bound["execution_policy"]["config_projection"]["runtime"].get("hybrid_m3")
+        if hybrid is not None:
+            from llm_batch.measurement.paired_execution_policy import hybrid_m3_environment
+            if (any(environment.get(k) != v for k, v in hybrid_m3_environment(hybrid).items())
+                    or "PIPELINE_MEASUREMENT_FRESH_EXECUTION_MODE" in environment):
+                raise ValueError("prebound Hybrid M3 environment mismatch")
         result["execution_policy_binding"] = dict(bound["execution_policy_binding"])
     return result
 
@@ -1728,8 +1739,8 @@ def _runtime_binding_echo_fields() -> Dict[str, str]:
 
 def _decision_env_key_is_secret(key: str) -> bool:
     upper = str(key or "").strip().upper()
-    # Token budgets and token-timeout controls change truncation/decision
-    # behavior; they are not credentials and must remain scope-bound.
+    # 토큰 예산과 시간 제한은 응답 잘림과 판정에 영향을 주므로 실행 범위에 포함한다.
+    # 이 값들은 인증 정보에 해당하지 않는다.
     if "TOKENS" in upper or "TOKEN_TIMEOUT" in upper:
         return False
     if any(
@@ -9815,9 +9826,8 @@ def _reapply_authoritative_publish_contract(result_dict: Dict[str, Any]) -> bool
         try:
             typed_state = grounding_state_from_dict(identity_state_payload)
             typed_evidence = evidence_records_from_payload(identity_evidence_payload)
-            # Existing v2 state/evidence are immutable authority.  Final
-            # serializer lists are compared below; they never re-baseline the
-            # typed inventory or its fingerprint.
+            # 기존 v2 상태와 증거를 기준으로 유지한다. 아래에서는 최종 직렬화 목록만 대조하며,
+            # 유형별 목록이나 지문을 다시 만들지 않는다.
             recomputed = evaluate_publish_contract(typed_state, typed_evidence)
         except (TypeError, ValueError) as exc:
             typed_input_error = str(exc)
@@ -10119,7 +10129,8 @@ _print_lock = threading.Lock()
 _results_lock = threading.Lock()
 
 # ─── 병렬 모드: 워커별 로그 파일 라우팅 ─────────────────
-_worker_tls = threading.local()  # .log_file, .worker_id 저장
+_worker_log_context = ContextVar("worker_log_context", default=(None, -1))
+_log_write_lock = threading.Lock()
 _parallel_mode = False  # _Tee에서 참조
 _shutdown_event = threading.Event()  # Ctrl+C 종료 시그널
 _main_thread_id = threading.main_thread().ident  # 병렬 모드 콘솔 출력 제어
@@ -10130,6 +10141,38 @@ def _effective_parallel_for_post_count(post_count: int) -> int:
     if post_count <= 0:
         return 1
     return max(1, min(_REQUESTED_PARALLEL, post_count))
+
+
+class _OrderedResultSnapshots:
+    """Materialize the checkpointed ordered prefix with a bounded full-file write budget."""
+
+    def __init__(self, total: int, path: Path, write_json: Callable):
+        self.total = total
+        self.path = path
+        self.write_json = write_json
+        self.every = max(1, int(os.getenv("EXPERT_RESULT_JSON_FLUSH_EVERY", "100")))
+        self.seconds = max(0.0, float(os.getenv("EXPERT_RESULT_JSON_FLUSH_SECONDS", "30")))
+        # 일정한 시간이나 행 간격으로 전체를 저장하면 누적 기록량이 행 수의 제곱에 비례한다.
+        # 처음 20행 이후에는 시도당 정기 전체 스냅샷을 50회로 제한한다.
+        self.min_growth = max(1, (total + 49) // 50)
+        self.last_count = 0
+        self.last_write = time.monotonic()
+        self.history: List[Dict[str, Any]] = []
+
+    def save(self, rows: List[Any], *, force_json: bool = False) -> None:
+        count = len(rows)
+        growth = count - self.last_count
+        if not force_json:
+            if growth <= 0 or count == self.total:
+                return
+            interval_due = growth >= self.every or time.monotonic() - self.last_write >= self.seconds
+            if count > 20 and (growth < self.min_growth or not interval_due):
+                return
+        self.write_json(self.path, rows)
+        self.last_count = count
+        self.last_write = time.monotonic()
+        self.history.append({"rows": count, "bytes": self.path.stat().st_size,
+                             "finished_at_epoch": time.time()})
 
 
 def _build_completed_subset_rows(
@@ -10599,6 +10642,41 @@ def _format_mcp_endpoint_pool(endpoints: List[str]) -> str:
     if len(endpoints) <= 8:
         return ",".join(endpoints)
     return f"{endpoints[0]}..{endpoints[-1]} (count={len(endpoints)})"
+
+
+def _mcp_client_for_worker(endpoints: List[str], worker_id: int, *, client_type=None):
+    if client_type is None:
+        from llm_batch.search.client import MCPClient as client_type
+    return client_type(endpoint=endpoints[worker_id % len(endpoints)])
+
+
+def _effective_pipeline_engine(args: argparse.Namespace, environment: Mapping[str, str]) -> str:
+    return str(getattr(args, "pipeline_engine", None) or environment.get("PIPELINE_ENGINE")
+               or "agentic").strip().lower()
+
+
+def _hybrid_publication_fields(args, environment, measurement, paired_policy):
+    """Put the same Hybrid inputs in the authoritative WAL scope and both fresh arms."""
+    from llm_batch.measurement.paired_execution_policy import build_hybrid_m3_binding, validate_hybrid_m3_launch
+
+    if paired_policy is not None:
+        binding = paired_policy["config_projection"]["runtime"].get("hybrid_m3")
+        if binding is not None:
+            validate_hybrid_m3_launch(binding, args, environment)
+            return {"hybrid_m3": binding}
+    if measurement["mode"] == "REQUIRED" and _effective_pipeline_engine(args, environment) == "hybrid-m3":
+        raise ValueError("Hybrid M3 REQUIRED needs a prebound v4 policy")
+    # 측정 외 실행은 별도로 등록한 경우에만 공개 범위를 바꾼다.
+    if environment.get("PIPELINE_MEASUREMENT_HYBRID_SOURCE") != "1":
+        return {}
+    if paired_policy is not None or measurement["fresh_execution_required"]:
+        raise ValueError("Hybrid M3 source enrollment requires an authoritative run")
+    binding = build_hybrid_m3_binding(
+        catalog=args.hybrid_catalog, official_catalog=args.hybrid_official_catalog,
+        meta_cache=args.hybrid_meta_cache, work_entity_graph=environment.get("M3_WORK_ENTITY_GRAPH"),
+        verifier_mode=environment.get("M3_VERIFIER_MODE"))
+    validate_hybrid_m3_launch(binding, args, environment)
+    return {"hybrid_m3": binding}
 
 
 def _env_bool_runtime(name: str, default: bool = False) -> bool:
@@ -11515,12 +11593,12 @@ def main() -> None:
     # ===== LLM 실행 환경 선택 =====
     # "local": 로컬 llama-cpp-python (GPU 필요)
     # "remote": 원격 llama-server 또는 vLLM
-    LLM_MODE = "remote"  # "local" or "remote"
+    LLM_MODE = "remote"  # 실행 위치는 "local" 또는 "remote"
     # 서빙 엔진 선택: "llama" (llama-server/llama.cpp) 또는 "vllm" (vLLM)
     #LLM_SERVER_TYPE = _CLI_ARGS.server_type or os.getenv("LLM_SERVER_TYPE", "llama")
     LLM_SERVER_TYPE = _CLI_ARGS.server_type or os.getenv("LLM_SERVER_TYPE", "vllm")
 
-    # MCP(SearchXNG/Crawl4AI shard)
+    # MCP 검색 샤드(SearchXNG/Crawl4AI)
     # 외부에서 MCP_ENDPOINTS를 넘기면 워커별 shard 분산을 그대로 사용한다.
     _configure_mcp_endpoints(_PARALLEL)
 
@@ -11655,7 +11733,7 @@ def main() -> None:
     _set_env("LLM_THINK_STREAM", "1")
 
     if LLM_MODE == "local":
-        # ===== Local: llama-cpp-python =====
+        # 로컬 실행 설정(llama-cpp-python)
         _set_env("LLM_BACKEND", "local")
         _set_env(
             "LLM_MODEL_PATH",
@@ -11668,7 +11746,7 @@ def main() -> None:
     elif LLM_MODE == "remote":
         # ===== Remote: llama-server 또는 vLLM =====
         _set_env("LLM_BACKEND", "http")
-        _set_env("LLM_SERVER_TYPE", LLM_SERVER_TYPE)  # "llama" or "vllm"
+        _set_env("LLM_SERVER_TYPE", LLM_SERVER_TYPE)  # 서버 종류는 "llama" 또는 "vllm"
         
         if LLM_SERVER_TYPE == "vllm":
             # ===== vLLM 서빙 (기본) =====
@@ -11859,7 +11937,9 @@ def main() -> None:
         from llm_batch.runtime.paired_execution import (
             PairedExecutionSession, FreshHealthProbe, generation_fingerprint, prompt_fingerprint,
         )
-        from llm_batch.measurement.paired_execution_policy import read_execution_policy, endpoint_pool_fingerprint
+        from llm_batch.measurement.paired_execution_policy import (
+            read_execution_policy, endpoint_pool_fingerprint, validate_hybrid_m3_launch,
+        )
         _paired_binding = _decision_call_measurement["execution_policy_binding"]
         _paired_policy = read_execution_policy(_paired_binding["path"], expected_sha256=_paired_binding["file_sha256"],
                                               expected_policy_sha256=_paired_binding["policy_sha256"])["policy"]
@@ -11875,6 +11955,10 @@ def main() -> None:
             raise ValueError("low-load paired 실행에는 정책의 병렬도·대시보드·reuse-only·연구 기능 OFF·Slang OFF가 필요합니다")
         _paired_pool = _get_mcp_endpoint_pool()
         _paired_runtime_policy = _paired_policy["config_projection"]["runtime"]
+        if "hybrid_m3" in _paired_runtime_policy:
+            validate_hybrid_m3_launch(_paired_runtime_policy["hybrid_m3"], _CLI_ARGS, os.environ)
+        elif _effective_pipeline_engine(_CLI_ARGS, os.environ) != "agentic":
+            raise ValueError("paired Hybrid M3 requires an explicit v4 Hybrid M3 policy")
         if (endpoint_pool_fingerprint(_paired_pool) != _paired_runtime_policy["mcp_endpoint_pool_sha256"]
                 or _env_bool_runtime("MCP_CLIENT_ENDPOINT_FAILOVER", default=True)
                 or _allow_local_shard_auto_up() or _allow_local_shard_recreate() or _allow_missing_shard_auto_scale_up()
@@ -11934,6 +12018,8 @@ def main() -> None:
         "decision_call_measurement": _decision_call_measurement,
         "decision_ledger_v2_shadow": _decision_ledger_v2_shadow,
     }
+    _run_config_payload.update(_hybrid_publication_fields(
+        _CLI_ARGS, os.environ, _decision_call_measurement, _paired_policy))
     _run_config_payload.update(community_knowledge_decision_fields(_community_knowledge_snapshot))
     _config_hash = hashlib.sha256(
         json.dumps(_run_config_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -12030,8 +12116,8 @@ def main() -> None:
                 os.replace(tmp_path, path)
                 break
             except OSError as error:
-                # Windows readers may briefly deny delete-sharing during replace.
-                # Keep both files intact and bound retries, including access denied.
+                # Windows에서는 읽기 중인 파일을 잠시 교체할 수 없을 때가 있다.
+                # 접근 거부를 포함해 재시도 횟수를 제한하고 두 파일은 그대로 둔다.
                 if os.name != "nt" or getattr(error, "winerror", None) not in {5, 32, 33}:
                     raise
                 remaining = retry_deadline - time.monotonic()
@@ -12131,6 +12217,7 @@ def main() -> None:
             self._monitor = None
             self._log_buf = ""  # 라인 버퍼 (줄바꿈 단위로 flush)
             self._worker_bufs = {}  # thread_id → buf (워커별 버퍼)
+            self._worker_file_fragments = {}
             if not _NO_DASHBOARD:
                 try:
                     from llm_batch.monitor.event_bus import monitor as _mon
@@ -12143,24 +12230,26 @@ def main() -> None:
                 return 0
             wrote = len(s) if isinstance(s, str) else 0
 
-            # 통합 로그 파일에는 항상 기록
-            try:
-                self._file.write(s)
-            except Exception:
-                pass
-
             # 병렬 모드: 메인 스레드만 콘솔 출력 (워커 + 서브스레드 모두 억제)
             _is_main = threading.get_ident() == _main_thread_id
-            if _parallel_mode and not _is_main:
-                # 비-메인 스레드 (워커 및 jury 서브스레드): 콘솔 억제
-                worker_log = getattr(_worker_tls, 'log_file', None)
-                if worker_log is not None:
-                    try:
-                        worker_log.write(s)
-                    except Exception:
-                        pass
-                # 통합 로그에는 이미 기록됨, 콘솔 생략
-            else:
+            worker_log, wid = _worker_log_context.get()
+            with _log_write_lock:
+                try:
+                    self._file.write(s)
+                    if _parallel_mode and not _is_main and worker_log is not None:
+                        # print()의 본문과 줄바꿈 쓰기 사이로 다른 심의 스레드가
+                        # 들어와도 워커별 HTTP/원장 로그의 JSON 한 줄은 보존한다.
+                        key = (wid, threading.get_ident())
+                        complete, newline, tail = (
+                            self._worker_file_fragments.pop(key, "") + s
+                        ).rpartition("\n")
+                        if newline:
+                            worker_log.write(complete + newline)
+                        if tail:
+                            self._worker_file_fragments[key] = tail
+                except Exception:
+                    pass
+            if not (_parallel_mode and not _is_main):
                 # 메인 스레드 또는 순차 모드: 콘솔에 출력
                 try:
                     self._console.write(s)
@@ -12181,7 +12270,6 @@ def main() -> None:
                     tid = threading.get_ident()
                     buf = self._worker_bufs.get(tid, "")
                     buf += s
-                    wid = getattr(_worker_tls, 'worker_id', -1)
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         if line.strip():
@@ -12192,14 +12280,12 @@ def main() -> None:
             return wrote
 
         def flush(self):
-            try:
-                self._file.flush()
-            except Exception:
-                pass
-            worker_log = getattr(_worker_tls, 'log_file', None)
-            if worker_log:
+            worker_log, _ = _worker_log_context.get()
+            with _log_write_lock:
                 try:
-                    worker_log.flush()
+                    self._file.flush()
+                    if worker_log is not None:
+                        worker_log.flush()
                 except Exception:
                     pass
             _is_main = threading.get_ident() == _main_thread_id
@@ -12329,19 +12415,19 @@ def main() -> None:
                     # sys.stderr(_Tee)로 출력해 콘솔+로그 파일 모두에 남긴다.
                     if _ext_dash_url:
                         print(
-                            f"[expert_main] 📊 외부 대시보드 감지 → 포워딩: {_ext_dash_url} (내장 대시보드 생략)",
+                            f"[expert_main] 외부 대시보드 감지 → 포워딩: {_ext_dash_url} (내장 대시보드 생략)",
                             file=sys.stderr,
                             flush=True,
                         )
                     else:
                         print(
-                            f"[expert_main] 📊 Dashboard: http://127.0.0.1:{_dash_actual_port} (bind=0.0.0.0)",
+                            f"[expert_main] Dashboard: http://127.0.0.1:{_dash_actual_port} (bind=0.0.0.0)",
                             file=sys.stderr,
                             flush=True,
                         )
                 except Exception as _e:
                     # 실패 원인도 로그 파일에 남겨 실행 중 추적 가능하게 한다.
-                    print(f"[expert_main] ⚠️ 대시보드 기동 실패: {_e}", file=sys.stderr, flush=True)
+                    print(f"[expert_main] [WARN] 대시보드 기동 실패: {_e}", file=sys.stderr, flush=True)
                     _monitor = None
                     _dashboard_mode = "unavailable"
                     _dashboard_start_error = repr(_e)
@@ -12394,7 +12480,6 @@ def main() -> None:
             from llm_batch.ledger.decision_tracing_llm import DecisionTracingLLMClient
             from llm_batch.llm.client import LLMClient
             from llm_batch.search.client import MCPClient
-            from llm_batch.domain.models import PostInput, ContentBlock
             from llm_batch.domain.batch_context import BatchContextMemory
             from llm_batch.slang.slang_db import SlangDBManager, slang_db_alias_seed_is_safe
             from llm_batch.grounding.candidate_audit import (
@@ -12417,9 +12502,9 @@ def main() -> None:
             )
 
             print(f"\n{'='*70}", file=sys.stderr, flush=True)
-            print(f"🤖 Agentic Pipeline (유기적 전문가 시스템)", file=sys.stderr, flush=True)
+            print(f"Agentic Pipeline (유기적 전문가 시스템)", file=sys.stderr, flush=True)
             print(f"{'='*70}", file=sys.stderr, flush=True)
-            print(f"📂 입력: {INPUT_PATH} ({len(posts)}개 게시글)", file=sys.stderr, flush=True)
+            print(f"입력: {INPUT_PATH} ({len(posts)}개 게시글)", file=sys.stderr, flush=True)
             if _MODEL_PARALLEL_MAX:
                 print(
                     "[expert_main] model parallel cap: "
@@ -12446,14 +12531,14 @@ def main() -> None:
                 )
 
             # ─── 검색 서버 헬스체크 ──────────────────────────
-            print(f"\n🔍 검색 서버 연결 확인 중...", file=sys.stderr, flush=True)
+            print(f"\n검색 서버 연결 확인 중...", file=sys.stderr, flush=True)
             _mcp_endpoint_pool = _get_mcp_endpoint_pool()
             _local_shard_status_items = None
             if _can_auto_manage_local_shards():
                 try:
                     _auto_up_local_shards(repo_root, len(_mcp_endpoint_pool))
                 except Exception as exc:
-                    print(f"[expert_main] ⚠️ shard 자동 기동 실패: {exc}", file=sys.stderr, flush=True)
+                    print(f"[expert_main] [WARN] shard 자동 기동 실패: {exc}", file=sys.stderr, flush=True)
                 _local_shard_status_items = _ensure_local_shards_warp_on(
                     repo_root,
                     required_count=len(_mcp_endpoint_pool),
@@ -12615,7 +12700,7 @@ def main() -> None:
                                 _recreate_local_shards(repo_root, _failed_shards)
                             except Exception as exc:
                                 print(
-                                    f"[expert_main] ⚠️ 검색 shard 재생성 실패: {exc}",
+                                    f"[expert_main] [WARN] 검색 shard 재생성 실패: {exc}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
@@ -12676,7 +12761,7 @@ def main() -> None:
                     except Exception as exc:
                         _scale_up_meta["mcp_missing_shard_scale_up_error"] = str(exc)
                         print(
-                            f"[expert_main] ⚠️ 부족 shard 자동 증분 기동 실패: {exc}",
+                            f"[expert_main] [WARN] 부족 shard 자동 증분 기동 실패: {exc}",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -12857,7 +12942,7 @@ def main() -> None:
                         )
                     )
                     print(
-                        f"✅ 검색 서버 정상 [shard {_idx}] {_endpoint}: Bridge {_hc['latency_ms']:.0f}ms, {_search_note}",
+                        f"[OK] 검색 서버 정상 [shard {_idx}] {_endpoint}: Bridge {_hc['latency_ms']:.0f}ms, {_search_note}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -12874,15 +12959,15 @@ def main() -> None:
                         items=_local_shard_status_items,
                     )
                 except Exception as exc:
-                    print(f"[expert_main] ⚠️ WARP shard 메모 저장 실패: {exc}", file=sys.stderr, flush=True)
+                    print(f"[expert_main] [WARN] WARP shard 메모 저장 실패: {exc}", file=sys.stderr, flush=True)
 
             if _health_failures:
-                print(f"\n{'❌'*30}", file=sys.stderr, flush=True)
-                print(f"❌ 일부 검색 서버 연결 실패!", file=sys.stderr, flush=True)
+                print(f"\n{'='*30}", file=sys.stderr, flush=True)
+                print(f"[ERR] 일부 검색 서버 연결 실패!", file=sys.stderr, flush=True)
                 for _endpoint, _err in _health_failures:
                     print(f"   - {_endpoint} -> {_err}", file=sys.stderr, flush=True)
                 print(f"", file=sys.stderr, flush=True)
-                print(f"   💡 운영 기준:", file=sys.stderr, flush=True)
+                print(f"   운영 기준:", file=sys.stderr, flush=True)
                 if _CLI_ARGS.reuse_shards_only or _small_run_shard_lifecycle_blocked():
                     print(
                         "      현재 goal/reuse-only 경로에서는 Docker Compose up/recreate를 자동 실행하지 않습니다.",
@@ -12904,18 +12989,18 @@ def main() -> None:
                 else:
                     print(f"      {sys.executable} tools/warp_shards.py up --count {_PARALLEL}", file=sys.stderr, flush=True)
                     print(f"      docker ps  # 컨테이너 상태 확인", file=sys.stderr, flush=True)
-                print(f"{'❌'*30}\n", file=sys.stderr, flush=True)
+                print(f"{'='*30}\n", file=sys.stderr, flush=True)
                 print(f"검색 없이 계속 진행하시겠습니까? (y/N): ", end="", file=_orig_err, flush=True)
                 try:
                     _ans = input().strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     _ans = "n"
                 if _ans != "y":
-                    print(f"🛑 검색 서버 미연결 — 파이프라인 중단", file=sys.stderr, flush=True)
+                    print(f"[STOP] 검색 서버 미연결 — 파이프라인 중단", file=sys.stderr, flush=True)
                     sys.stdout = _orig_out
                     sys.stderr = _orig_err
                     return
-                print(f"⚠️  검색 없이 진행합니다. 결과 품질이 저하될 수 있습니다.", file=sys.stderr, flush=True)
+                print(f"[WARN] 검색 없이 진행합니다. 결과 품질이 저하될 수 있습니다.", file=sys.stderr, flush=True)
 
             _publication_decision_config_payload = _decision_affecting_publication_config(
                 _run_config_payload
@@ -12935,10 +13020,8 @@ def main() -> None:
                 release_fingerprint=_publication_release_fingerprint,
             )
             publication_scope_id = publication_scope_descriptor.publication_scope_id
-            # Scope-owned location is intentionally independent of the
-            # timestamped result filename.  Identical retries reload the same
-            # durable CAS journal, while each attempt keeps immutable output
-            # sidecars at its own output path.
+            # 같은 범위를 재시도할 때 동일한 CAS 저널을 읽도록 결과 파일의 시각과 저널 경로를 분리한다.
+            # 각 시도의 부속 파일은 해당 출력 경로에 보존한다.
             publication_commit_journal_path = (
                 OUT_DIR / "publication_commit_journals" / f"{publication_scope_id}.jsonl"
             )
@@ -13064,7 +13147,7 @@ def main() -> None:
                 _recovery_activation_status = "NO_GO"
                 _recovery_activation_errors.append(str(exc))
                 print(
-                    "[expert_main] ⚠️ review recovery sidecar disabled: "
+                    "[expert_main] [WARN] review recovery sidecar disabled: "
                     f"{exc}",
                     file=sys.stderr,
                     flush=True,
@@ -13123,7 +13206,7 @@ def main() -> None:
                             _recovery_activation_errors.append(str(exc))
                             _recovery_activation_status = "NO_GO"
                         print(
-                            "[expert_main] ⚠️ review recovery sidecar append failed: "
+                            "[expert_main] [WARN] review recovery sidecar append failed: "
                             f"post_id={publication_receipt.post_id} error={exc}",
                             file=sys.stderr,
                             flush=True,
@@ -13188,14 +13271,10 @@ def main() -> None:
                 )
             _publication_reference_by_index = dict(_publication_replay_by_index)
             if _decision_call_measurement["fresh_execution_required"]:
-                # A paired measurement must execute the model path again.  A
-                # stored publication row may be used only as a comparison
-                # reference; it must never skip work and become a fake zero-call
-                # observation.  The measurement attempt also does not append to
-                # the public decision WAL (handled in _commit_final_result).
-                # Validate full coverage before any provider dispatch so an
-                # empty or partial WAL cannot yield a fresh provider result
-                # without an authoritative public decision peer.
+                # 짝 비교 측정에서는 모델을 다시 호출한다. 저장된 공개 행은 비교에만 쓴다.
+                # 기존 행으로 처리를 건너뛰면 호출 수가 0으로 잘못 기록된다.
+                # 측정 결과는 _commit_final_result에서 공개 결정 WAL에 추가하지 않는다.
+                # 비교할 결정이 빠진 채 새 결과가 생기지 않도록 첫 호출 전에 WAL 전체 범위를 확인한다.
                 _require_fresh_execution_authoritative_references(
                     _publication_reference_by_index,
                     post_ids=[post.post_id for post in posts],
@@ -13210,6 +13289,7 @@ def main() -> None:
                     scope_descriptor=publication_scope_descriptor,
                     create_new=True,
                     enabled=True,
+                    protect_fresh_frames=True,
                     run_spec_sha256=_decision_call_measurement["run_spec_sha256"],
                     pair_id=_decision_call_measurement["pair_id"],
                     arm=_decision_call_measurement["arm"],
@@ -13251,17 +13331,17 @@ def main() -> None:
             _batch_context = BatchContextMemory(enabled=not _measurement_context_frozen)
             print(
                 (
-                    "🧊 BatchContextMemory 비활성화 "
+                    "BatchContextMemory 비활성화 "
                     "(paired FROZEN_OFF·커뮤니티 READ_ONLY·native 복구; 게시글 간 학습 차단)"
                     if _measurement_context_frozen
-                    else "🧠 BatchContextMemory 활성화 (게시글 간 약칭/작가/캐릭터 공유)"
+                    else "BatchContextMemory 활성화 (게시글 간 약칭/작가/캐릭터 공유)"
                 ),
                 file=sys.stderr,
                 flush=True,
             )
             _recent_post_index = AgenticPipeline.build_recent_post_index(posts)
             print(
-                f"🪟 RecentPostIndex 구성 완료 ({len(_recent_post_index)}건, ±30분/20post)",
+                f"RecentPostIndex 구성 완료 ({len(_recent_post_index)}건, ±30분/20post)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -13285,7 +13365,7 @@ def main() -> None:
             )
             if _slang_db_enabled:
                 print(
-                    f"🗂️ Slang DB 지연 writeback 활성화: source={_slang_db_path}, "
+                    f"Slang DB 지연 writeback 활성화: source={_slang_db_path}, "
                     f"work={_slang_db_manager_path}",
                     file=sys.stderr,
                     flush=True,
@@ -13321,12 +13401,12 @@ def main() -> None:
                         log_fn=lambda msg: print(msg, file=sys.stderr, flush=True)
                     )
                     print(
-                        f"🗂️ Slang DB alias seed 주입: {_seeded_slang_aliases}건 (held={_held_slang_alias_seeds})",
+                        f"Slang DB alias seed 주입: {_seeded_slang_aliases}건 (held={_held_slang_alias_seeds})",
                         file=sys.stderr,
                         flush=True,
                     )
                 except Exception as _exc:
-                    print(f"🗂️ Slang DB alias seed 주입 실패: {_exc}", file=sys.stderr, flush=True)
+                    print(f"Slang DB alias seed 주입 실패: {_exc}", file=sys.stderr, flush=True)
 
             _batch_context_learning_pending: Dict[int, Tuple[Any, Any, bool]] = {}
             _next_batch_context_learning_idx = 1
@@ -13379,7 +13459,7 @@ def main() -> None:
                 _slang_db_manager.finalize()
                 if _slang_db_enabled and publish and slang_db_work_path.is_file():
                     print(
-                        "🗂️ Slang DB work artifact 준비 완료; 원본 반영은 "
+                        "Slang DB work artifact 준비 완료; 원본 반영은 "
                         "별도 post-run promotion 단계에서 수행합니다.",
                         file=sys.stderr,
                         flush=True,
@@ -13392,6 +13472,9 @@ def main() -> None:
                 _paired_settings_client = LLMClient()
 
                 def _paired_runtime_fields():
+                    hybrid = _paired_policy["config_projection"]["runtime"].get("hybrid_m3")
+                    if hybrid is not None:
+                        validate_hybrid_m3_launch(hybrid, _CLI_ARGS, os.environ)
                     if (_env_bool_runtime("MCP_CLIENT_ENDPOINT_FAILOVER", default=True)
                             or any(client.endpoint_failover for client in _paired_mcp_clients)):
                         raise ValueError("low-load paired 실행에는 endpoint failover OFF가 필요합니다")
@@ -13402,6 +13485,7 @@ def main() -> None:
                         raise ValueError("paired worker model/generation 설정 불일치")
                     model, endpoint = next(iter(identities))
                     return {
+                        **({"hybrid_m3": hybrid} if hybrid is not None else {}),
                         "llm_model": model, "llm_endpoint": endpoint,
                         "generation_config_sha256": next(iter(fingerprints)),
                         "prompt_sha256": prompt_fingerprint(repo_root),
@@ -13467,7 +13551,37 @@ def main() -> None:
                         result=_native_replay_result, receipt=_native_replay_receipt, created=False,
                     )
 
-            def _create_pipeline(worker_id: int = 0) -> AgenticPipeline:
+            _pipeline_engine = _effective_pipeline_engine(_CLI_ARGS, os.environ)
+            _hybrid_catalog = None
+            _hybrid_official_catalog = None
+            _hybrid_meta_cache = None
+            _hybrid_enable_adv = False
+            if _pipeline_engine in ("hybrid-m3", "hybrid-m3-fast"):
+                from llm_batch.hybrid_m3 import HybridCatalog, HybridM3Pipeline, OfficialMetaCache
+                _cat_path = getattr(_CLI_ARGS, "hybrid_catalog", None) or os.getenv("HYBRID_CATALOG_PATH")
+                if _cat_path and Path(_cat_path).is_file():
+                    _hybrid_catalog = HybridCatalog(Path(_cat_path))
+                _official_path = getattr(_CLI_ARGS, "hybrid_official_catalog", None)
+                if _official_path:
+                    if not Path(_official_path).is_file():
+                        raise FileNotFoundError(_official_path)
+                    from llm_batch.hybrid_m3.official_catalog import OfficialPlatformCatalog
+                    _hybrid_official_catalog = OfficialPlatformCatalog(Path(_official_path))
+                _meta_path = getattr(_CLI_ARGS, "hybrid_meta_cache", None) or os.getenv("HYBRID_META_CACHE_PATH")
+                _hybrid_meta_cache = OfficialMetaCache(Path(_meta_path) if _meta_path else None, writable=False)
+                _adv_flag = getattr(_CLI_ARGS, "hybrid_adversarial", None)
+                if _adv_flag is None:
+                    _hybrid_enable_adv = (_pipeline_engine == "hybrid-m3")
+                else:
+                    _hybrid_enable_adv = (_adv_flag == "on")
+                print(
+                    f"[expert_main] Hybrid M3 engine={_pipeline_engine} catalog={_cat_path or 'none'} "
+                    f"meta_cache={_meta_path or 'none'} official_catalog={_official_path or 'none'} adversarial={_hybrid_enable_adv}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            def _create_pipeline(worker_id: int = 0) -> Any:
                 """워커별 독립 LLMClient/MCPClient/Pipeline 인스턴스 생성"""
                 if decision_call_ledger_registry.enabled:
                     _llm = DecisionTracingLLMClient(
@@ -13478,11 +13592,28 @@ def main() -> None:
                 if _paired_policy is not None:
                     _paired_clients.append(_llm)
                     _paired_session.manifest_fields()
-                _endpoint = _mcp_endpoint_pool[worker_id % len(_mcp_endpoint_pool)]
-                _mcp = MCPClient(endpoint=_endpoint)
+                _mcp = _mcp_client_for_worker(_mcp_endpoint_pool, worker_id, client_type=MCPClient)
+                _endpoint = getattr(_mcp, "endpoint", _mcp_endpoint_pool[worker_id % len(_mcp_endpoint_pool)])
                 if _paired_policy is not None:
                     _paired_mcp_clients.append(_mcp)
                     _paired_session.manifest_fields()
+                worker_engine = _effective_pipeline_engine(_CLI_ARGS, os.environ)
+                if worker_engine in ("hybrid-m3", "hybrid-m3-fast"):
+                    _pipe = HybridM3Pipeline(
+                        llm=_llm,
+                        mcp=_mcp,
+                        catalog=_hybrid_catalog,
+                        official_catalog=_hybrid_official_catalog,
+                        meta_cache=_hybrid_meta_cache,
+                        enable_adversarial=_hybrid_enable_adv,
+                        enable_t2=True,
+                        worker_id=worker_id,
+                        parallel_count=_PARALLEL,
+                        output_dir=OUT_DIR,
+                    )
+                    _pipe.orchestrator.run_id = ts
+                    print(f"[expert_main] worker W{worker_id} ({worker_engine}) -> MCP shard {_endpoint}", file=sys.stderr, flush=True)
+                    return _pipe
                 _pipe = AgenticPipeline(
                     llm=_llm,
                     mcp=_mcp,
@@ -13509,6 +13640,11 @@ def main() -> None:
                 return _pipe
 
             def _decision_call_row_attempt_id(index: int, post_id: Any) -> str:
+                if _paired_policy is not None and "hybrid_m3" in _paired_policy["config_projection"]["runtime"]:
+                    from llm_batch.measurement.paired_execution_policy import hybrid_m3_row_attempt_id
+                    return hybrid_m3_row_attempt_id(publication_scope_id=publication_scope_id, run_id=ts,
+                        input_index=index, post_id=post_id, ledger_scope_sha256=_decision_call_ledger_scope_sha256,
+                        run_spec_file_binding=_decision_call_measurement["run_spec_file_binding"])
                 material = {
                     "publication_scope_id": publication_scope_id,
                     "attempt_run_id": ts,
@@ -13865,7 +14001,7 @@ def main() -> None:
                         not isinstance(ledger_ref, Mapping)
                         or str(ledger_ref.get("closure_kind") or "") != "ROW_SEAL"
                         or not isinstance(row_summary, Mapping)
-                        # Usage completeness governs KPI estimation, not sealed call lineage.
+                        # 사용량 누락 여부는 KPI 추정에만 반영하며 확정된 호출 이력은 유지한다.
                         or bool(row_summary.get("trace_errors"))
                     ):
                         receipt = entry.get("attempt_receipt")
@@ -13946,7 +14082,7 @@ def main() -> None:
                     limit=15,
                 )
                 
-                # 📊 대시보드: post_start — 배너 출력 전에 emit하여
+                # 대시보드: post_start — 배너 출력 전에 emit하여
                 # 인메모리 게시글별 로그에 배너 라인도 포함되도록 함
                 _post_start_t = time.time()
                 _post_started_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
@@ -13962,19 +14098,19 @@ def main() -> None:
                 # Pretty print post info (스레드 안전 출력)
                 with _print_lock:
                     print(f"\n{'='*70}", file=sys.stderr, flush=True)
-                    print(f"🤖 [{w_tag}][{index}/{total}] Agentic Pipeline 시작", file=sys.stderr, flush=True)
+                    print(f"[{w_tag}][{index}/{total}] Agentic Pipeline 시작", file=sys.stderr, flush=True)
                     print(f"{'='*70}", file=sys.stderr, flush=True)
-                    print(f"📌 Post ID: {post.post_id}", file=sys.stderr, flush=True)
-                    print(f"📝 제목: {post.title}", file=sys.stderr, flush=True)
-                    print(f"👤 작성자: {post.author}", file=sys.stderr, flush=True)
-                    print(f"🔗 URL: {post.url}", file=sys.stderr, flush=True)
-                    print(f"📅 작성일: {post.created_at}", file=sys.stderr, flush=True)
-                    print(f"\n📄 내용:", file=sys.stderr, flush=True)
+                    print(f"Post ID: {post.post_id}", file=sys.stderr, flush=True)
+                    print(f"제목: {post.title}", file=sys.stderr, flush=True)
+                    print(f"작성자: {post.author}", file=sys.stderr, flush=True)
+                    print(f"URL: {post.url}", file=sys.stderr, flush=True)
+                    print(f"작성일: {post.created_at}", file=sys.stderr, flush=True)
+                    print(f"\n내용:", file=sys.stderr, flush=True)
                     for j, line in enumerate(content_texts[:10], 1):
                         print(f"   {j}. {line[:100]}{'...' if len(line) > 100 else ''}", file=sys.stderr, flush=True)
                     if len(content_texts) > 10:
                         print(f"   ... ({len(content_texts) - 10}줄 더)", file=sys.stderr, flush=True)
-                    print(f"\n💬 댓글 ({len(comment_texts)}개):", file=sys.stderr, flush=True)
+                    print(f"\n댓글 ({len(comment_texts)}개):", file=sys.stderr, flush=True)
                     for j, cmt in enumerate(comment_texts[:5], 1):
                         print(f"   {j}. {cmt[:80]}{'...' if len(cmt) > 80 else ''}", file=sys.stderr, flush=True)
                     if len(comment_texts) > 5:
@@ -14374,7 +14510,7 @@ def main() -> None:
 
                 # 결과 요약 (스레드 안전 출력)
                 with _print_lock:
-                    print(f"\n📋 [{w_tag}] Result (post_id={post.post_id}):", file=sys.stderr, flush=True)
+                    print(f"\n[{w_tag}] Result (post_id={post.post_id}):", file=sys.stderr, flush=True)
                     identity = result_dict.get("identity", {})
                     print(f"   is_relevant: {identity.get('is_relevant')}", file=sys.stderr, flush=True)
                     novel_id = identity.get("novel_identity")
@@ -14383,7 +14519,7 @@ def main() -> None:
                         print(f"   confidence: {novel_id.get('confidence')}", file=sys.stderr, flush=True)
                     print(f"   reason: {identity.get('reason') or ''}", file=sys.stderr, flush=True)
 
-                # 📊 대시보드: post_complete
+                # 대시보드: post_complete
                 if _monitor:
                     _identity = result_dict.get("identity", {})
                     _novel_id = _identity.get("novel_identity") or {}
@@ -14505,9 +14641,8 @@ def main() -> None:
                         index=global_idx,
                         decision_id=preview.decision_id,
                     )
-                    # The preview/link fields are attempt-local and therefore
-                    # do not change the logical decision ID, but they remain in
-                    # the exact stored-row result hash for the first WAL owner.
+                    # 미리보기와 연결 정보는 시도마다 달라지므로 논리적 결정 ID에서 제외한다.
+                    # 최초 WAL 기록자가 저장하는 행의 결과 해시에는 포함한다.
                     _attach_decision_call_run_meta(result_item, index=global_idx)
                 router_binding_receipt = preview
                 if router_binding_receipt is None:
@@ -14648,10 +14783,8 @@ def main() -> None:
                         index=global_idx,
                     )
                     _attach_early_route_run_meta(result_item, index=global_idx)
-                    # Linking and observation fields are attempt-local, so they
-                    # must not change the logical decision ID. They do change
-                    # the exact stored-row hash, however; seal the checkpoint
-                    # receipt only after every run_meta field is attached.
+                    # 연결 정보와 관측값은 시도마다 달라져도 논리적 결정 ID에 영향을 주지 않는다.
+                    # 저장 행의 해시에는 반영되므로 run_meta를 모두 채운 뒤 체크포인트 증빙을 확정한다.
                     final_receipt = _preview_publication_decision(
                         result_item,
                         publication_scope_id=publication_scope_id,
@@ -14697,10 +14830,8 @@ def main() -> None:
                     index=global_idx,
                     decision_id=receipt.decision_id,
                 )
-                # The owner WAL has already sealed the exact result bytes.
-                # Publication-link completion belongs to the external call
-                # ledger; attaching it here would invalidate the stored-row
-                # receipt even though the semantic decision stayed the same.
+                # 소유자 WAL이 이미 결과 바이트를 확정했다. 공개 연결 완료 여부는 외부 호출 원장에 기록한다.
+                # 여기서 결과에 추가하면 판정이 같아도 저장 행의 증빙이 무효가 된다.
                 canonical_result = publication_commit_registry.result(post_id)
                 if not isinstance(canonical_result, dict):
                     raise PublicationCommitError(
@@ -14742,7 +14873,7 @@ def main() -> None:
                     )
                 return receipt, created, canonical_result
 
-            # 📊 대시보드: batch_start
+            # 대시보드: batch_start
             if _monitor:
                 _monitor.emit("batch_start", {
                     "total": len(posts),
@@ -14758,6 +14889,24 @@ def main() -> None:
                        if _native_recovery_options is not None else {}),
                 })
 
+            _last_storage_progress = None
+
+            def _emit_storage_progress(
+                *, flushed_count: int, pending_count: int, failed_count: int, next_save_idx: int,
+            ) -> None:
+                nonlocal _last_storage_progress
+                counts = (flushed_count, pending_count, failed_count, next_save_idx)
+                if not _monitor or counts == _last_storage_progress:
+                    return
+                _monitor.emit("storage_progress", {
+                    "run_id": ts,
+                    "flushed_count": flushed_count,
+                    "pending_count": pending_count,
+                    "failed_count": failed_count,
+                    "next_save_idx": next_save_idx,
+                })
+                _last_storage_progress = counts
+
             # ─── 병렬 모드: 컴팩트 CLI 진행 표시 ───────────
             def _cli_progress(msg: str) -> None:
                 """병렬 모드에서 콘솔에 간결한 진행 상황만 표시"""
@@ -14770,10 +14919,8 @@ def main() -> None:
                     except Exception:
                         pass
 
-            # The result manifest must not advertise a terminally complete run
-            # before all attempt-local artifacts have been finalized.  An
-            # enabled slang DB remains an attempt work artifact; source
-            # promotion is an explicit post-run phase, never an in-run write.
+            # 시도별 산출물을 모두 확정한 뒤 결과 명세에 실행 완료를 표시한다.
+            # 사용 중인 은어 DB는 시도별 작업본이다. 실행이 끝난 뒤 별도 절차로 원본에 반영한다.
             _terminal_artifacts_finalized = False
             _slang_db_writeback_complete = not _slang_db_enabled
             _slang_db_work_artifact_complete = False
@@ -14858,11 +15005,15 @@ def main() -> None:
                 current_event_count: Optional[int] = None
                 current_scope_config_sha256: Optional[str] = None
                 try:
-                    current_bytes = publication_commit_journal_path.read_bytes()
-                    current_sha256 = hashlib.sha256(current_bytes).hexdigest()
-                    current_event_count = sum(
-                        1 for line in current_bytes.splitlines() if line.strip()
-                    )
+                    progress = None
+                    if not required and not _terminal_artifacts_finalized and not _shutdown_event.is_set():
+                        progress = publication_commit_registry.progress_digest()
+                    if progress is None:
+                        current_bytes = publication_commit_journal_path.read_bytes()
+                        current_sha256 = hashlib.sha256(current_bytes).hexdigest()
+                        current_event_count = sum(1 for line in current_bytes.splitlines() if line.strip())
+                    else:
+                        current_sha256, current_event_count = progress
                 except OSError as exc:
                     reasons.append(f"PUBLICATION_WAL_READ_ERROR:{type(exc).__name__}")
                 try:
@@ -14932,6 +15083,7 @@ def main() -> None:
                 return {
                     **_runtime_binding_echo_fields(),
                     "execution_config": _execution_config_snapshot(),
+                    **({"hybrid_m3": _run_config_payload["hybrid_m3"]} if "hybrid_m3" in _run_config_payload else {}),
                     **_native_recovery_manifest_fields(_native_recovery_options, out_result_path),
                     **(_paired_session.manifest_fields() if _paired_session is not None else {}),
                     "source_context_diagnostics_policy": diagnostics_policy(_context_diagnostics_enabled),
@@ -15158,10 +15310,12 @@ def main() -> None:
                 completed_count: int,
                 pending_count: int,
                 failed_count: int,
+                manifest_fields: Optional[Dict[str, Any]] = None,
             ) -> Dict[str, Any]:
                 """Keep runtime completion, measurement, and semantic review distinct."""
 
-                ledger_summary = decision_call_ledger_registry.summary()
+                ledger_summary = (manifest_fields["decision_call_ledger_summary"] if manifest_fields is not None
+                                  else decision_call_ledger_registry.summary())
                 with _decision_call_attempts_lock:
                     row_attempts = _snapshot_indexed_measurement_rows(
                         _decision_call_attempts_by_index
@@ -15222,7 +15376,8 @@ def main() -> None:
                         "reason_codes": sorted(merged_reasons),
                     }
                 publication_noninterference_gate = (
-                    _publication_noninterference_gate()
+                    manifest_fields["publication_noninterference_gate"] if manifest_fields is not None
+                    else _publication_noninterference_gate()
                 )
                 if (
                     publication_noninterference_gate["required"]
@@ -15309,6 +15464,9 @@ def main() -> None:
                             ),
                     },
                 )
+                _emit_storage_progress(
+                    flushed_count=0, pending_count=0, failed_count=0, next_save_idx=1,
+                )
                 pipeline = _create_pipeline(worker_id=0)
                 _sequential_failed_count = 0
                 try:
@@ -15386,9 +15544,15 @@ def main() -> None:
                                     ),
                             },
                         )
+                        _emit_storage_progress(
+                            flushed_count=len(results),
+                            pending_count=0,
+                            failed_count=_sequential_failed_count,
+                            next_save_idx=len(results) + 1,
+                        )
                 except KeyboardInterrupt:
                     _shutdown_event.set()
-                    print("\n⚠️  Ctrl+C 감지 — 종료 중...", file=sys.stderr, flush=True)
+                    print("\n[WARN] Ctrl+C 감지 — 종료 중...", file=sys.stderr, flush=True)
                     if results:
                         _atomic_write_json(out_result_path, results)
                         _atomic_write_json(
@@ -15418,11 +15582,11 @@ def main() -> None:
                                     ),
                             },
                         )
-                        print(f"💾 중단 시점까지 {len(results)}건 저장됨: {out_result_path}", file=sys.stderr, flush=True)
+                        print(f"중단 시점까지 {len(results)}건 저장됨: {out_result_path}", file=sys.stderr, flush=True)
                     _finalize_slang_db(publish=False)
                     sys.stdout = _orig_out
                     sys.stderr = _orig_err
-                    print("\n🛑 사용자 중단 (Ctrl+C) — 프로세스 종료", file=sys.stderr, flush=True)
+                    print("\n[STOP] 사용자 중단 (Ctrl+C) — 프로세스 종료", file=sys.stderr, flush=True)
                     return
             else:
                 # ===== 병렬 모드 =====
@@ -15452,8 +15616,11 @@ def main() -> None:
                             ),
                     },
                 )
+                _emit_storage_progress(
+                    flushed_count=0, pending_count=0, failed_count=0, next_save_idx=1,
+                )
                 
-                print(f"\n🚀 병렬 모드 활성화: {_PARALLEL} 워커", file=sys.stderr, flush=True)
+                print(f"\n병렬 모드 활성화: {_PARALLEL} 워커", file=sys.stderr, flush=True)
                 
                 # 워커별 로그 파일 생성
                 _worker_log_files = []
@@ -15461,39 +15628,37 @@ def main() -> None:
                     wlog_path = LOG_DIR / f"expert_run_{ts}_W{wid}.log"
                     wlog_f = wlog_path.open("w", encoding="utf-8-sig", buffering=1, newline="")
                     _worker_log_files.append(wlog_f)
-                    print(f"   📝 W{wid} 로그: {wlog_path}", file=sys.stderr, flush=True)
+                    print(f"   W{wid} 로그: {wlog_path}", file=sys.stderr, flush=True)
                 
-                print(f"   📝 통합 로그: {log_path}", file=sys.stderr, flush=True)
-                print(f"   ℹ️  CLI에는 진행 요약만 표시됩니다. 상세 로그는 워커별 파일을 참조하세요.", file=sys.stderr, flush=True)
+                print(f"   통합 로그: {log_path}", file=sys.stderr, flush=True)
+                print(f"   CLI에는 진행 요약만 표시됩니다. 상세 로그는 워커별 파일을 참조하세요.", file=sys.stderr, flush=True)
                 print(f"{'─'*70}", file=sys.stderr, flush=True)
                 
                 # 워커별 파이프라인 미리 생성
                 pipelines = [_create_pipeline(worker_id=wid) for wid in range(_PARALLEL)]
                 
                 def _parallel_process_one(post, global_idx, total, pipeline, worker_id):
-                    """병렬 모드 래퍼: 워커별 로그 파일을 thread-local에 설정"""
+                    """게시글 워커와 심의 서브스레드에 같은 로그 경로를 적용."""
                     if _shutdown_event.is_set():
                         raise SystemExit("shutdown")
-                    _worker_tls.log_file = _worker_log_files[worker_id]
-                    _worker_tls.worker_id = worker_id
-                    
-                    # CLI에 간결한 시작 알림
-                    _cli_progress(f"  🔄 [W{worker_id}][{global_idx}/{total}] 시작: #{post.post_id} — {(post.title or '')[:40]}")
-                    
+                    log_token = _worker_log_context.set((_worker_log_files[worker_id], worker_id))
                     try:
+                        _cli_progress(f"  [W{worker_id}][{global_idx}/{total}] 시작: #{post.post_id} — {(post.title or '')[:40]}")
                         result = _process_one(post, global_idx, total, pipeline, worker_id)
                         
                         # CLI에 간결한 완료 알림
                         identity = result.get("analysis_result", {}).get("identity", {})
                         is_rel = identity.get("is_relevant")
                         novel = (identity.get("novel_identity") or {}).get("official_title", "")
-                        tag = "✅" if is_rel else "⛔"
+                        tag = "[관련]" if is_rel else "[무관]"
                         info = f" → {novel}" if novel else ""
                         _cli_progress(f"  {tag} [W{worker_id}][{global_idx}/{total}] 완료: #{post.post_id}{info}")
                         return result
                     except Exception as e:
-                        _cli_progress(f"  ❌ [W{worker_id}][{global_idx}/{total}] 오류: #{post.post_id} — {e}")
+                        _cli_progress(f"  [ERR] [W{worker_id}][{global_idx}/{total}] 오류: #{post.post_id} — {e}")
                         raise
+                    finally:
+                        _worker_log_context.reset(log_token)
                 
                 # 슬라이딩 윈도우 병렬 처리
                 # — 하나 끝나면 즉시 다음 게시글 투입 (빈 워커 재활용)
@@ -15505,6 +15670,7 @@ def main() -> None:
                 _pending_results: Dict[int, Any] = {}
                 _pending_commit_receipts: Dict[int, Dict[str, Any]] = {}
                 _next_save_idx = 1  # 다음으로 results에 추가할 global_idx
+                _ordered_snapshots = _OrderedResultSnapshots(len(posts), out_result_path, _atomic_write_json)
                 _failed_count = 0
                 _completed_subset_state: Dict[str, Any] = {
                     "completed_subset_written": False,
@@ -15542,6 +15708,7 @@ def main() -> None:
                 def _write_manifest(*, failed_count: int = 0) -> None:
                     failed_total = max(failed_count, _failed_count)
                     pending_count = len(_pending_results)
+                    manifest_fields = _parallel_manifest_fields()
                     payload = {
                         "run_id": ts,
                         "output_file": str(out_result_path),
@@ -15555,10 +15722,11 @@ def main() -> None:
                         "completed_subset_written": _completed_subset_state["completed_subset_written"],
                         "completed_subset_count": _completed_subset_state["completed_subset_count"],
                         "completed_subset_reason": _completed_subset_state["completed_subset_reason"],
-                        **_parallel_manifest_fields(),
+                        **manifest_fields,
                         "completed_count": len(results) + pending_count,
                         "flushed_count": len(results),
                         "pending_count": pending_count,
+                        "ordered_json_snapshots": _ordered_snapshots.history,
                         "failed_count": failed_total,
                         "next_save_idx": _next_save_idx,
                         "partial_flush_gap": pending_count > 0,
@@ -15567,10 +15735,17 @@ def main() -> None:
                             completed_count=len(results),
                             pending_count=pending_count,
                             failed_count=failed_total,
+                            manifest_fields=manifest_fields,
                         ),
                     }
                     with _results_lock:
                         _atomic_write_json(result_manifest_path, payload)
+                    _emit_storage_progress(
+                        flushed_count=payload["flushed_count"],
+                        pending_count=payload["pending_count"],
+                        failed_count=payload["failed_count"],
+                        next_save_idx=payload["next_save_idx"],
+                    )
 
                 def _result_item_post_id(item: Any) -> int:
                     if isinstance(item, dict):
@@ -15638,20 +15813,19 @@ def main() -> None:
                         _atomic_write_json(pending_snapshot_path, pending_rows)
                     _write_manifest()
 
-                def _flush_ordered():
-                    """순서가 맞는 결과를 results에 flush하고 점진 저장"""
+                def _flush_ordered(force_json: bool = False):
+                    """Advance the durable prefix immediately and refresh its JSON view periodically."""
                     nonlocal _next_save_idx
-                    flushed = False
-                    while _next_save_idx in _pending_results:
-                        _result_item = _pending_results.pop(_next_save_idx)
-                        _pending_commit_receipts.pop(_next_save_idx, None)
-                        results.append(_result_item)
-                        _next_save_idx += 1
-                        flushed = True
-                    if flushed:
-                        with _results_lock:
-                            _atomic_write_json(out_result_path, results)
+                    if not force_json and _next_save_idx not in _pending_results:
                         _write_pending_snapshot()
+                        return
+                    while _next_save_idx in _pending_results:
+                        results.append(_pending_results.pop(_next_save_idx))
+                        _pending_commit_receipts.pop(_next_save_idx, None)
+                        _next_save_idx += 1
+                    with _results_lock:
+                        _ordered_snapshots.save(results, force_json=force_json)
+                    _write_pending_snapshot()
 
                 _executor_ref = None  # Ctrl+C에서 접근용
 
@@ -15728,8 +15902,6 @@ def main() -> None:
                         else:
                             status = "completed"
 
-                        _pending_results[gidx] = full_result
-                        _pending_commit_receipts[gidx] = publication_commit.to_dict()
                         _append_checkpoint(
                             global_idx=gidx,
                             post_id=pid,
@@ -15737,33 +15909,33 @@ def main() -> None:
                             status=status,
                             publication_commit=publication_commit,
                         )
+                        _pending_results[gidx] = full_result
+                        _pending_commit_receipts[gidx] = publication_commit.to_dict()
                         _worker_pool.put(wid_done)
                     if done_list:
-                        _write_pending_snapshot()
                         _flush_ordered()
 
-                for _replay_index, (_replay_result, _replay_receipt) in sorted(
-                    _publication_replay_by_index.items()
-                ):
-                    _pending_results[_replay_index] = _replay_result
-                    _pending_commit_receipts[_replay_index] = _replay_receipt.to_dict()
-                    _append_checkpoint(
-                        global_idx=_replay_index,
-                        post_id=_replay_receipt.post_id,
-                        result_item=_replay_result,
-                        status="durable_replay",
-                        publication_commit=_replay_receipt,
-                    )
-                    if _replay_receipt.outcome == "ERROR_HOLD":
-                        _failed_count += 1
-                if _publication_replay_by_index:
-                    _write_pending_snapshot()
-                    _flush_ordered()
-
+                executor = None
+                futures = {}
                 try:
+                    for _replay_index, (_replay_result, _replay_receipt) in sorted(
+                        _publication_replay_by_index.items()
+                    ):
+                        _append_checkpoint(
+                            global_idx=_replay_index,
+                            post_id=_replay_receipt.post_id,
+                            result_item=_replay_result,
+                            status="durable_replay",
+                            publication_commit=_replay_receipt,
+                        )
+                        _pending_results[_replay_index] = _replay_result
+                        _pending_commit_receipts[_replay_index] = _replay_receipt.to_dict()
+                        if _replay_receipt.outcome == "ERROR_HOLD":
+                            _failed_count += 1
+                    if _publication_replay_by_index:
+                        _flush_ordered()
                     executor = ThreadPoolExecutor(max_workers=_PARALLEL)
                     _executor_ref = executor
-                    futures = {}
 
                     for i, post in enumerate(posts, 1):
                         if _shutdown_event.is_set():
@@ -15780,7 +15952,7 @@ def main() -> None:
                             except Empty:
                                 continue
                         else:
-                            break  # shutdown
+                            break  # 종료 처리
 
                         fut = executor.submit(
                             _parallel_process_one,
@@ -15800,13 +15972,14 @@ def main() -> None:
                     executor.shutdown(wait=True, cancel_futures=True)
 
                 except KeyboardInterrupt:
-                    _cli_progress("\n⚠️  Ctrl+C 감지 — 종료 중...")
+                    _cli_progress("\n[WARN] Ctrl+C 감지 — 종료 중...")
                     _shutdown_event.set()
                     # 진행 중인 future 취소
                     for fut in list(futures.keys()):
                         fut.cancel()
                     _collect_done(futures)
-                    executor.shutdown(wait=True, cancel_futures=True)
+                    if executor is not None:
+                        executor.shutdown(wait=True, cancel_futures=True)
 
                 finally:
                     _parallel_error = sys.exc_info()[1]
@@ -15842,17 +16015,26 @@ def main() -> None:
                             except Exception:
                                 pass
                     _parallel_mode = False
+                    # 워커나 재생 중 예외가 발생해도 종료 전에 순서대로 이어진 결과를 한 번 더 내보낸다.
+                    # 누락 구간 뒤에 있는 결과는 그다음에 별도로 저장한다.
+                    if results or _pending_results or (_parallel_error is None and not _shutdown_event.is_set()):
+                        try:
+                            _flush_ordered(force_json=True)
+                            if _pending_results:
+                                _write_completed_subset(reason=(
+                                    "shutdown_pending_flush_gap" if _shutdown_event.is_set()
+                                    else "finalize_pending_flush_gap"
+                                ))
+                        except Exception as save_error:
+                            if _parallel_error is None:
+                                raise
+                            note_secondary(_attempt_failure_state, _parallel_error, "ordered_result_save", save_error)
 
                 # 셧다운 시 결과 저장 후 즉시 종료 (httpx 스레드 강제 종료)
                 if _shutdown_event.is_set():
                     if results or _pending_results:
-                        with _results_lock:
-                            _atomic_write_json(out_result_path, results)
-                        if _pending_results:
-                            _write_completed_subset(reason="shutdown_pending_flush_gap")
-                        _write_pending_snapshot()
                         _cli_progress(
-                            "💾 중단 시점까지 flushed={flushed}, pending={pending}건 저장됨: {path}".format(
+                            "중단 시점까지 flushed={flushed}, pending={pending}건 저장됨: {path}".format(
                                 flushed=len(results),
                                 pending=len(_pending_results),
                                 path=out_result_path,
@@ -15861,10 +16043,10 @@ def main() -> None:
                     _finalize_slang_db(publish=False)
                     sys.stdout = _orig_out
                     sys.stderr = _orig_err
-                    print("\n🛑 사용자 중단 (Ctrl+C) — 프로세스 종료", file=sys.stderr, flush=True)
+                    print("\n[STOP] 사용자 중단 (Ctrl+C) — 프로세스 종료", file=sys.stderr, flush=True)
                     return
 
-            # 🔥 배치 검색 캐시 통계 출력
+            # 배치 검색 캐시 통계 출력
             if _PARALLEL <= 1:
                 _all_pipelines = [pipeline]
             else:
@@ -15875,7 +16057,7 @@ def main() -> None:
             cache_entries = sum(len(getattr(p, '_search_cache', {})) for p in _all_pipelines)
             if cache_total > 0:
                 print(f"\n{'='*70}", file=sys.stderr, flush=True)
-                print(f"🔎 배치 검색 캐시 통계 ({'워커별 독립 캐시' if _PARALLEL > 1 else '단일 캐시'}):", file=sys.stderr, flush=True)
+                print(f"배치 검색 캐시 통계 ({'워커별 독립 캐시' if _PARALLEL > 1 else '단일 캐시'}):", file=sys.stderr, flush=True)
                 print(f"   총 검색 요청: {cache_total}건", file=sys.stderr, flush=True)
                 print(f"   캐시 히트:    {cache_hits}건 ({cache_hits/cache_total*100:.1f}%)", file=sys.stderr, flush=True)
                 print(f"   실제 검색:    {cache_misses}건 ({cache_misses/cache_total*100:.1f}%)", file=sys.stderr, flush=True)
@@ -15888,20 +16070,14 @@ def main() -> None:
             # slang DB를 원본에 반영한다. 이 순서로 중단/오류 재시도가
             # 실행 중 변경된 slang DB 해시 때문에 다른 scope로 이탈하지 않는다.
             if _PARALLEL > 1:
-                _flush_ordered()
                 if _pending_results:
-                    _write_completed_subset(reason="finalize_pending_flush_gap")
-                    _write_pending_snapshot()
                     _cli_progress(
-                        "⚠️ ordered flush gap 유지: flushed={flushed}, pending={pending}, completed_subset={subset}".format(
+                        "[WARN] ordered flush gap 유지: flushed={flushed}, pending={pending}, completed_subset={subset}".format(
                             flushed=len(results),
                             pending=len(_pending_results),
                             subset=completed_subset_path,
                         )
                     )
-                else:
-                    with _results_lock:
-                        _atomic_write_text(pending_snapshot_path, "[]\n")
             if _PARALLEL <= 1:
                 _slang_publish_ready = bool(
                     len(results) == len(posts) and _sequential_failed_count == 0
@@ -15963,7 +16139,7 @@ def main() -> None:
                       + " (별도 결과, 원래 공개 판정 유지)", file=sys.stderr, flush=True)
             total_elapsed = time.time() - total_start
             print(f"\n{'='*70}", file=sys.stderr, flush=True)
-            print(f"✅ 처리 완료!", file=sys.stderr, flush=True)
+            print(f"[OK] 처리 완료!", file=sys.stderr, flush=True)
             print(f"{'='*70}", file=sys.stderr, flush=True)
 
             # 요약 통계
@@ -15976,7 +16152,7 @@ def main() -> None:
                 if (r.get("analysis_result", {}).get("identity", {}).get("novel_identity") or {}).get("official_title")
             )
 
-            print(f"\n📊 Summary:", file=sys.stderr, flush=True)
+            print(f"\nSummary:", file=sys.stderr, flush=True)
             print(f"   Total Posts: {len(results)}", file=sys.stderr, flush=True)
             print(f"   Relevant: {relevant}", file=sys.stderr, flush=True)
             print(f"   Identified (with title): {identified}", file=sys.stderr, flush=True)
@@ -15995,9 +16171,9 @@ def main() -> None:
             
             # 전체 배치 토큰 통계는 각 게시글 처리 중 출력됨
             # 여기서는 요약만 표시
-            print(f"\n💡 참고: 각 전문가별 토큰 사용량은 위 로그 참조", file=sys.stderr, flush=True)
+            print(f"\n참고: 각 전문가별 토큰 사용량은 위 로그 참조", file=sys.stderr, flush=True)
 
-            print(f"\n💾 결과 파일:", file=sys.stderr, flush=True)
+            print(f"\n결과 파일:", file=sys.stderr, flush=True)
             print(f"   - 통합 로그: {log_path}", file=sys.stderr, flush=True)
             if _PARALLEL > 1:
                 for wid in range(_PARALLEL):
@@ -16005,7 +16181,7 @@ def main() -> None:
                     print(f"   - W{wid} 로그: {wlog_p}", file=sys.stderr, flush=True)
             print(f"   - 결과: {out_result_path}", file=sys.stderr, flush=True)
 
-            # 📊 대시보드: batch_complete
+            # 대시보드: batch_complete
             if _monitor:
                 _monitor.emit("batch_complete", {
                     "total": len(results),
@@ -16025,6 +16201,8 @@ def main() -> None:
             raise
         finally:
             # 실패/완료 이벤트를 flush한 뒤 stdout/stderr를 복구한다.
+            if close_leases := getattr(locals().get("decision_call_ledger_registry"), "close_read_leases", None):
+                close_leases()
             if _dashboard_forwarder is not None:
                 try:
                     _dashboard_forwarder.flush_and_stop(timeout=5.0)
@@ -16032,6 +16210,8 @@ def main() -> None:
                     pass
             sys.stdout = _orig_out
             sys.stderr = _orig_err
+            if close_official_catalog := getattr(locals().get("_hybrid_official_catalog"), "close", None):
+                close_official_catalog()
 
 
 def load_jsonl_posts(path: Path, *, snapshot_bytes: bytes | None = None) -> List:
@@ -16561,6 +16741,6 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         _shutdown_event.set()
-        print("\n🛑 사용자 중단 (Ctrl+C)", file=sys.stderr, flush=True)
+        print("\n[STOP] 사용자 중단 (Ctrl+C)", file=sys.stderr, flush=True)
         # 결과가 있으면 저장
         raise SystemExit(1)

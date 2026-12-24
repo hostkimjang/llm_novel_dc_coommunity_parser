@@ -249,7 +249,7 @@ def _receipt(policy: dict, *, status: str, reason_codes: list[str],
         "latency_ms": round((time.perf_counter() - started) * 1000, 3) if started is not None else 0.0,
     }
     initial_count = len(value["ranked_candidates"])
-    # Drop only a tail of complete candidates. Never detach provenance from a hit.
+    # 끝에서부터 후보 단위로만 제거한다. 검색 결과와 출처는 함께 유지한다.
     while len(_bytes(value)) > MAX_RECEIPT_BYTES and value["ranked_candidates"]:
         value["ranked_candidates"].pop()
         value["status"] = "RECEIPT_LIMIT_EXCEEDED"
@@ -257,12 +257,12 @@ def _receipt(policy: dict, *, status: str, reason_codes: list[str],
         value["counts"]["returned_candidates"] = len(value["ranked_candidates"])
         value["counts"]["omitted_ranked_candidates"] = initial_count - len(value["ranked_candidates"])
     if len(_bytes(value)) > MAX_RECEIPT_BYTES:
-        # Source fragments have a separate fixed cap; this is defensive fallback.
+        # 원문 조각에는 별도 한도가 있어 이 처리는 예외 상황에만 적용한다.
         value["source_fragments"] = []
         value["status"] = "RECEIPT_LIMIT_EXCEEDED"
         value["reason_codes"] = ["RECEIPT_BYTE_LIMIT_SOURCE_DETAILS_OMITTED"]
     value["observation_sha256"] = _sha({key: item for key, item in value.items() if key != "latency_ms"})
-    # Reserve the final digest size too.
+    # 최종 요약값이 차지할 공간도 남긴다.
     if len(_bytes(value)) > MAX_RECEIPT_BYTES:
         value["source_fragments"] = []
         value["ranked_candidates"] = []

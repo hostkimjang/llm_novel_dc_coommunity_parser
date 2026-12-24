@@ -17,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 
@@ -394,7 +394,7 @@ def _timed_prediction(
             selection_candidate_ids=result.selection_candidate_ids,
             selection_attempted=result.selection_attempted,
         )
-    except Exception as exc:  # errors remain explicit denominator members
+    except Exception as exc:  # 오류가 발생한 항목도 분모에 포함한다.
         return Prediction(
             query_id,
             arm,

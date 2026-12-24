@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from ..domain.confidence import confidence_at_least, confidence_is
 from ..domain.models import BatchInput, CommentInput, Inference, OutputItem, PickvelAnalysis, PickvelIdentity, PickvelOutputItemV2, PostInput
 from ..domain.models import OutputItem as OutputItemModel
 from ..domain.rules import NOISE_TERMS, NOVEL_SITES, SLANG_DICTIONARY, TROPE_TERMS, apply_rules
@@ -260,7 +261,7 @@ def _needs_refined_search(
             return True, f"({term}) (site:munpia.com OR site:novelpia.com OR site:joara.com)"
     
     # official_title=null이거나 confidence가 낮으면 추가 검색
-    if official_title is None or confidence in ("None", "Low"):
+    if official_title is None or confidence_is(confidence, "none", "low"):
         if term:
             return True, f"({term}) (site:munpia.com OR site:novelpia.com OR site:joara.com)"
     
@@ -1091,7 +1092,7 @@ def run_batch(
                         hyp_confidence = hyp_data.get("confidence", "None")
                         
                         # High 이상 confidence면 추가 검색 불필요
-                        if hyp_confidence in ("High", "Max"):
+                        if confidence_at_least(hyp_confidence, "high"):
                             if trace:
                                 print(
                                     f"[{_ts()}][trace] post_id={post.post_id} 가설 confidence={hyp_confidence} → 추가 검색 스킵",
@@ -1525,7 +1526,7 @@ def run_batch(
         with incremental_output_path.open("a", encoding="utf-8") as f:
             f.write("\n]\n")
         if trace:
-            print(f"[{_ts()}][저장] ✅ 전체 {len(full_outputs)}건 저장 완료 → {incremental_output_path}", file=sys.stderr)
+            print(f"[{_ts()}][저장] [OK] 전체 {len(full_outputs)}건 저장 완료 → {incremental_output_path}", file=sys.stderr)
 
     return outputs  # type: ignore[return-value]
 

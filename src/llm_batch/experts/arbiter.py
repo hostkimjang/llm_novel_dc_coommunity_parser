@@ -10,15 +10,12 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from .utils import (
     parse_json_with_think_removal,
     build_search_aggregation_summary,
     _ts,
-    _norm_domain_text,
-    _detect_domain_groups,
     _has_domain_conflict_for_mapping,
     _has_curated_alias_work_discussion_cue,
     KNOWN_TITLE_ABBREVIATIONS,
@@ -26,6 +23,7 @@ from .utils import (
 from ..prompts.expert_prompts import LF_ARBITER, PLATFORM_ABBREVIATION_MAP
 from ..prompts.prompt_router import build_arbiter_system_prompt
 from ..domain.rules import OFFICIAL_PLATFORMS, GENRE_ARCHETYPE_TERMS, PLATFORM_ABBREVIATIONS
+from ..domain.confidence import confidence_at_least, confidence_display_label, confidence_is, confidence_rank, confidence_unit_score
 from ..grounding.candidate_generation import record_candidate_stage_receipt
 from ..grounding.image_title_conflict import unresolved_ocr_alias_conflict_authority_blocked
 from .decoder import abbreviation_match_score, KNOWN_ABBREVIATIONS
@@ -137,7 +135,7 @@ YOUR ROLE:
 
 **가중 평균 계산 원칙:**
 1. 각 전문가의 confidence를 숫자로 변환:
-   - high=0.95, medium=0.7, low=0.4
+   - max=1.0, high=0.95, medium=0.7, low=0.4, none=0
 2. 가중치를 곱하여 합산:
    - (Verifier conf × 2.0) + (Decoder conf × 1.5) + (Gatekeeper conf × 1.0)
 3. 가중치 합으로 나눔:
@@ -895,7 +893,7 @@ RETURN ONLY THE JSON."""
 
 class ArbiterExpert:
     """
-    ⚖️ Final Arbiter - 최종 판정자
+    Final Arbiter - 최종 판정자
     
     역할:
     - 모든 전문가 의견 검토
@@ -914,7 +912,7 @@ class ArbiterExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Arbiter"
-        self.emoji = "⚖️"
+        self.emoji = "ARB"
         # reason "다 설명 모드": evidence reason에서 축약 최소화
         self.reason_full_mode = os.getenv(
             "ARBITER_REASON_FULL_MODE",
@@ -1278,8 +1276,7 @@ class ArbiterExpert:
         for match in re.finditer(re.escape(title_text), text, flags=re.IGNORECASE):
             following = text[match.end():match.end() + 64]
             clause = re.split(r"[.!?。！？\n]", following, maxsplit=1)[0]
-            # A title printed on an ancillary image can also be named in a
-            # comment that explicitly rejects it as the post's subject.
+            # 부속 이미지에 적힌 제목을 댓글에서 직접 언급하며 글의 주제가 아니라고 부정할 수 있다.
             if re.match(
                 r"\s*(?:은|는|이|가|의|을|를)?\s*(?:짤|이미지|스샷|캡처|그림|표지)?"
                 r"\s*(?:의)?\s*(?:출처|저작권|표기|워터마크)",
@@ -1427,30 +1424,7 @@ class ArbiterExpert:
 
     def _confidence_to_unit(self, value: Any) -> float:
         """confidence 문자열/숫자를 0~1 구간 점수로 정규화."""
-        if isinstance(value, (int, float)):
-            try:
-                v = float(value)
-            except Exception:
-                return 0.0
-            if v > 1.0:
-                v = v / 100.0 if v <= 100 else 1.0
-            return max(0.0, min(1.0, v))
-        if isinstance(value, str):
-            s = value.strip().lower()
-            mapping = {
-                "max": 1.0,
-                "high": 0.9,
-                "medium": 0.65,
-                "low": 0.35,
-                "none": 0.0,
-            }
-            if s in mapping:
-                return mapping[s]
-            try:
-                return max(0.0, min(1.0, float(s)))
-            except Exception:
-                return 0.0
-        return 0.0
+        return confidence_unit_score(value)
 
     def _suspected_title_sort_key(self, item: Dict[str, Any]) -> tuple[float, str]:
         """suspected_titles 정렬용 confidence 키를 숫자로 정규화."""
@@ -1715,9 +1689,8 @@ class ArbiterExpert:
         single_score = float(scores.get("single_work", 0.0))
         title_support_ok = bool(board.get("title_support_ok"))
 
-        # A relation-hold can establish a work/character discussion while the
-        # canonical title remains unverified. Missing title support must not
-        # turn that independently supported discussion into noise.
+        # 정식 제목을 확인하지 못해도 작품이나 캐릭터를 논의한다는 근거는 남을 수 있다.
+        # 제목 근거가 부족하다는 이유만으로 이런 글을 잡음으로 분류하지 않는다.
         if decision.get("is_relevant") is True and self._qualified_relation_topic_hold(verifier_out):
             return board
 
@@ -1725,7 +1698,7 @@ class ArbiterExpert:
         top3 = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:3]
         top3_text = ", ".join(f"{k}={v:.2f}" for k, v in top3)
         print(
-            f"[{_ts()}][{self.emoji}] 🧠 가설보드: {top3_text}, "
+            f"[{_ts()}][{self.emoji}] 가설보드: {top3_text}, "
             f"margin={margin:.2f}, title_support_ok={title_support_ok}",
             file=sys.stderr,
         )
@@ -1738,12 +1711,12 @@ class ArbiterExpert:
                 "author_talk": "author_talk",
                 "noise": "noise",
             }
-            # 🆕 FIX: Verifier 거부권 면제 시 hypothesis_guard 하향 차단
+            # FIX: Verifier 거부권 면제 시 hypothesis_guard 하향 차단
             # (검증된 약칭+작가 조합이면 Verifier의 잘못된 noise 신호를 무시해야 함)
             _veto_exempt_active = bool(decision.get("_verifier_veto_exempt"))
             if _veto_exempt_active and top in non_work_map and title_support_ok:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ hypothesis_guard 하향 차단: "
+                    f"[{_ts()}][{self.emoji}] hypothesis_guard 하향 차단: "
                     f"_verifier_veto_exempt=True + title_support_ok "
                     f"(top={top}, margin={margin:.2f})",
                     file=sys.stderr,
@@ -1772,7 +1745,7 @@ class ArbiterExpert:
                 if decision.get("reason"):
                     decision["reason"] = decision["final_reasoning"]
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ hypothesis_guard 하향: "
+                    f"[{_ts()}][{self.emoji}] hypothesis_guard 하향: "
                     f"relevant=true → false ({top})",
                     file=sys.stderr,
                 )
@@ -1803,7 +1776,7 @@ class ArbiterExpert:
                 if decision.get("reason"):
                     decision["reason"] = decision["final_reasoning"]
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ hypothesis_guard 보수 차단: "
+                    f"[{_ts()}][{self.emoji}] hypothesis_guard 보수 차단: "
                     f"single_work margin={margin:.2f}, weak_title_support",
                     file=sys.stderr,
                 )
@@ -1819,7 +1792,7 @@ class ArbiterExpert:
             if top in type_map and margin >= 0.20:
                 decision["discussion_type"] = type_map[top]
                 print(
-                    f"[{_ts()}][{self.emoji}] ℹ️ hypothesis_guard 유형 보강: "
+                    f"[{_ts()}][{self.emoji}] hypothesis_guard 유형 보강: "
                     f"noise → {type_map[top]} (top={top}, margin={margin:.2f})",
                     file=sys.stderr,
                 )
@@ -1857,7 +1830,7 @@ class ArbiterExpert:
         decision["is_novel_discussion"] = True
         if decision.get("discussion_type") in {"general", "general_discussion", "short_reaction", "noise", "community_banter"}:
             decision["discussion_type"] = "character_talk"
-        # The relation establishes the topic, not a publishable canonical pair.
+        # 이 관계는 글의 주제만 뒷받침한다. 정식 제목과 URL을 공개할 근거는 별도로 필요하다.
         decision["official_title"] = None
         decision["official_novel_title"] = None
         decision["heretic_url"] = None
@@ -1945,7 +1918,7 @@ class ArbiterExpert:
         # Ultra-compact 프롬프트 구성
         content_blocks = post_data.get("content_blocks", [])
         # content_blocks가 문자열 리스트인지 확인하고 안전하게 변환
-        # 🆕 BUG-3: 블록 수를 2 → 8로 확장하여 본문 전체 맥락 파악 개선
+        # BUG-3: 블록 수를 2 → 8로 확장하여 본문 전체 맥락 파악 개선
         total_text_len = 0  # 전체 텍스트 길이 추적
         if content_blocks:
             safe_blocks = []
@@ -1972,18 +1945,18 @@ class ArbiterExpert:
             body_preview = "(empty)"
             total_text_len = 0
         
-        # 🆕 BUG-3: body_preview 길이 400 → 800으로 확장 (본문 내용 상세 이해)
+        # BUG-3: body_preview 길이 400 → 800으로 확장 (본문 내용 상세 이해)
         if len(body_preview) > 800:
             body_preview = body_preview[:800] + "..."
         
-        # 🆕 BUG-3: 텍스트 존재 여부 플래그 — image_post 환각 방지
+        # BUG-3: 텍스트 존재 여부 플래그 — image_post 환각 방지
         has_text_content = total_text_len >= 30
         if has_text_content:
             body_preview += f"\n[TEXT_CONTENT: {total_text_len}자 텍스트 존재 — 이미지 전용 포스트 아님]"
         
         comments = ctx.comments or []
         
-        # \ub313\uae00 \ud14d\uc2a4\ud2b8 \uc0c1\uc704 N\uac1c \ucd94\ucd9c (Arbiter\uc5d0\uac8c \ub313\uae00 \ub0b4\uc6a9 \uc804\ub2ec)
+        # Arbiter에 전달할 댓글 본문을 상위 N개까지 추출한다.
         _max_comment_preview = 7
         _comment_texts = []
         for c in comments[:_max_comment_preview]:
@@ -2127,7 +2100,7 @@ class ArbiterExpert:
             suspected_items.append(f"- {title} (conf={conf_str}, status={status}, from '{source}')")
         suspected_titles_str = "\n".join(suspected_items) if suspected_items else "None"
         
-        # ⭐ 기존 suspected_titles와 병합 (Decoder→Verifier→Critic이 이미 업데이트함)
+        # 기존 suspected_titles와 병합 (Decoder→Verifier→Critic이 이미 업데이트함)
         existing = getattr(ctx, 'suspected_titles', []) or []
         
         # 기존 것 우선, 새로운 것 추가 (중복 제거)
@@ -2159,11 +2132,11 @@ class ArbiterExpert:
             observed_sources=ranked_merged,
         )
         ctx.suspected_titles = ranked_merged[:5]
-        print(f"[{_ts()}][{self.emoji}] 📋 suspected_titles 최종 병합: {len(ctx.suspected_titles)}건", file=sys.stderr)
+        print(f"[{_ts()}][{self.emoji}] suspected_titles 최종 병합: {len(ctx.suspected_titles)}건", file=sys.stderr)
         
         # suspected_titles 내용 출력
         if ctx.suspected_titles:
-            print(f"[{_ts()}][{self.emoji}] 📋 suspected_titles 상세:", file=sys.stderr)
+            print(f"[{_ts()}][{self.emoji}] suspected_titles 상세:", file=sys.stderr)
             for i, st in enumerate(ctx.suspected_titles, 1):
                 title = st.get('title', 'N/A')
                 conf = st.get('confidence', 'N/A')
@@ -2173,9 +2146,10 @@ class ArbiterExpert:
         # 제안 2 & 4: 전문가 신뢰도와 불확실성 정보 추가
         expert_confidence_info = ""
         if hasattr(ctx, 'expert_confidence') and ctx.expert_confidence:
-            conf_items = [f"{k}={v:.2f}" for k, v in ctx.expert_confidence.items()]
+            conf_items = [f"{k}={confidence_display_label(v)}" for k, v in ctx.expert_confidence.items()]
             expert_confidence_info = f"\n\n=== 전문가 신뢰도 (제안 2) ===\n" + ", ".join(conf_items)
-            expert_confidence_info += "\n(Verifier 0.95=high, 0.7=medium, 0.4=low)"
+            expert_confidence_info += "\n(각 전문가가 스스로 매긴 등급. 순서: Max > High > Medium > Low > None)"
+            print(f"[{_ts()}][{self.emoji}] 전문가 confidence 라벨: {', '.join(conf_items)}", file=sys.stderr)
         
         uncertainty_info = ""
         if hasattr(ctx, 'uncertainty_sources') and ctx.uncertainty_sources:
@@ -2221,7 +2195,7 @@ class ArbiterExpert:
         if hasattr(ctx, 'primary_domain') and ctx.primary_domain:
             discourse_info = f"\n\n=== DiscourseAnalyzer 분석 (제안 1) ===\nDomain: {ctx.primary_domain}\nIntent: {ctx.discourse_intent}"
             
-            # 🔥 Discourse 역방향 경고: non-novel 도메인이면 Arbiter에게 강력 경고
+            # Discourse 역방향 경고: non-novel 도메인이면 Arbiter에게 강력 경고
             if getattr(ctx, 'discourse_warning', None):
                 discourse_info += f"\n\n🚨 DISCOURSE DOMAIN WARNING: {ctx.discourse_warning}\n"
                 discourse_info += "이 포스트는 소설/웹소설과 무관한 밈/유머/일상 포스트일 가능성이 높습니다.\n"
@@ -2295,7 +2269,7 @@ class ArbiterExpert:
                   "- 임의 번호([1], [2] 등) 생성 금지.\n"
             )
         
-        # 🆕 코드레벨 약어 분석 힌트 주입 → Arbiter 최종 판정 시 참고
+        # 코드레벨 약어 분석 힌트 주입 → Arbiter 최종 판정 시 참고
         if hasattr(ctx, 'code_level_hints') and ctx.code_level_hints:
             code_hints_section = "\n\n=== CODE-LEVEL ANALYSIS (코드 레벨 약어 분석) ===\n"
             for i, hint in enumerate(ctx.code_level_hints[:3], 1):
@@ -2307,7 +2281,7 @@ class ArbiterExpert:
             code_hints_section += "위 코드 분석은 음절 매칭 알고리즘의 객관적 결과입니다. 높은 score(≥0.8)는 강한 증거입니다.\n"
             user_prompt += code_hints_section
         
-        # 🧷 Decoder+Verifier 제목 합의가 있으면 Arbiter에 잠금 힌트 주입
+        # Decoder+Verifier 제목 합의가 있으면 Arbiter에 잠금 힌트 주입
         # (동일 작가의 타 작품/후속작 가설로 합의 제목이 덮어써지는 드리프트 방지)
         def _norm_title_local(t: Any) -> str:
             if t is None:
@@ -2373,7 +2347,7 @@ class ArbiterExpert:
             if _canonical_lock_title and _canonical_lock_title not in _conflict_log_titles:
                 _conflict_log_titles.append(_canonical_lock_title)
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ title lock conflict 보류: "
+                f"[{_ts()}][{self.emoji}] [WARN] title lock conflict 보류: "
                 f"candidates={_conflict_log_titles}",
                 file=sys.stderr,
             )
@@ -2386,7 +2360,7 @@ class ArbiterExpert:
                 "타 작품 치환은 금지합니다.\n"
             )
             print(
-                f"[{_ts()}][{self.emoji}] 🧷 CONSENSUS TITLE LOCK 주입: '{_dv_lock_title}'",
+                f"[{_ts()}][{self.emoji}] CONSENSUS TITLE LOCK 주입: '{_dv_lock_title}'",
                 file=sys.stderr,
             )
 
@@ -2397,25 +2371,25 @@ class ArbiterExpert:
                     _canonical_lock_author,
                 )
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔐 snippet canonical lock 주입: "
+                    f"[{_ts()}][{self.emoji}] snippet canonical lock 주입: "
                     f"'{_canonical_lock_title}'",
                     file=sys.stderr,
                 )
 
-        # 🆕 Synthesizer 증거 기반 재해석 결과 주입 (Critic → Synthesizer → Arbiter 흐름)
+        # Synthesizer 증거 기반 재해석 결과 주입 (Critic → Synthesizer → Arbiter 흐름)
         synthesizer_out = ctx.get_expert_output(ExpertType.SYNTHESIZER) if hasattr(ctx, 'get_expert_output') else None
         if synthesizer_out and "error" not in synthesizer_out:
             from .synthesizer import SynthesizerExpert
             synth_section = SynthesizerExpert.summarize_for_arbiter(synthesizer_out)
             if synth_section:
                 user_prompt += synth_section
-                print(f"[{_ts()}][{self.emoji}] 🔬 Synthesizer 재해석 결과 주입 완료", file=sys.stderr)
+                print(f"[{_ts()}][{self.emoji}] Synthesizer 재해석 결과 주입 완료", file=sys.stderr)
         
-        # 🆕 Multi-Expert Deliberation: EvidenceScorer 결과 주입
+        # Multi-Expert Deliberation: EvidenceScorer 결과 주입
         _delib_evidence = getattr(ctx, '_deliberation_evidence_text', None)
         if _delib_evidence:
             user_prompt += str(_delib_evidence)
-            print(f"[{_ts()}][{self.emoji}] 📊 EvidenceScorer 증거 분석 주입 완료", file=sys.stderr)
+            print(f"[{_ts()}][{self.emoji}] EvidenceScorer 증거 분석 주입 완료", file=sys.stderr)
         else:
             # 기본 단독 호출 시에도 EvidenceScorer 실행 (0 cost)
             try:
@@ -2424,12 +2398,12 @@ class ArbiterExpert:
                 _ev_text = EvidenceScorer.format_for_prompt(_ev_result)
                 user_prompt += _ev_text
                 print(
-                    f"[{_ts()}][{self.emoji}] 📊 EvidenceScorer 자동 주입: "
-                    f"score={_ev_result['total_score']}, prob={_ev_result['relevance_probability']}",
+                    f"[{_ts()}][{self.emoji}] EvidenceScorer 자동 주입: "
+                    f"score={_ev_result['total_score']}, band={EvidenceScorer.score_band(_ev_result)}",
                     file=sys.stderr,
                 )
             except Exception as _ev_err:
-                print(f"[{_ts()}][{self.emoji}] ⚠️ EvidenceScorer 주입 실패: {_ev_err}", file=sys.stderr)
+                print(f"[{_ts()}][{self.emoji}] [WARN] EvidenceScorer 주입 실패: {_ev_err}", file=sys.stderr)
         
         try:
             result = self._call_llm(
@@ -2447,10 +2421,10 @@ class ArbiterExpert:
                 print(f"[{_ts()}][{self.emoji}] {self.name} LLM 응답 없음 → 폴백", file=sys.stderr)
                 return self._fallback_decision(ctx, "LLM returned None")
             
-            # 🚨 LLM이 Verifier 스키마(verification_result)를 반복 출력한 경우 감지 → 폴백
+            # LLM이 Verifier 스키마(verification_result)를 반복 출력한 경우 감지 → 폴백
             if "verification_result" in result and "final_decision" not in result:
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ Arbiter가 Verifier 스키마를 반복 출력 → 폴백 전환",
+                    f"[{_ts()}][{self.emoji}] [WARN] Arbiter가 Verifier 스키마를 반복 출력 → 폴백 전환",
                     file=sys.stderr
                 )
                 return self._fallback_decision(ctx, "LLM echoed Verifier schema instead of Arbiter schema")
@@ -2460,11 +2434,10 @@ class ArbiterExpert:
             #   강제 승격되는 오매칭이 발생함.
             # - 따라서 "병합 + 증거 필터"로만 반영한다.
             decision = result.get("final_decision") or {}
-            # This internal signal must be computed from the post, never trusted
-            # when echoed by an LLM response.
+            # 게시글에서 직접 계산한다. 모델이 그대로 돌려준 값은 신뢰하지 않는다.
             decision.pop("_untitled_new_work_content_review", None)
 
-            # 🆕 Smart Deliberation: 후처리 가드 적용 전 LLM 원본 판정을 보존
+            # Smart Deliberation: 후처리 가드 적용 전 LLM 원본 판정을 보존
             # 밈 가드/multi_work 가드 등이 is_relevant를 뒤집어도 deliberation에서
             # 원래 LLM 판단을 투표에 반영할 수 있도록 함
             decision["_raw_llm_relevant"] = decision.get("is_relevant")
@@ -2476,18 +2449,7 @@ class ArbiterExpert:
                 return re.sub(r"\s+", "", str(v or "")).lower()
 
             def _st_conf_num(conf_val: Any) -> int:
-                if isinstance(conf_val, (int, float)):
-                    v = float(conf_val)
-                    if v >= 0.7:
-                        return 3
-                    if v >= 0.5:
-                        return 2
-                    if v >= 0.3:
-                        return 1
-                    return 0
-                if isinstance(conf_val, str):
-                    return {"high": 3, "medium": 2, "low": 1, "none": 0}.get(conf_val.lower(), 0)
-                return 0
+                return confidence_rank(conf_val, collapse_max=True)
 
             def _title_evidence_counts(_title: Any) -> tuple[int, int, int]:
                 if not _title or not hasattr(ctx, "get_candidate_evidence"):
@@ -3033,21 +2995,21 @@ class ArbiterExpert:
                     ctx.suspected_titles = ctx.suspected_titles[:5]
 
                     print(
-                        f"[{_ts()}][{self.emoji}] 📋 Arbiter LLM suspected 병합: "
+                        f"[{_ts()}][{self.emoji}] Arbiter LLM suspected 병합: "
                         f"accept={len(_accepted_llm)}, keep_total={len(ctx.suspected_titles)}",
                         file=sys.stderr,
                     )
                 if _rejected_llm:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Arbiter LLM suspected 기각: "
+                        f"[{_ts()}][{self.emoji}] Arbiter LLM suspected 기각: "
                         f"{_rejected_llm[:3]} (증거 버킷/합의 불충분)",
                         file=sys.stderr,
                     )
             
-            # 🚨 P1-5: suspected_titles에서 최고 confidence 제목을 official_title로 강제 설정
+            # P1-5: suspected_titles에서 최고 confidence 제목을 official_title로 강제 설정
             # (LLM이 축약어를 선택하는 것을 방지)
-            # 🔧 P1-5-FIX: 검색 결과와 문자 단위 비교하여 LLM 변형 오류 방지
-            # 🔧 author_talk 예외: Arbiter가 의도적으로 null 설정한 경우 강제 적용 스킵
+            # P1-5-FIX: 검색 결과와 문자 단위 비교하여 LLM 변형 오류 방지
+            # author_talk 예외: Arbiter가 의도적으로 null 설정한 경우 강제 적용 스킵
             discussion_type_val = decision.get("discussion_type", "")
             skip_forced_title = discussion_type_val in ("author_talk", "author_criticism")
             author_criticism_guard_active = False
@@ -3059,7 +3021,7 @@ class ArbiterExpert:
                 "reasons": [],
             }
 
-            # 🛡️ 작가 비평형 게시글(예: "[작가]는 [장르]이나 써라")은
+            # 작가 비평형 게시글(예: "[작가]는 [장르]이나 써라")은
             # suspected_titles 강제 승격으로 작품명이 확정되지 않도록 선제 차단
             _is_author_criticism_post, _author_criticism_signals = self._detect_author_criticism_post(
                 post_data=post_data,
@@ -3094,12 +3056,12 @@ class ArbiterExpert:
                 _null_reasons.append("author_criticism_guard")
                 decision["_title_null_block_reasons"] = sorted(set(_null_reasons))
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ author_criticism 선제 가드: "
+                    f"[{_ts()}][{self.emoji}] author_criticism 선제 가드: "
                     f"signals={_author_criticism_signals[:4]} → title 강제승격 차단 + author_talk 고정",
                     file=sys.stderr,
                 )
 
-            # 🛡️ 추천 요청형 게시글은 단일 작품 강제승격을 금지
+            # 추천 요청형 게시글은 단일 작품 강제승격을 금지
             # 댓글/검색에서 특정 작품이 보여도 "질문-응답" 담화가 우선이므로
             # 작품 토론(is_relevant=true)으로 뒤집지 않는다.
             _is_reco_request_post, _reco_signals = self._detect_recommendation_request_post(
@@ -3145,18 +3107,18 @@ class ArbiterExpert:
                 _old_notes = str(decision.get("notes") or "").strip()
                 decision["notes"] = f"{_reco_note}. {_old_notes}" if _old_notes else _reco_note
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ recommendation 선제 가드: "
+                    f"[{_ts()}][{self.emoji}] recommendation 선제 가드: "
                     f"signals={_reco_signals[:4]} → 강제승격 차단 + recommendation 고정",
                     file=sys.stderr,
                 )
             elif _recommendation_specific_work_exempt:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ recommendation 가드 면제: "
+                    f"[{_ts()}][{self.emoji}] recommendation 가드 면제: "
                     f"question+comment_plot_support title='{_reco_candidate_title}'",
                     file=sys.stderr,
                 )
 
-            # 🛡️ 다작/복수작 맥락 가드:
+            # 다작/복수작 맥락 가드:
             # 댓글/본문에서 여러 작품을 나열/비교하는 경우 단일 작품 강제승격을 막는다.
             # (예: "트럭커랑 몰락, 망배우 재밌음?")
             _is_multi_work_context, _multi_work_signals = self._detect_multi_work_context_post(
@@ -3179,7 +3141,7 @@ class ArbiterExpert:
                     )
                 if _mw_abbrev_exempt:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔑 multi_work 가드 면제: "
+                        f"[{_ts()}][{self.emoji}] multi_work 가드 면제: "
                         f"등록 약칭 + 독립 작품 앵커 확인 → title 유지",
                         file=sys.stderr,
                     )
@@ -3206,14 +3168,14 @@ class ArbiterExpert:
                     _null_reasons.append("multi_work_guard")
                     decision["_title_null_block_reasons"] = sorted(set(_null_reasons))
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ multi_work 선제 가드: "
+                        f"[{_ts()}][{self.emoji}] multi_work 선제 가드: "
                         f"signals={_multi_work_signals[:4]} → 단일 title 강제승격 차단",
                         file=sys.stderr,
                     )
             
-            # 🔧 Phase26-A: Arbiter LLM이 명시적으로 official_novel_title=null로 판단한 경우
+            # Phase26-A: Arbiter LLM이 명시적으로 official_novel_title=null로 판단한 경우
             # suspected_titles 기반 강제 승격을 스킵 (LLM의 의도적 null 판단 존중)
-            # 🔧 Phase27-A: 단, suspected_titles에 High confidence 후보가 있으면 스킵하지 않음
+            # Phase27-A: 단, suspected_titles에 High confidence 후보가 있으면 스킵하지 않음
             #   (Arbiter LLM이 title을 null로 남겨도, 검색 증거 기반 강한 후보는 적용해야 함)
             arbiter_explicit_null = (
                 decision.get("official_novel_title") is None
@@ -3273,7 +3235,7 @@ class ArbiterExpert:
                     for st in (ctx.suspected_titles or [])
                 )
                 if _has_high_suspected:
-                    # 🆕 Verifier가 확인한 풀 제목이 있으면 suspected_titles에 주입
+                    # Verifier가 확인한 풀 제목이 있으면 suspected_titles에 주입
                     # Arbiter LLM이 약어만 suspected에 넣고 풀 제목을 누락하는 패턴 방지
                     # 예: Verifier가 '즉사기 들고 무림에 떨어지다'(High)를 확인했는데
                     #     Arbiter suspected에 '즉사무림'(약어)만 있으면 풀 제목으로 교체
@@ -3298,26 +3260,26 @@ class ArbiterExpert:
                                 "from": "verifier_confirmed",
                             })
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔧 Verifier 확인 풀 제목 suspected에 주입: "
+                                f"[{_ts()}][{self.emoji}] Verifier 확인 풀 제목 suspected에 주입: "
                                 f"'{_vf_title}' (conf={_vf_conf}) — 약어 대신 풀 제목 우선 채택",
                                 file=sys.stderr,
                             )
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔓 Arbiter null 가드 우회: "
+                        f"[{_ts()}][{self.emoji}] Arbiter null 가드 우회: "
                         f"LLM이 official_novel_title=null이지만 suspected_titles에 High 후보 존재 → 강제 적용 허용",
                         file=sys.stderr
                     )
                 else:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Arbiter null 가드: "
+                        f"[{_ts()}][{self.emoji}] Arbiter null 가드: "
                         f"LLM이 official_novel_title=null 판단 → suspected_titles 강제 승격 스킵",
                         file=sys.stderr
                     )
                     skip_forced_title = True
             
-            # 🔧 Phase26-B: Arbiter LLM이 명시적으로 is_relevant=false로 판단한 경우
+            # Phase26-B: Arbiter LLM이 명시적으로 is_relevant=false로 판단한 경우
             # suspected_titles 승격으로 역전되는 것을 방지 (Arbiter의 거부 판단 존중)
-            # 🆕 예외: suspected_titles에 검색 증거 기반 medium+ 후보가 있으면 거부 가드 무시
+            # 예외: suspected_titles에 검색 증거 기반 medium+ 후보가 있으면 거부 가드 무시
             #   (검색에서 약칭→정식제목이 확인된 경우, LLM 환각보다 검색 증거가 우선)
             arbiter_explicit_false = (decision.get("is_relevant") == False)
             if arbiter_explicit_false and not skip_forced_title:
@@ -3328,7 +3290,7 @@ class ArbiterExpert:
                 )
                 if not _force_upgrade_enabled:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Arbiter 강제승격 비활성화: "
+                        f"[{_ts()}][{self.emoji}] Arbiter 강제승격 비활성화: "
                         f"ARBITER_FORCE_UPGRADE=0 → LLM is_relevant=false 존중",
                         file=sys.stderr,
                     )
@@ -3380,7 +3342,7 @@ class ArbiterExpert:
                             _null_reasons.append("memory_query_forced_upgrade_guard")
                             decision["_title_null_block_reasons"] = sorted(set(_null_reasons))
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ memory-query 강제승격 차단: "
+                                f"[{_ts()}][{self.emoji}] memory-query 강제승격 차단: "
                                 f"title='{forced_upgrade_eval.get('title')}', "
                                 f"score={forced_upgrade_eval.get('score', 0.0):.3f} "
                                 "→ relation hold + direct bridge 없음",
@@ -3388,14 +3350,14 @@ class ArbiterExpert:
                             )
                         if _has_strong_suspect:
                             print(
-                                f"[{_ts()}][{self.emoji}] 📈 강제승격 점수 통과: "
+                                f"[{_ts()}][{self.emoji}] 강제승격 점수 통과: "
                                 f"title='{forced_upgrade_eval['title']}', "
                                 f"score={forced_upgrade_eval['score']:.3f} >= {forced_upgrade_eval['threshold']:.3f}",
                                 file=sys.stderr,
                             )
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 점수 미달: "
+                                f"[{_ts()}][{self.emoji}] 강제승격 점수 미달: "
                                 f"title='{forced_upgrade_eval['title']}', "
                                 f"score={forced_upgrade_eval['score']:.3f} < {forced_upgrade_eval['threshold']:.3f}",
                                 file=sys.stderr,
@@ -3407,7 +3369,7 @@ class ArbiterExpert:
                             )
 
                     if _has_strong_suspect:
-                        # 🆕 시간참조 키워드가 게시글 제목에 있으면 강제승격 차단
+                        # 시간참조 키워드가 게시글 제목에 있으면 강제승격 차단
                         _temporal_kws_force = ["신작", "최신작", "새작품", "이번작", "전작", "차기작", "신간"]
                         _pt_raw_force = ""
                         if ctx and hasattr(ctx, "post_data"):
@@ -3416,13 +3378,13 @@ class ArbiterExpert:
 
                         if _has_temporal_force:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 시간참조 강제승격 차단: "
+                                f"[{_ts()}][{self.emoji}] 시간참조 강제승격 차단: "
                                 f"게시글 제목에 시간참조 키워드 → suspected_titles 강제 승격 차단",
                                 file=sys.stderr,
                             )
                             skip_forced_title = True
                         
-                        # 🆕 연상글(is_association) + Decoder confidence none/low → 강제승격 차단
+                        # 연상글(is_association) + Decoder confidence none/low → 강제승격 차단
                         # Arbiter/Decoder가 모두 작품 매칭을 거부한 연상글에서
                         # suspected_titles만으로 강제승격하면 FP 발생
                         if not skip_forced_title:
@@ -3430,7 +3392,7 @@ class ArbiterExpert:
                             _dec_overall_conf = str(decoder_out.get("overall_confidence", "")).lower() if decoder_out else ""
                             if _is_assoc and _dec_overall_conf in ("none", "low", ""):
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 연상글 강제승격 차단: "
+                                    f"[{_ts()}][{self.emoji}] 연상글 강제승격 차단: "
                                     f"is_association=True + Decoder confidence={_dec_overall_conf} "
                                     f"→ LLM is_relevant=false 존중",
                                     file=sys.stderr,
@@ -3438,7 +3400,7 @@ class ArbiterExpert:
                                 skip_forced_title = True
                         
                         if not skip_forced_title:
-                            # 🛡️ 강제승격 차단 조건 (FP 방지):
+                            # 강제승격 차단 조건 (FP 방지):
                             # - Verifier grounding이 search_only/none 이면 검색 충돌 가능성이 높음
                             # - Discourse warning이 있는데 본문/댓글 강앵커(캐릭터/줄거리/작가)도 없으면 강제승격 금지
                             _discourse_warn = (getattr(ctx, "discourse_warning", "") or "").strip()
@@ -3473,7 +3435,7 @@ class ArbiterExpert:
                             )
                             _has_title_anchor = _anchor_guard in ("title_mention", "character_title_link")
 
-                            # 🆕 FIX: Verifier 앵커가 약해도, Decoder 자체에 강한 앵커가 있으면
+                            # FIX: Verifier 앵커가 약해도, Decoder 자체에 강한 앵커가 있으면
                             # 강제승격을 허용. Verifier가 작품을 못 찾았지만 Decoder가 확실히 찾은 경우.
                             # 예: "빌환 표지변경됨" — Decoder: title_mention+high, Verifier: none
                             _dec_has_strong_anchor_for_rescue = False
@@ -3500,7 +3462,7 @@ class ArbiterExpert:
                                 # 장르 일반론 경고가 유효하면 약한 앵커 상태에서 승격하지 않는다.
                                 if _is_genre_warn_guard:
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(유효 장르경고+앵커약함): "
+                                        f"[{_ts()}][{self.emoji}] 강제승격 차단(유효 장르경고+앵커약함): "
                                         f"warning='{_discourse_warn}', anchor={_anchor_guard}, "
                                         f"grounded={_decoder_grounded_guard} "
                                         f"→ LLM is_relevant=false 존중",
@@ -3510,13 +3472,13 @@ class ArbiterExpert:
                                 elif _dec_has_strong_anchor_for_rescue:
                                     # Decoder 자체 앵커가 강함 → Verifier 앵커 무시, 승격 허용
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔄 강제승격 허용(Decoder 앵커 우선): "
+                                        f"[{_ts()}][{self.emoji}] 강제승격 허용(Decoder 앵커 우선): "
                                         f"Verifier anchor={_anchor_guard}, grounded={_decoder_grounded_guard} "
                                         f"BUT Decoder has title_mention+high → 승격 허용",
                                         file=sys.stderr,
                                     )
                                 else:
-                                    # 🆕 FIX: snippet_analyzer identified_title이 게시글 제목에 존재하면 승격 허용
+                                    # FIX: snippet_analyzer identified_title이 게시글 제목에 존재하면 승격 허용
                                     # "지구온라인 재밌다며 장붕아" — Decoder 실패해도 snippet_analyzer가 식별
                                     _snippet_rescue = False
                                     _lsa_rescue = getattr(ctx, 'llm_snippet_analysis', None) or {}
@@ -3533,13 +3495,13 @@ class ArbiterExpert:
 
                                     if _snippet_rescue:
                                         print(
-                                            f"[{_ts()}][{self.emoji}] 🔄 강제승격 허용(snippet_analyzer 식별): "
+                                            f"[{_ts()}][{self.emoji}] 강제승격 허용(snippet_analyzer 식별): "
                                             f"identified_title='{_sid_rescue}' 이 게시글 제목에 존재 "
                                             f"→ 승격 허용",
                                             file=sys.stderr,
                                         )
                                     else:
-                                        # 🆕 Fix E: Verifier rescue — Verifier가 is_relevant=True이고
+                                        # Fix E: Verifier rescue — Verifier가 is_relevant=True이고
                                         # suspected_titles에 Verifier medium+ 제목이 있으면 승격 허용
                                         # (댓글에서 제목을 명시적으로 언급한 패턴 복구)
                                         _verifier_rescue = False
@@ -3578,7 +3540,7 @@ class ArbiterExpert:
                                                     break
                                         if _verifier_rescue:
                                             print(
-                                                f"[{_ts()}][{self.emoji}] 🔄 강제승격 허용(Verifier 식별): "
+                                                f"[{_ts()}][{self.emoji}] 강제승격 허용(Verifier 식별): "
                                                 f"Verifier is_relevant=True + "
                                                 f"suspected_title(verifier, conf≥0.6) "
                                                 f"→ 앵커 약함에도 승격 허용",
@@ -3637,7 +3599,7 @@ class ArbiterExpert:
                                                 decision["confidence"] = "Medium"
                                         else:
                                             print(
-                                                f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(앵커 약함): "
+                                                f"[{_ts()}][{self.emoji}] 강제승격 차단(앵커 약함): "
                                                 f"anchor={_anchor_guard}, "
                                                 f"decoder_grounded="
                                                 f"{_decoder_grounded_guard} "
@@ -3647,7 +3609,7 @@ class ArbiterExpert:
                                             skip_forced_title = True
                             elif _is_genre_warn_guard and not _has_title_anchor:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(장르 일반론 경고): "
+                                    f"[{_ts()}][{self.emoji}] 강제승격 차단(장르 일반론 경고): "
                                     f"warning='{_discourse_warn}', anchor={_anchor_guard} "
                                     f"→ title_anchor 부재, LLM is_relevant=false 존중",
                                     file=sys.stderr,
@@ -3655,7 +3617,7 @@ class ArbiterExpert:
                                 skip_forced_title = True
                             elif _discourse_warn and (not _verifier_relevant_guard):
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(Discourse 경고+Verifier 비동의): "
+                                    f"[{_ts()}][{self.emoji}] 강제승격 차단(Discourse 경고+Verifier 비동의): "
                                     f"warning='{_discourse_warn}', verifier_relevant={_verifier_relevant_guard} "
                                     f"→ LLM is_relevant=false 존중",
                                     file=sys.stderr,
@@ -3663,7 +3625,7 @@ class ArbiterExpert:
                                 skip_forced_title = True
                             elif _has_critical_reject_counter and not _has_title_anchor:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(Verifier 반대논거): "
+                                    f"[{_ts()}][{self.emoji}] 강제승격 차단(Verifier 반대논거): "
                                     f"critical_reject_counter=True, anchor={_anchor_guard} "
                                     f"→ LLM is_relevant=false 존중",
                                     file=sys.stderr,
@@ -3671,7 +3633,7 @@ class ArbiterExpert:
                                 skip_forced_title = True
                             elif _discourse_warn and (_anchor_guard not in _strong_anchors):
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 강제승격 차단(Discourse 경고): "
+                                    f"[{_ts()}][{self.emoji}] 강제승격 차단(Discourse 경고): "
                                     f"warning='{_discourse_warn}', anchor={_anchor_guard} "
                                     f"→ LLM is_relevant=false 존중",
                                     file=sys.stderr,
@@ -3679,7 +3641,7 @@ class ArbiterExpert:
                                 skip_forced_title = True
                             else:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Arbiter 거부 가드 무시: "
+                                    f"[{_ts()}][{self.emoji}] Arbiter 거부 가드 무시: "
                                     f"LLM이 is_relevant=false지만 suspected_titles에 검색 증거 기반 후보 있음 → 강제 승격 허용",
                                     file=sys.stderr,
                                 )
@@ -3697,18 +3659,18 @@ class ArbiterExpert:
                                 if _dt in _ALWAYS_IRRELEVANT_DT:
                                     decision["discussion_type"] = "general"
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔧 강제 승격 시 discussion_type 교정: "
+                                        f"[{_ts()}][{self.emoji}] 강제 승격 시 discussion_type 교정: "
                                         f"'{_dt}' → 'general'",
                                         file=sys.stderr,
                                     )
-                                # 🔧 강제 승격 시 reason/confidence 교정
+                                # 강제 승격 시 reason/confidence 교정
                                 _upgrade_reason = self._synthesize_evidence_reason(ctx, "강제승격", True)
 
                                 decision["final_reasoning"] = _upgrade_reason
                                 if decision.get("reason"):
                                     decision["reason"] = _upgrade_reason
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔧 강제 승격 시 reason 교정: 전문가 증거 종합",
+                                    f"[{_ts()}][{self.emoji}] 강제 승격 시 reason 교정: 전문가 증거 종합",
                                     file=sys.stderr,
                                 )
 
@@ -3722,21 +3684,21 @@ class ArbiterExpert:
                                     decision["confidence"] = "Medium"
                                 if decision.get("confidence"):
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔧 강제 승격 시 confidence 교정: → {decision['confidence']}",
+                                        f"[{_ts()}][{self.emoji}] 강제 승격 시 confidence 교정: → {decision['confidence']}",
                                         file=sys.stderr,
                                     )
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ Arbiter 거부 가드: "
+                            f"[{_ts()}][{self.emoji}] Arbiter 거부 가드: "
                             f"LLM이 is_relevant=false 판단 → suspected_titles 강제 승격 스킵",
                             file=sys.stderr,
                         )
                         skip_forced_title = True
             
-            # 🛡️ 아이디어 H: Decoder가 식별한 작가명 목록 수집
+            # 아이디어 H: Decoder가 식별한 작가명 목록 수집
             # suspected_titles 강제 적용 시 작가명과 일치하는 제목 차단
             decoder_author_names = set()
-            # 🛡️ Fix C: 작가명 원본 텀 추적 → 작가 term에서 파생된 suspected_title 차단
+            # Fix C: 작가명 원본 텀 추적 → 작가 term에서 파생된 suspected_title 차단
             decoder_author_originals = set()  # 작가로 식별된 term의 original 값
             decoder_out_raw = ctx.expert_outputs.get("decoder") or {} if hasattr(ctx, 'expert_outputs') else {}
             for term in decoder_out_raw.get("decoded_terms", []):
@@ -3752,26 +3714,8 @@ class ArbiterExpert:
             if ctx.suspected_titles and len(ctx.suspected_titles) > 0 and not skip_forced_title:
                 # confidence를 숫자로 변환하는 헬퍼 함수
                 def conf_to_num(conf_val):
-                    """confidence 값을 통일된 스케일(0~3)로 변환
-                    
-                    - 문자열: "high"=3, "medium"=2, "low"=1, "none"=0
-                    - 실수(0.0~1.0): 0.7+ → 3(high), 0.5~0.7 → 2(medium), 0.3~0.5 → 1(low), <0.3 → 0
-                    """
-                    if isinstance(conf_val, (int, float)):
-                        v = float(conf_val)
-                        if v >= 0.7:
-                            return 3  # high
-                        elif v >= 0.5:
-                            return 2  # medium
-                        elif v >= 0.3:
-                            return 1  # low
-                        else:
-                            return 0
-                    elif isinstance(conf_val, str):
-                        conf_map = {"high": 3, "medium": 2, "low": 1, "none": 0}
-                        return conf_map.get(str(conf_val).lower(), 0)
-                    else:
-                        return 0
+                    """confidence를 0~3 척도로 읽는다. Max는 High와 같은 3이다."""
+                    return confidence_rank(conf_val, collapse_max=True)
                 
                 def _norm_title_local(v: Any) -> str:
                     return re.sub(r"\s+", "", str(v or "")).lower()
@@ -3820,7 +3764,7 @@ class ArbiterExpert:
                         if _v_local:
                             _verifier_title_norms.add(_norm_title_local(_v_local))
 
-                # 🛡️ 작가명 + Arbiter-LLM 무증거 후보 필터링
+                # 작가명 + Arbiter-LLM 무증거 후보 필터링
                 filtered_titles: List[Dict[str, Any]] = []
                 _effective_genre_warn_filter = self._is_effective_genre_warning(
                     ctx, decoder_out_raw, verifier_out
@@ -3871,7 +3815,7 @@ class ArbiterExpert:
                         ctx, _st_title, verifier_out, decision.get("_raw_llm_title")
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 보조 이미지 제목 강제 적용 보류: "
+                            f"[{_ts()}][{self.emoji}] 보조 이미지 제목 강제 적용 보류: "
                             f"title='{_st_title}' (suspected inventory retained)",
                             file=sys.stderr,
                         )
@@ -3880,12 +3824,12 @@ class ArbiterExpert:
                         continue
                     if _st_title in decoder_author_names:
                         continue
-                    # 🛡️ Fix C: 작가 term에서 파생된 suspected_title 차단
+                    # Fix C: 작가 term에서 파생된 suspected_title 차단
                     # source_term이 작가명 원본과 일치하면 작가→대표작 역매핑이므로 차단
                     _st_source_term = str(st.get("source_term") or "").strip()
                     if _st_source_term and _st_source_term in decoder_author_originals:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: 작가 term 파생 "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: 작가 term 파생 "
                             f"(title='{_st_title}', source_term='{_st_source_term}', "
                             f"author_originals={decoder_author_originals})",
                             file=sys.stderr,
@@ -3893,7 +3837,7 @@ class ArbiterExpert:
                         continue
                     if _post_title_for_domain and _has_domain_conflict_for_mapping(_post_title_for_domain, _st_title):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: 도메인 충돌 "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: 도메인 충돌 "
                             f"(title='{_st_title}', post_title='{_post_title_for_domain[:40]}...')",
                             file=sys.stderr,
                         )
@@ -3917,7 +3861,7 @@ class ArbiterExpert:
                     )
                     if _is_weak_fragment_title(_st_title) and (not _st_strong_support):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: 단일어 파편 "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: 단일어 파편 "
                             f"(title='{_st_title}', strong={_st_strong_support})",
                             file=sys.stderr,
                         )
@@ -3929,7 +3873,7 @@ class ArbiterExpert:
                         verifier_out=verifier_out,
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: "
                             f"curated alias lacks contextual work anchor "
                             f"(title='{_st_title}', src={_src})",
                             file=sys.stderr,
@@ -3938,7 +3882,7 @@ class ArbiterExpert:
 
                     # 검색 표면 증거만으로 후보 승격하지 않도록,
                     # 본문 직앵커/디코더 정합/강한 title support 중 하나는 필수
-                    # 🆕 FIX-6: Verifier High confidence 제목은 앵커 부재여도 유지
+                    # FIX-6: Verifier High confidence 제목은 앵커 부재여도 유지
                     _st_conf_val = conf_to_num(st.get("confidence", 0))
                     _st_from_verifier = _src in {"verifier", "verifier_grounding"}
                     _st_has_evidence_bucket = False
@@ -3953,7 +3897,7 @@ class ArbiterExpert:
                     if not (_st_direct_anchor or _st_decoder_align or _st_strong_support or _st_character_parenthetical_support):
                         if _st_from_verifier and (_st_conf_val >= 3 or _st_has_evidence_bucket):
                             print(
-                                f"[{_ts()}][{self.emoji}] ✅ suspected_titles 필터: 앵커 부재지만 "
+                                f"[{_ts()}][{self.emoji}] [OK] suspected_titles 필터: 앵커 부재지만 "
                                 f"Verifier 고신뢰로 유지 "
                                 f"(title='{_st_title}', conf={_st_conf_val}, from={_src}, "
                                 f"ev_bucket={_st_has_evidence_bucket})",
@@ -3961,7 +3905,7 @@ class ArbiterExpert:
                             )
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: 앵커 부재 "
+                                f"[{_ts()}][{self.emoji}] suspected_titles 필터: 앵커 부재 "
                                 f"(title='{_st_title}', direct={_st_direct_anchor}, "
                                 f"decoder_align={_st_decoder_align}, strong={_st_strong_support})",
                                 file=sys.stderr,
@@ -3978,7 +3922,7 @@ class ArbiterExpert:
                         and (not _st_character_parenthetical_support)
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: "
                             f"weak decoder-align only "
                             f"(title='{_st_title}', src={_src})",
                             file=sys.stderr,
@@ -3991,7 +3935,7 @@ class ArbiterExpert:
                         and (not (_st_decoder_align and _st_strong_support))
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 필터: 유효 장르경고+약한근거 "
+                            f"[{_ts()}][{self.emoji}] suspected_titles 필터: 유효 장르경고+약한근거 "
                             f"(title='{_st_title}', decoder_align={_st_decoder_align}, strong={_st_strong_support})",
                             file=sys.stderr,
                         )
@@ -4013,7 +3957,7 @@ class ArbiterExpert:
                 if len(filtered_titles) < len(ctx.suspected_titles):
                     removed = len(ctx.suspected_titles) - len(filtered_titles)
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ suspected_titles 강제 적용 필터: "
+                        f"[{_ts()}][{self.emoji}] suspected_titles 강제 적용 필터: "
                         f"{removed}건 제외 (작가명 후보: {decoder_author_names})",
                         file=sys.stderr,
                     )
@@ -4070,7 +4014,7 @@ class ArbiterExpert:
                             }
                         )
                     print(
-                        f"[{_ts()}][{self.emoji}] 🧩 Arbiter 공식제목 보호 후보 추가: "
+                        f"[{_ts()}][{self.emoji}] Arbiter 공식제목 보호 후보 추가: "
                         f"'{preferred_title}' (약칭/상세URL 근거)",
                         file=sys.stderr,
                     )
@@ -4122,7 +4066,7 @@ class ArbiterExpert:
 
                 if best and best_eval and not bool(best_eval.get("allowed")):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ suspected best 후보 점수 미달: "
+                        f"[{_ts()}][{self.emoji}] suspected best 후보 점수 미달: "
                         f"title='{best.get('title')}', score={best_eval.get('score', 0.0):.3f} "
                         f"< {best_eval.get('threshold', 0.62):.3f}",
                         file=sys.stderr,
@@ -4168,7 +4112,7 @@ class ArbiterExpert:
                         and not self._has_strong_title_support(ctx, best_title)
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ verifier evidence bucket 우선: "
+                            f"[{_ts()}][{self.emoji}] verifier evidence bucket 우선: "
                             f"best='{best_title}'({_best_bucket_score}) -> verifier='{_vf_title_lock}'({_vf_bucket_score})",
                             file=sys.stderr,
                         )
@@ -4181,7 +4125,7 @@ class ArbiterExpert:
                         and (not self._has_strong_title_support(ctx, best_title))
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ forced-title 충돌 방지: "
+                            f"[{_ts()}][{self.emoji}] forced-title 충돌 방지: "
                             f"weak best='{best_title}' < verifier_locked='{_vf_title_lock}' "
                             f"(best_conf={best.get('confidence')}, vf_conf={_vf_conf_lock_num})",
                             file=sys.stderr,
@@ -4197,7 +4141,7 @@ class ArbiterExpert:
                         and len(_norm_title_local(_vf_title_lock)) >= len(_norm_title_local(best_title)) + 2
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 단일어 파편 덮어쓰기 차단: "
+                            f"[{_ts()}][{self.emoji}] 단일어 파편 덮어쓰기 차단: "
                             f"best='{best_title}' → verifier='{_vf_title_lock}'",
                             file=sys.stderr,
                         )
@@ -4221,7 +4165,7 @@ class ArbiterExpert:
                             )
                         ):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ verifier-title 드리프트 보정: "
+                                f"[{_ts()}][{self.emoji}] verifier-title 드리프트 보정: "
                                 f"best='{best_title}' → verifier='{_vf_title_lock}' "
                                 f"(vf_conf={_vf_conf_lock_num}, best_supported={_best_supported}, "
                                 f"best_anchor={_best_direct_anchor}, best_align={_best_decoder_align})",
@@ -4237,7 +4181,7 @@ class ArbiterExpert:
                     )
                     if _direct_image_guard_title:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🖼️ direct-image forced-title guard: "
+                            f"[{_ts()}][{self.emoji}] direct-image forced-title guard: "
                             f"best='{best_title}' → image_title='{_direct_image_guard_title}'",
                             file=sys.stderr,
                         )
@@ -4247,12 +4191,12 @@ class ArbiterExpert:
                         best["confidence"] = best.get("confidence") or "High"
                         best["source_expert"] = "direct_image_ocr_catalog"
 
-                    # 🔧 검색 결과에서 정확한 제목 찾기 (title 필드 + content 직접 비교)
+                    # 검색 결과에서 정확한 제목 찾기 (title 필드 + content 직접 비교)
                     if best_title and ctx.search_results:
                         corrected_title = self._correct_title_from_search(best_title, ctx.search_results)
                         if corrected_title != best_title:
                             print(
-                                f"[{_ts()}][{self.emoji}] ⚠️ 검색 결과와 제목 불일치 감지: "
+                                f"[{_ts()}][{self.emoji}] [WARN] 검색 결과와 제목 불일치 감지: "
                                 f"LLM='{best_title}' vs 검색='{corrected_title}' → 검색 결과 우선",
                                 file=sys.stderr
                             )
@@ -4266,7 +4210,7 @@ class ArbiterExpert:
                         and self._has_strong_title_support(ctx, preferred_title)
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ post 반응형 제목 강제적용 차단: "
+                            f"[{_ts()}][{self.emoji}] post 반응형 제목 강제적용 차단: "
                             f"best='{best_title}' → preferred='{preferred_title}'",
                             file=sys.stderr,
                         )
@@ -4287,14 +4231,14 @@ class ArbiterExpert:
                         _best_hard_support = bool(self._has_strong_title_support(ctx, best_title))
                         if _best_char_like and not (_best_hard_support and _best_non_char_anchor):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🚫 suspected_titles 강제적용 차단: "
+                                f"[{_ts()}][{self.emoji}] suspected_titles 강제적용 차단: "
                                 f"character-like short title '{best_title}' "
                                 f"(hard={_best_hard_support}, non_char_anchor={_best_non_char_anchor})",
                                 file=sys.stderr,
                             )
                             best_title = None
                     
-                    # 🆕 게시글 제목의 꺾쇠 표기 우선: <정식제목> 패턴이 있으면 그 제목을 강제로 우선한다
+                    # 게시글 제목의 꺾쇠 표기 우선: <정식제목> 패턴이 있으면 그 제목을 강제로 우선한다
                     # 예: "<마법으로 딸깍하니 전설의 마법사> ㅊㅊ함" → 꺾쇠 안 제목이 확정적
                     import re as _re_bracket
                     _post_title_for_bracket = str(
@@ -4330,7 +4274,7 @@ class ArbiterExpert:
                                     break
                             if _bracket_in_suspected or _bracket_in_search:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 📐 게시글 제목 꺾쇠 표기 우선: "
+                                    f"[{_ts()}][{self.emoji}] 게시글 제목 꺾쇠 표기 우선: "
                                     f"'{best_title}' → '{_bracket_title2}' "
                                     f"(in_suspected={_bracket_in_suspected}, in_search={_bracket_in_search})",
                                     file=sys.stderr,
@@ -4339,7 +4283,7 @@ class ArbiterExpert:
 
                     if best_title and best_title != decision.get("official_title"):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔧 suspected_titles에서 최고 신뢰도 제목 강제 적용: "
+                            f"[{_ts()}][{self.emoji}] suspected_titles에서 최고 신뢰도 제목 강제 적용: "
                             f"{decision.get('official_title')} → {best_title} (conf={best.get('confidence')})",
                             file=sys.stderr
                         )
@@ -4357,7 +4301,7 @@ class ArbiterExpert:
                         if _dt2 in _ALWAYS_IRRELEVANT_DT2:
                             decision["discussion_type"] = "general"
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔧 suspected_titles 적용 시 discussion_type 교정: "
+                                f"[{_ts()}][{self.emoji}] suspected_titles 적용 시 discussion_type 교정: "
                                 f"'{_dt2}' → 'general'",
                                 file=sys.stderr
                             )
@@ -4373,7 +4317,7 @@ class ArbiterExpert:
                     and _has_domain_conflict_for_mapping(_post_title_for_domain2, arbiter_llm_title)
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 Arbiter 제목 차단: 도메인 충돌 "
+                        f"[{_ts()}][{self.emoji}] Arbiter 제목 차단: 도메인 충돌 "
                         f"('{arbiter_llm_title}' vs post_title)",
                         file=sys.stderr,
                     )
@@ -4388,7 +4332,7 @@ class ArbiterExpert:
                     )
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 Arbiter 제목 차단: "
+                        f"[{_ts()}][{self.emoji}] Arbiter 제목 차단: "
                         f"curated alias lacks contextual work anchor "
                         f"('{arbiter_llm_title}')",
                         file=sys.stderr,
@@ -4408,7 +4352,7 @@ class ArbiterExpert:
                         and _has_domain_conflict_for_mapping(_post_title_for_domain2, corrected)
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 Arbiter 제목 교정 차단: "
+                            f"[{_ts()}][{self.emoji}] Arbiter 제목 교정 차단: "
                             f"검색 교정값 도메인 충돌 ('{arbiter_llm_title}' → '{corrected}')",
                             file=sys.stderr,
                         )
@@ -4416,24 +4360,24 @@ class ArbiterExpert:
                         continue
                     if corrected != arbiter_llm_title:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ Arbiter 제목 교정: '{arbiter_llm_title}' → '{corrected}'",
+                            f"[{_ts()}][{self.emoji}] [WARN] Arbiter 제목 교정: '{arbiter_llm_title}' → '{corrected}'",
                             file=sys.stderr
                         )
                         decision[title_key] = corrected
             
-            # 🛡️ 아이디어 H-2: Arbiter LLM이 official_title에 작가명을 직접 넣은 경우 null로 교정
+            # 아이디어 H-2: Arbiter LLM이 official_title에 작가명을 직접 넣은 경우 null로 교정
             if decoder_author_names:
                 for title_key in ("official_title", "official_novel_title"):
                     final_title = decision.get(title_key)
                     if final_title and final_title in decoder_author_names:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 작가명→제목 차단: "
+                            f"[{_ts()}][{self.emoji}] 작가명→제목 차단: "
                             f"'{final_title}'은 Decoder가 작가명으로 식별 → official_title=null",
                             file=sys.stderr,
                         )
                         decision[title_key] = None
             
-            # 🆕 BUG-B 최종 방어: official_title에 사이트명/게시판 접두어가 포함되어 있으면 정제
+            # BUG-B 최종 방어: official_title에 사이트명/게시판 접두어가 포함되어 있으면 정제
             for title_key in ("official_title", "official_novel_title"):
                 final_title = decision.get(title_key)
                 if not final_title:
@@ -4441,14 +4385,14 @@ class ArbiterExpert:
                 cleaned = self._sanitize_site_noise_title(final_title)
                 if cleaned != final_title and 3 <= len(cleaned) <= 80:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 사이트명 오염 정제: "
+                        f"[{_ts()}][{self.emoji}] 사이트명 오염 정제: "
                         f"'{final_title}' → '{cleaned}'",
                         file=sys.stderr,
                     )
                     decision[title_key] = cleaned
             
-            # 🚨 P0-1: Verifier 거부권 강제 적용 (LLM이 무시했을 경우 대비)
-            # 🆕 예외: 제목에 검증된 약칭 + 본문에 검증된 작가명이 동시 존재하면 거부권 면제
+            # P0-1: Verifier 거부권 강제 적용 (LLM이 무시했을 경우 대비)
+            # 예외: 제목에 검증된 약칭 + 본문에 검증된 작가명이 동시 존재하면 거부권 면제
             #    (팬 응원/기원글 패턴: "죽깨수 올 때 됐다" + "가자 돌마늘!")
             if verifier_out:
                 vf_result = verifier_out.get("verification_result") or {}
@@ -4673,7 +4617,7 @@ class ArbiterExpert:
                                 ctx, "Verifier오류면제", True
                             )
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔄 Verifier 오류 면제: "
+                                f"[{_ts()}][{self.emoji}] Verifier 오류 면제: "
                                 f"title='{_cand_from_error}', direct={_cand_direct_err}, "
                                 f"align={_cand_align_err}, hard={_cand_hard_err}, strong={_cand_strong_err}, "
                                 f"gk_type='{_gk_post_type_err}'",
@@ -4681,10 +4625,9 @@ class ArbiterExpert:
                             )
 
                     if ctx.suspected_titles:
-                        _conf_map_v = {"high": 3, "medium": 2, "low": 1, "none": 0}
                         _has_strong_v = any(
                             (isinstance(st.get("confidence", 0), (int, float)) and st.get("confidence", 0) >= 0.7)
-                            or (isinstance(st.get("confidence", ""), str) and _conf_map_v.get(str(st.get("confidence", "")).lower(), 0) >= 2)
+                            or (isinstance(st.get("confidence", ""), str) and confidence_rank(st.get("confidence", ""), collapse_max=True) >= 2)
                             for st in ctx.suspected_titles
                         )
                         if _has_strong_v:
@@ -4746,7 +4689,7 @@ class ArbiterExpert:
                             
                             if _authorish_veto_block:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ Verifier 거부권 면제 차단: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제 차단: "
                                     f"author/meta 문맥(target={_vf_relation_target_veto}, "
                                     f"promotion={_vf_relation_promotion_veto}, "
                                     f"author_criticism={_vf_author_criticism_veto})",
@@ -4756,12 +4699,12 @@ class ArbiterExpert:
                                 _veto_exempt = True
                                 _matched_auth = [a for a in _all_auth if a and a in _body_lower]
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                     f"제목에 검증된 약칭 + 본문에 검증된 작가명 존재 (작가: {_matched_auth})",
                                     file=sys.stderr
                                 )
                     
-                    # 🆕 추가 거부권 면제: 게시글 제목에 snippet_analyzer 약칭 존재
+                    # 추가 거부권 면제: 게시글 제목에 snippet_analyzer 약칭 존재
                     # "게시글 제목 = 본문의 시작점" 원칙: 제목에 약칭이 있으면 작품 직접 지칭
                     # 예: "즉사무림이유백 미래가 벌써 보이네" — 제목 자체에 약칭
                     _post_title_veto = (
@@ -4822,7 +4765,7 @@ class ArbiterExpert:
                                 if _abh_abbrev_veto and len(_abh_abbrev_veto) >= 2 and _abh_abbrev_veto in _post_title_veto:
                                     _veto_exempt = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                        f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                         f"게시글 제목에 검증된 약칭 '{_abh_abbrev_raw}' 존재 "
                                         f"→ '{_abh_full_veto}' (제목=본문 시작점 원칙)",
                                         file=sys.stderr,
@@ -4835,13 +4778,13 @@ class ArbiterExpert:
                                             decision["official_novel_title"] = _assign_title
                                         else:
                                             print(
-                                                f"[{_ts()}][{self.emoji}] 🧹 약칭 full 제목 주입 스킵: "
+                                                f"[{_ts()}][{self.emoji}] 약칭 full 제목 주입 스킵: "
                                                 f"'{_abh_full_veto}' (오염/근거부족)",
                                                 file=sys.stderr,
                                             )
                                     break
 
-                    # 🆕 추가 거부권 면제: 제목 내 '검증된 고정 약칭'이 Decoder/의심제목과 합치되는 경우
+                    # 추가 거부권 면제: 제목 내 '검증된 고정 약칭'이 Decoder/의심제목과 합치되는 경우
                     # 예: "아생갤" → "아카데미 생존 갤러리"
                     if (
                         (not _veto_exempt)
@@ -4905,13 +4848,13 @@ class ArbiterExpert:
                                     decision["official_title"] = _full
                                     decision["official_novel_title"] = _full
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                     f"제목 고정약칭 '{_abbr}' 검증됨 → '{_full}'",
                                     file=sys.stderr,
                                 )
                                 break
 
-                    # 🆕 추가 거부권 면제: snippet_analyzer의 identified_title이 게시글 제목에 존재
+                    # 추가 거부권 면제: snippet_analyzer의 identified_title이 게시글 제목에 존재
                     # "지구온라인 재밌다며 장붕아" — snippet_analyzer가 "지구온라인"을 식별
                     # 제목에 작품명이 직접 있으면 제목=본문 시작점 원칙 적용
                     if (
@@ -4930,7 +4873,7 @@ class ArbiterExpert:
                         if (
                             _snippet_id_title
                             and len(_snippet_id_title) >= 2
-                            and _post_title_veto  # already normalized above
+                            and _post_title_veto  # 위에서 이미 정규화했다.
                             and (not self._is_platform_branding_title(_snippet_id_title))
                         ):
                             _norm_sid = _snippet_id_title.replace(' ', '').lower()
@@ -4938,7 +4881,7 @@ class ArbiterExpert:
                             if _norm_sid in _post_title_veto and _snippet_is_novel and _sid_hard_support:
                                 _veto_exempt = True
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                     f"snippet_analyzer identified_title '{_snippet_id_title}' "
                                     f"이 게시글 제목에 존재 (제목=본문 시작점 원칙)",
                                     file=sys.stderr,
@@ -4952,7 +4895,7 @@ class ArbiterExpert:
                                         decision["official_title"] = _assign_title
                                         decision["official_novel_title"] = _assign_title
 
-                    # 🆕 추가 거부권 면제: Arbiter LLM이 is_relevant=true로 판정했고,
+                    # 추가 거부권 면제: Arbiter LLM이 is_relevant=true로 판정했고,
                     # Decoder가 high confidence로 작품을 식별한 경우
                     # (Verifier 다중호출 시 2차 호출이 1차를 뒤집는 문제 방지)
                     if (
@@ -4976,7 +4919,7 @@ class ArbiterExpert:
                             ):
                                 _veto_exempt = True
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                     f"Arbiter LLM=true + Decoder='{_bm_title_veto}'"
                                     f"(conf={_conf_veto_str}, anchor={_anchor_veto})",
                                     file=sys.stderr,
@@ -4988,12 +4931,12 @@ class ArbiterExpert:
                             and _genre_warning_effective
                         ):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ Verifier 거부권 면제 차단: "
+                                f"[{_ts()}][{self.emoji}] Verifier 거부권 면제 차단: "
                                 f"유효 장르경고 상태에서는 Decoder 단독 고신뢰 면제 금지",
                                 file=sys.stderr,
                             )
                     
-                    # 🆕 추가 거부권 면제: Decoder가 KNOWN_ABBREVIATION + 캐릭터 검색 검증 완료
+                    # 추가 거부권 면제: Decoder가 KNOWN_ABBREVIATION + 캐릭터 검색 검증 완료
                     # (다중호출 시 마지막 결과가 덮어써도 ctx에 영구 저장된 검증 사실 활용)
                     if not _veto_exempt and getattr(ctx, 'verified_character_work_links', []):
                         _vcwl_all = list(ctx.verified_character_work_links or [])
@@ -5009,7 +4952,7 @@ class ArbiterExpert:
 
                         if _genre_warning_effective:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 캐릭터검증 면제 차단: "
+                                f"[{_ts()}][{self.emoji}] 캐릭터검증 면제 차단: "
                                 f"유효 장르경고 상태에서 강제 복원 금지",
                                 file=sys.stderr,
                             )
@@ -5038,18 +4981,18 @@ class ArbiterExpert:
                                 decision["confidence"] = "Medium"
                                 decision["final_reasoning"] = self._synthesize_evidence_reason(ctx, "캐릭터검증면제", True)
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제 + 강제 복원: "
+                                f"[{_ts()}][{self.emoji}] Verifier 거부권 면제 + 강제 복원: "
                                 f"캐릭터-작품 강검증 완료 (titles={_vcwl_titles})",
                                 file=sys.stderr,
                             )
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 캐릭터검증 면제 차단: "
+                                f"[{_ts()}][{self.emoji}] 캐릭터검증 면제 차단: "
                                 f"weak/unsupported links={len(_vcwl_all)}",
                                 file=sys.stderr,
                             )
 
-                    # 🆕 추가 거부권 면제: Decoder rescue (코드 레벨 약어 매칭)가
+                    # 추가 거부권 면제: Decoder rescue (코드 레벨 약어 매칭)가
                     # 공식 플랫폼에서 높은 점수로 작품을 확인 + 본문에 작가명 또는 게시글 제목에 약어
                     if not _veto_exempt and isinstance(decoder_out, dict):
                         _OFFICIAL_RESCUE_PLATFORMS = (
@@ -5139,7 +5082,7 @@ class ArbiterExpert:
                                 if _has_author_body_r:
                                     _signals_r.append(f"작가명={list(_dec_auths_r)[:2]}")
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 Verifier 거부권 면제: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제: "
                                     f"Decoder rescue '{_rescue_found['title']}' "
                                     f"(score={_rescue_found['score']:.2f}, {_rescue_found['src']}) "
                                     f"+ {', '.join(_signals_r)}",
@@ -5153,7 +5096,7 @@ class ArbiterExpert:
                             or decision.get("official_novel_title")
                             or ""
                         ).strip()
-                        # 🆕 Fallback: decision에 제목이 없을 때 Decoder rescue/suspected_titles에서 후보 확보
+                        # Fallback: decision에 제목이 없을 때 Decoder rescue/suspected_titles에서 후보 확보
                         # (_title_deliberately_null 처리로 title이 비어있는 경우 대비)
                         _cand_from_fallback = False
                         if not _cand_for_veto and isinstance(decoder_out, dict):
@@ -5177,7 +5120,7 @@ class ArbiterExpert:
                                         _cand_for_veto = _fb_cleaned
                                         _cand_from_fallback = True
                                         break
-                            # 2) Decoder overall_best_match
+                            # 2) Decoder의 overall_best_match
                             if not _cand_for_veto:
                                 _ov_fb = decoder_out.get("overall_best_match") or {}
                                 if isinstance(_ov_fb, dict) and _ov_fb.get("title"):
@@ -5185,7 +5128,7 @@ class ArbiterExpert:
                                     if _fb_cleaned:
                                         _cand_for_veto = _fb_cleaned
                                         _cand_from_fallback = True
-                        # 3) suspected_titles fallback
+                        # 3) 앞선 후보가 없으면 suspected_titles 사용
                         if not _cand_for_veto:
                             for _st_fb in (getattr(ctx, 'suspected_titles', []) or []):
                                 if isinstance(_st_fb, dict) and _st_fb.get("title"):
@@ -5196,7 +5139,7 @@ class ArbiterExpert:
                                         break
                         if _cand_from_fallback and _cand_for_veto:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔄 거부권 면제 재검증: "
+                                f"[{_ts()}][{self.emoji}] 거부권 면제 재검증: "
                                 f"decision 제목 비어있음 → Decoder/suspected fallback='{_cand_for_veto}'",
                                 file=sys.stderr,
                             )
@@ -5207,7 +5150,7 @@ class ArbiterExpert:
                         )
                         _cand_hard_veto = _has_hard_candidate_support(_cand_for_veto) if _cand_for_veto else False
                         if not (_cand_hard_veto and (_cand_direct_veto or _cand_align_veto)):
-                            # 🆕 Fallback: hard support 불충분이지만 공식 플랫폼 증거가 있으면 면제 유지
+                            # Fallback: hard support 불충분이지만 공식 플랫폼 증거가 있으면 면제 유지
                             _cand_strong_fallback = (
                                 self._has_strong_title_support(ctx, _cand_for_veto)
                                 if _cand_for_veto
@@ -5215,14 +5158,14 @@ class ArbiterExpert:
                             )
                             if _cand_strong_fallback:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔄 거부권 면제 재검증 soft pass: "
+                                    f"[{_ts()}][{self.emoji}] 거부권 면제 재검증 soft pass: "
                                     f"hard support 불충분이지만 공식 플랫폼 증거 확인 "
                                     f"→ '{_cand_for_veto}'",
                                     file=sys.stderr,
                                 )
                             else:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ Verifier 거부권 면제 재검증 실패: "
+                                    f"[{_ts()}][{self.emoji}] Verifier 거부권 면제 재검증 실패: "
                                     f"title='{_cand_for_veto}', hard={_cand_hard_veto}, "
                                     f"direct_anchor={_cand_direct_veto}, decoder_align={_cand_align_veto} "
                                     f"→ 면제 취소",
@@ -5232,7 +5175,7 @@ class ArbiterExpert:
 
                     if _veto_exempt:
                         decision["_verifier_veto_exempt"] = True
-                        # 🆕 면제 성공 + fallback 제목이 있으면 → 제목/관련성 복원
+                        # 면제 성공 + fallback 제목이 있으면 → 제목/관련성 복원
                         if _cand_from_fallback and _cand_for_veto:
                             if not decision.get("official_title"):
                                 decision["official_title"] = _cand_for_veto
@@ -5249,7 +5192,7 @@ class ArbiterExpert:
                                 ctx, "거부권면제+Decoder복원", True
                             )
                             print(
-                                f"[{_ts()}][{self.emoji}] ✅ 거부권 면제 + 제목 복원: "
+                                f"[{_ts()}][{self.emoji}] [OK] 거부권 면제 + 제목 복원: "
                                 f"'{_cand_for_veto}' (from={'rescue' if _cand_from_fallback else 'decision'})",
                                 file=sys.stderr,
                             )
@@ -5276,7 +5219,7 @@ class ArbiterExpert:
                             if decision.get("discussion_type") in {"noise", "off_topic", "meta", "community_banter", "recommendation"}:
                                 decision["discussion_type"] = "general"
                             print(
-                                f"[{_ts()}][{self.emoji}] ✅ Verifier 거부권 면제(question_plot_support): "
+                                f"[{_ts()}][{self.emoji}] [OK] Verifier 거부권 면제(question_plot_support): "
                                 f"title='{_decision_title_for_question}'",
                                 file=sys.stderr,
                             )
@@ -5284,7 +5227,7 @@ class ArbiterExpert:
                     if not _veto_exempt:
                         # Verifier가 is_relevant=false로 판단했으면 거부
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ Verifier 거부권 발동: is_relevant=false 강제 적용",
+                            f"[{_ts()}][{self.emoji}] [WARN] Verifier 거부권 발동: is_relevant=false 강제 적용",
                             file=sys.stderr
                         )
                         decision["is_relevant"] = False
@@ -5303,14 +5246,14 @@ class ArbiterExpert:
             # P0-1.5: Decoder+Verifier 합의 보호
             # 두 전문가 모두 동일 작품을 High+ 신뢰도로 식별했는데
             # Arbiter LLM이 is_relevant=false로 뒤집은 경우 → 합의 우선
-            # 🆕 단, discourse_warning에 genre_discussion이 포함되면 합의 보호 비활성화
+            # 단, discourse_warning에 genre_discussion이 포함되면 합의 보호 비활성화
             #    (장르 일반론은 Decoder/Verifier가 모두 High를 줘도 FP일 수 있음)
             _discourse_warn = getattr(ctx, 'discourse_warning', '') or ''
             _is_genre_warn_raw = 'genre_discussion' in _discourse_warn.lower() or 'discuss_genre' in _discourse_warn.lower()
             _is_genre_warn = self._is_effective_genre_warning(ctx, decoder_out, verifier_out)
             if _is_genre_warn_raw and not _is_genre_warn:
                 print(
-                    f"[{_ts()}][{self.emoji}] ℹ️ 장르 경고 soft 처리: "
+                    f"[{_ts()}][{self.emoji}] 장르 경고 soft 처리: "
                     f"warning='{_discourse_warn}' + strong_work_signals=True "
                     f"→ 합의 보호 유지",
                     file=sys.stderr,
@@ -5387,10 +5330,10 @@ class ArbiterExpert:
                     and _ver_conf in _HIGH
                     and _ver_relevant is True
                     and _consensus_anchor_safe
-                    and not _is_genre_warn  # 🆕 장르 일반론 경고 시 합의 보호 비활성
+                    and not _is_genre_warn  # 장르 일반론 경고 시 합의 보호 비활성
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Decoder+Verifier 합의 보호 발동: "
+                        f"[{_ts()}][{self.emoji}] Decoder+Verifier 합의 보호 발동: "
                         f"'{_dec_title}' (D={_dec_conf}, V={_ver_conf}) "
                         f"→ Arbiter is_relevant=false 무효화",
                         file=sys.stderr,
@@ -5415,7 +5358,7 @@ class ArbiterExpert:
                     # reason도 종합 증거로 교정 (LLM의 false 사유 대체)
                     decision["final_reasoning"] = self._synthesize_evidence_reason(ctx, "합의보호", True)
 
-                # 🆕 확장 합의 보호: Decoder first-term이 high이고
+                # 확장 합의 보호: Decoder first-term이 high이고
                 # Verifier도 같은 제목+relevant=true인 경우 (Verifier conf 무관)
                 # → 캐릭터명 등 부수 term에 의한 overall 하향 보정
                 elif (
@@ -5423,10 +5366,10 @@ class ArbiterExpert:
                     and _ver_relevant is True
                     and _dec_conf in _HIGH
                     and _consensus_anchor_safe
-                    and not _is_genre_warn  # 🆕 장르 일반론 경고 시 확장 합의 보호도 비활성
+                    and not _is_genre_warn  # 장르 일반론 경고 시 확장 합의 보호도 비활성
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 확장 합의 보호: "
+                        f"[{_ts()}][{self.emoji}] 확장 합의 보호: "
                         f"Decoder '{_dec_title}' ({_dec_conf}) + "
                         f"Verifier '{_ver_title}' ({_ver_conf}, relevant=true) "
                         f"→ Arbiter 거부 무효화 (confidence=Medium)",
@@ -5456,28 +5399,28 @@ class ArbiterExpert:
                     and not _consensus_anchor_safe
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 합의 보호 차단: "
+                        f"[{_ts()}][{self.emoji}] 합의 보호 차단: "
                         f"title='{_dec_title}', direct_anchor={_consensus_direct_anchor}, "
                         f"decoder_align={_consensus_decoder_align}, hard_support={_consensus_hard_support} "
                         f"→ 약한 정합으로 강제 복구 금지",
                         file=sys.stderr,
                     )
                 
-                # 🆕 장르 일반론 경고로 합의 보호가 비활성화된 경우 로그
+                # 장르 일반론 경고로 합의 보호가 비활성화된 경우 로그
                 if _is_genre_warn and _titles_match and _dec_conf in _HIGH and _ver_relevant is True:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ 장르 일반론 경고로 합의 보호 비활성: "
+                        f"[{_ts()}][{self.emoji}] [WARN] 장르 일반론 경고로 합의 보호 비활성: "
                         f"'{_dec_title}' (D={_dec_conf}, V={_ver_conf}) "
                         f"+ discourse_warning='{_discourse_warn}' "
                         f"→ Arbiter의 is_relevant=false 유지",
                         file=sys.stderr,
                     )
 
-            # 🆕 BUG-3: image_post 환각 방지 가드
+            # BUG-3: image_post 환각 방지 가드
             # Arbiter가 image_post를 반환했지만 실제 텍스트 콘텐츠가 충분한 경우 오버라이드
             if decision.get("discussion_type") == "image_post" and has_text_content:
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ image_post 환각 감지: "
+                    f"[{_ts()}][{self.emoji}] [WARN] image_post 환각 감지: "
                     f"discussion_type=image_post이지만 텍스트 {total_text_len}자 존재 "
                     f"→ discussion_type 재설정",
                     file=sys.stderr,
@@ -5497,7 +5440,7 @@ class ArbiterExpert:
                         f"작품 매칭 없음. " + decision.get("notes", "")
                     )
 
-            # ️🚨 P0-2: 작가 이름 필터링 (Decoder가 작가로 식별한 경우)
+            # P0-2: 작가 이름 필터링 (Decoder가 작가로 식별한 경우)
             if decoder_out and decision.get("official_title"):
                 decoded_terms = decoder_out.get("decoded_terms", [])
                 current_title = decision.get("official_title")
@@ -5526,7 +5469,7 @@ class ArbiterExpert:
                         # 정확히 일치하거나 (작가명 포함 + 신작 패턴)이면 제거
                         if current_title and (is_exact_match or (author_in_title and has_shinwork_pattern)):
                             print(
-                                f"[{_ts()}][{self.emoji}] ⚠️ 작가 이름 필터: '{current_title}'는 작가명"
+                                f"[{_ts()}][{self.emoji}] [WARN] 작가 이름 필터: '{current_title}'는 작가명"
                                 f"{'(+신작패턴)' if has_shinwork_pattern else ''}이므로 official_title에서 제거",
                                 file=sys.stderr
                             )
@@ -5553,7 +5496,7 @@ class ArbiterExpert:
                                 result["metadata_synthesis"]["detected_author"] = author_name
                             break
             
-            # 🆕 범용 시간참조 가드 (is_author_name 무관)
+            # 범용 시간참조 가드 (is_author_name 무관)
             # 게시글 제목에 "신작/전작/최신작" 등 시간참조가 있고,
             # official_title이 본문/제목에 직접 등장하지 않으면 → 제목 불확정
             # 핵심: "개돌 신작 초대남이..." → LLM이 "개돌"을 작가로 인식 못하더라도
@@ -5585,7 +5528,7 @@ class ArbiterExpert:
                     
                     _title_in_text_arb = _official_clean and _official_clean in _full_text_arb
                     
-                    # 🔧 Phase26-E: 약칭도 본문에 있는지 확인
+                    # Phase26-E: 약칭도 본문에 있는지 확인
                     # Decoder가 식별한 원본(original) 약칭이 본문에 있으면
                     # 해당 작품에 대한 실제 토론 → 시간참조 가드 면제
                     _abbrev_in_text_arb = False
@@ -5599,7 +5542,7 @@ class ArbiterExpert:
                                 if _orig_arb and len(_orig_arb) >= 2 and _orig_arb in _full_text_arb:
                                     _abbrev_in_text_arb = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] ✅ 시간참조 가드 약칭 면제: "
+                                        f"[{_ts()}][{self.emoji}] [OK] 시간참조 가드 약칭 면제: "
                                         f"약칭 '{_dt_arb.get('original')}'이 본문에 존재 "
                                         f"→ '{_current_official}' 유지",
                                         file=sys.stderr,
@@ -5608,7 +5551,7 @@ class ArbiterExpert:
                     
                     if not _title_in_text_arb and not _abbrev_in_text_arb:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 범용 시간참조 가드: "
+                            f"[{_ts()}][{self.emoji}] 범용 시간참조 가드: "
                             f"게시글 제목에 시간참조 키워드 + official_title='{_current_official}'가 "
                             f"본문에 미등장 → official_title=null",
                             file=sys.stderr,
@@ -5627,7 +5570,7 @@ class ArbiterExpert:
                         )
                         decision["notes"] = _temporal_note + ". " + decision.get("notes", "")
             
-            # 🔧 Fix D: Decoder가 is_author_name=true인 용어를 식별했고,
+            # Fix D: Decoder가 is_author_name=true인 용어를 식별했고,
             # official_title=null이고 discussion_type="noise"인 경우 → "author_talk"로 보정
             # 작가에 대한 토론/비평은 noise가 아니라 author_talk로 분류되어야 함
             if decoder_out and not decision.get("official_title") and not decision.get("official_novel_title"):
@@ -5658,7 +5601,7 @@ class ArbiterExpert:
                         )
                     )
                     
-                    # 🛡️ 연상글/뻘글에서 억지로 찾은 작가는 author_talk 보정 대상 아님
+                    # 연상글/뻘글에서 억지로 찾은 작가는 author_talk 보정 대상 아님
                     # 예: "모도쿠가 오소우" (VOCALOID곡) → 검색 중 "도쿠이모" 작가 발견
                     #     → 실제로는 작가 토론이 아닌 연상글/뻘글
                     _is_assoc_post = (
@@ -5670,7 +5613,7 @@ class ArbiterExpert:
                     # novel_literature 도메인 + 작가 식별 + noise/off_topic 분류 → author_talk로 보정
                     # 단, 연상글/뻘글(is_association_post)이면 보정 차단
                     if disc_domain == "novel_literature" and current_dt in ("noise", "off_topic", "community_banter") and not _is_assoc_post:
-                        # 🔧 Fix E: 캐릭터 3명 이상 + Gatekeeper가 work_discussion
+                        # Fix E: 캐릭터 3명 이상 + Gatekeeper가 work_discussion
                         # → 단순 author_talk이 아닌 실제 작품 토론 (작품명 미확정)
                         gk_out = ctx.get_expert_output(ExpertType.GATEKEEPER) if ctx else None
                         gk_post_type = ""
@@ -5688,7 +5631,7 @@ class ArbiterExpert:
                         
                         if _is_work_discussion:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔧 work_discussion 승격: "
+                                f"[{_ts()}][{self.emoji}] work_discussion 승격: "
                                 f"Decoder 작가={detected_authors}, GK 캐릭터 {len(gk_characters)}명"
                                 f"({gk_characters[:3]}...), Discourse={disc_domain} "
                                 f"→ 작품 토론(제목 미확정)으로 판정",
@@ -5707,7 +5650,7 @@ class ArbiterExpert:
                                 result["metadata_synthesis"]["detected_characters"] = gk_characters[:5]
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔧 author_talk 보정: "
+                                f"[{_ts()}][{self.emoji}] author_talk 보정: "
                                 f"Decoder 작가 식별={detected_authors}, Discourse={disc_domain}, "
                                 f"기존 discussion_type={current_dt} → author_talk",
                                 file=sys.stderr,
@@ -5724,7 +5667,7 @@ class ArbiterExpert:
                             result["metadata_synthesis"]["detected_author"] = detected_authors[0]
                     elif _is_assoc_post:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ author_talk 보정 차단: "
+                            f"[{_ts()}][{self.emoji}] author_talk 보정 차단: "
                             f"연상글/뻘글(is_association={is_assoc}) → Decoder가 찾은 작가 "
                             f"{detected_authors}는 부수적 검색 결과, 실제 작가 토론 아님",
                             file=sys.stderr,
@@ -5774,14 +5717,14 @@ class ArbiterExpert:
                                 + decision.get("notes", "")
                             )
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔧 author_new_work 연상 예외: "
+                            f"[{_ts()}][{self.emoji}] author_new_work 연상 예외: "
                             f"제목 '{_post_title_at}' → {decision['discussion_type']}",
                             file=sys.stderr,
                         )
                         if "metadata_synthesis" in result:
                             result["metadata_synthesis"]["detected_author"] = detected_authors[0]
             
-            # 🚨 P0-3: Arbiter 독자 제목 생성 금지
+            # P0-3: Arbiter 독자 제목 생성 금지
             # Decoder와 Verifier 모두 title을 식별하지 못했는데 Arbiter가 독자적으로 제목을 만들어낸 경우 차단
             if decision.get("official_title") or decision.get("official_novel_title"):
                 arbiter_title_raw = decision.get("official_title") or decision.get("official_novel_title")
@@ -5789,7 +5732,7 @@ class ArbiterExpert:
                 if not arbiter_title:
                     # 제목이 오염 문자열이면 title만 비우고 관련성 자체는 유지
                     print(
-                        f"[{_ts()}][{self.emoji}] 🧹 독자 제목 오염 정리: '{arbiter_title_raw}' "
+                        f"[{_ts()}][{self.emoji}] 독자 제목 오염 정리: '{arbiter_title_raw}' "
                         f"→ official_title=null (is_relevant 유지)",
                         file=sys.stderr,
                     )
@@ -5799,7 +5742,7 @@ class ArbiterExpert:
                 else:
                     if arbiter_title != arbiter_title_raw:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧹 독자 제목 정제: "
+                            f"[{_ts()}][{self.emoji}] 독자 제목 정제: "
                             f"'{arbiter_title_raw}' → '{arbiter_title}'",
                             file=sys.stderr,
                         )
@@ -5833,7 +5776,7 @@ class ArbiterExpert:
                     suspected = {s.get("title") for s in (ctx.suspected_titles or []) if s.get("title")}
                     if arbiter_title in suspected:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ Arbiter 제목 '{arbiter_title}' - "
+                            f"[{_ts()}][{self.emoji}] Arbiter 제목 '{arbiter_title}' - "
                             f"Decoder/Verifier null이지만 suspected_titles에 존재, confidence 하향 허용",
                             file=sys.stderr
                         )
@@ -5885,7 +5828,7 @@ class ArbiterExpert:
 
                         if _arbiter_title_supported:
                             print(
-                                f"[{_ts()}][{self.emoji}] ℹ️ Arbiter 독자 제목 차단 유예: '{arbiter_title}' "
+                                f"[{_ts()}][{self.emoji}] Arbiter 독자 제목 차단 유예: '{arbiter_title}' "
                                 f"(Decoder/Verifier null이지만 snippet/synth 강한 근거 확인)",
                                 file=sys.stderr,
                             )
@@ -5893,7 +5836,7 @@ class ArbiterExpert:
                                 decision["confidence"] = "Medium"
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] ⚠️ Arbiter 독자 제목 생성 차단: '{arbiter_title}' "
+                                f"[{_ts()}][{self.emoji}] [WARN] Arbiter 독자 제목 생성 차단: '{arbiter_title}' "
                                 f"(Decoder/Verifier 모두 title=None, suspected_titles에도 없음 → null 강제)",
                                 file=sys.stderr
                             )
@@ -5917,7 +5860,7 @@ class ArbiterExpert:
                     )
                     if _is_sanitized_variant:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ 사이트명 정제 변형 허용: '{arbiter_title}' "
+                            f"[{_ts()}][{self.emoji}] 사이트명 정제 변형 허용: '{arbiter_title}' "
                             f"(Decoder 후보의 정제 버전)",
                             file=sys.stderr
                         )
@@ -5931,7 +5874,7 @@ class ArbiterExpert:
                         if _is_corrected_variant:
                             # 교정된 제목이 원본 후보의 변형 → 환각이 아님
                             print(
-                                f"[{_ts()}][{self.emoji}] ℹ️ Arbiter 제목 교정 변형 허용: '{arbiter_title}' "
+                                f"[{_ts()}][{self.emoji}] Arbiter 제목 교정 변형 허용: '{arbiter_title}' "
                                 f"(Decoder 후보: {decoder_titles}의 교정 버전)",
                                 file=sys.stderr
                             )
@@ -5964,7 +5907,7 @@ class ArbiterExpert:
 
                             if (not _in_suspected) and (not _has_search_support):
                                 print(
-                                    f"[{_ts()}][{self.emoji}] ⚠️ Arbiter 환각 제목 감지: '{arbiter_title}' "
+                                    f"[{_ts()}][{self.emoji}] [WARN] Arbiter 환각 제목 감지: '{arbiter_title}' "
                                     f"(Decoder 후보: {decoder_titles}, Verifier: {verifier_title}) → Decoder 최선 후보 사용",
                                     file=sys.stderr
                                 )
@@ -5980,7 +5923,7 @@ class ArbiterExpert:
                                     decision["official_novel_title"] = verifier_title
                             elif (not _in_suspected) and _has_search_support:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] ℹ️ Arbiter 제목 유지: '{arbiter_title}' "
+                                    f"[{_ts()}][{self.emoji}] Arbiter 제목 유지: '{arbiter_title}' "
                                     f"(Decoder 후보와 불일치하지만 검색 근거 확인)",
                                     file=sys.stderr
                                 )
@@ -6030,7 +5973,7 @@ class ArbiterExpert:
                             break
                         if arch_term.replace(" ", "") in title_norm:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 아키타입 재도입 차단: "
+                                f"[{_ts()}][{self.emoji}] 아키타입 재도입 차단: "
                                 f"Decoder가 '{arch_term}' 아키타입 차단 → "
                                 f"Arbiter '{final_title}' 재도입 불허 → null 강제",
                                 file=sys.stderr,
@@ -6041,13 +5984,13 @@ class ArbiterExpert:
                             final_title = None
                             break
 
-            # 🚨 P0-4: 게시글 제목 도용 방지
+            # P0-4: 게시글 제목 도용 방지
             # official_title이 분석 대상 게시글의 제목과 매우 비슷하면 차단
             final_title = decision.get("official_title") or decision.get("official_novel_title")
             if final_title and post_data:
                 post_title = post_data.get("title", "")
                 if post_title:
-                    # 🔧 꺾쇠 패턴 면제: 게시글 제목에 <작품명>이 명시적으로 기재된 경우
+                    # 꺾쇠 패턴 면제: 게시글 제목에 <작품명>이 명시적으로 기재된 경우
                     # 사용자가 의도적으로 작품명을 꺾쇠로 감싼 것이므로 도용이 아님
                     import re as _re_p04
                     _bracket_m = _re_p04.search(r"[<＜《<](.+?)[>＞》>]", post_title)
@@ -6065,7 +6008,7 @@ class ArbiterExpert:
                     )
                     if _bracket_exempt:
                         print(
-                            f"[{_ts()}][{self.emoji}] ✅ 꺾쇠 패턴 면제: "
+                            f"[{_ts()}][{self.emoji}] [OK] 꺾쇠 패턴 면제: "
                             f"post_title '{post_title}' 에 <{_bracket_m.group(1)}> 명시 → "
                             f"'{final_title}' 도용 차단 스킵",
                             file=sys.stderr,
@@ -6078,12 +6021,12 @@ class ArbiterExpert:
                         is_substring = norm_title in norm_post or norm_post in norm_title
                         
                         if (sim >= 0.7 or is_substring) and len(final_title) > 3:
-                            # 🔧 축약어 포함 패턴 예외: 소설 제목이 게시글 제목의 작은 부분이면 도용 아님
+                            # 축약어 포함 패턴 예외: 소설 제목이 게시글 제목의 작은 부분이면 도용 아님
                             if is_substring and norm_title in norm_post:
                                 title_ratio = len(norm_title) / max(len(norm_post), 1)
                                 if title_ratio < 0.6:
                                     print(
-                                        f"[{_ts()}][{self.emoji}] ✅ 축약어 포함 허용: "
+                                        f"[{_ts()}][{self.emoji}] [OK] 축약어 포함 허용: "
                                         f"'{final_title}' ⊂ '{post_title}' "
                                         f"(title_ratio={title_ratio:.2f} < 0.6, sim={sim:.2f})",
                                         file=sys.stderr,
@@ -6098,7 +6041,7 @@ class ArbiterExpert:
                                     decision, final_title, post_title, sim, decoder_out
                                 )
             
-            # 🔥 P0-5: Decoder 저신뢰 매칭 + Verifier 본문 증거 없음 → is_relevant=false 강제
+            # P0-5: Decoder 저신뢰 매칭 + Verifier 본문 증거 없음 → is_relevant=false 강제
             # 64개 FP 분석 결과: Decoder가 High confidence로 잘못 매칭한 경우가 83%
             # 본문에 작품 증거가 없는데 Decoder만 믿고 relevant로 판정하는 것을 방지
             final_title = decision.get("official_title") or decision.get("official_novel_title")
@@ -6108,7 +6051,7 @@ class ArbiterExpert:
                 _hard_final = bool(self._has_strong_title_support(ctx, final_title))
                 if _char_like_final and not (_hard_final and _non_char_final):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 캐릭터형 short title 최종 차단: "
+                        f"[{_ts()}][{self.emoji}] 캐릭터형 short title 최종 차단: "
                         f"'{final_title}' (hard={_hard_final}, non_char_anchor={_non_char_final}) "
                         f"→ official_title=null",
                         file=sys.stderr,
@@ -6118,7 +6061,7 @@ class ArbiterExpert:
                     decision["confidence"] = "Low"
                     final_title = None
 
-            # 🆕 밈/유행어 오매칭 방지:
+            # 밈/유행어 오매칭 방지:
             # 제목이 밈/조크 패턴이고 본문에 작품 증거(캐릭터, 줄거리, URL)가 없으면
             # 소설 제목 단어가 문맥 없이 사용된 것으로 판정 → FP 차단
             if final_title and decision.get("is_relevant"):
@@ -6199,7 +6142,7 @@ class ArbiterExpert:
                     _meme_details.append("verifier_critical_counter")
 
                 # 3개 이상 밈 신호 → FP 가능성 높음
-                # ★핵심 변경: 검색 결과 기반 _has_strong_title_support 대신
+                # 핵심 변경: 검색 결과 기반 _has_strong_title_support 대신
                 # 게시글 자체의 증거만 확인 — 소설이 실제로 있어도 게시글이 밈이면 차단
 
                 _abbrev_meme_exempt = False
@@ -6212,7 +6155,7 @@ class ArbiterExpert:
                     )
                     if _abbrev_meme_exempt:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔑 밈 가드 면제: "
+                            f"[{_ts()}][{self.emoji}] 밈 가드 면제: "
                             f"등록 약칭 + 독립 작품 앵커 확인 → 밈 가드 건너뜀",
                             file=sys.stderr,
                         )
@@ -6282,7 +6225,7 @@ class ArbiterExpert:
                             _verified_alias_meme_exempt = True
                     if _verified_alias_meme_exempt:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔑 밈 가드 면제: "
+                            f"[{_ts()}][{self.emoji}] 밈 가드 면제: "
                             f"title='{final_title}' verified alias/character bridge 확인",
                             file=sys.stderr,
                         )
@@ -6296,12 +6239,12 @@ class ArbiterExpert:
                             _body_text_len >= 80  # 본문이 충분히 길고
                             and _vf_anchor_meme not in ("none", "search_only", "")  # 앵커도 있음
                         )
-                        # 🆕 Chapter/episode 참조는 특정 작품 토론의 강한 증거
+                        # Chapter/episode 참조는 특정 작품 토론의 강한 증거
                         or bool(re.search(r'\d+\s*[장화]', _meme_full_text))
                     )
                     if not _has_post_local_evidence:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🃏 밈/유행어 오매칭 차단: "
+                            f"[{_ts()}][{self.emoji}] 밈/유행어 오매칭 차단: "
                             f"'{final_title}' (signals={_meme_signals}: {', '.join(_meme_details)}) "
                             f"→ is_relevant=false",
                             file=sys.stderr,
@@ -6334,7 +6277,7 @@ class ArbiterExpert:
                 if not _veto_hard_support:
                     decision["_verifier_veto_exempt"] = False
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔧 거부권 면제 재검증: "
+                        f"[{_ts()}][{self.emoji}] 거부권 면제 재검증: "
                         f"title='{final_title}' hard_support 부족 → _verifier_veto_exempt 해제",
                         file=sys.stderr,
                     )
@@ -6362,9 +6305,9 @@ class ArbiterExpert:
                 vf_decoded_term = str(vf_slang.get("decoded_term") or "").strip()
                 
                 # Decoder confidence가 low/none이고 Verifier grounding도 약한 경우
-                # 🆕 예외: Verifier confidence가 High이면 차단하지 않음
+                # 예외: Verifier confidence가 High이면 차단하지 않음
                 #   (Verifier가 충분한 증거로 High 판정한 경우 존중)
-                # 🔧 BUG-FIX: Verifier는 'novel_identity'를 반환하나 기존 코드가
+                # BUG-FIX: Verifier는 'novel_identity'를 반환하나 기존 코드가
                 #   'novel_identification'을 읽어서 항상 기본값 'Low'가 되던 문제 수정
                 _vr_for_conf = _vf_result_lowconf
                 vf_conf = (
@@ -6372,7 +6315,7 @@ class ArbiterExpert:
                     _vr_for_conf.get("novel_identification") or {}
                 ).get("confidence", "Low")
                 # Verifier 최상위 final_confidence도 체크 (Verifier가 직접 설정하는 경우)
-                if vf_conf == "Low":
+                if confidence_is(vf_conf, "low"):
                     _top_conf = verifier_out.get("final_confidence", "")
                     if isinstance(_top_conf, str) and _top_conf.lower() == "high":
                         vf_conf = "High"
@@ -6441,7 +6384,7 @@ class ArbiterExpert:
                         )
                         if _abbrev_lowconf_exempt:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔑 저신뢰 차단 면제: "
+                                f"[{_ts()}][{self.emoji}] 저신뢰 차단 면제: "
                                 f"등록 약칭 + 독립 작품 앵커 확인 → 저신뢰 차단 건너뜀",
                                 file=sys.stderr,
                             )
@@ -6459,7 +6402,7 @@ class ArbiterExpert:
                     if _abbrev_lowconf_exempt:
                         # KNOWN_ABBREVIATIONS 면제 — Arbiter LLM의 원래 판정 유지
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 저신뢰 매칭 감지 but KNOWN_ABBREVIATIONS 면제: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 저신뢰 매칭 감지 but KNOWN_ABBREVIATIONS 면제: "
                             f"Decoder conf={dc_overall_conf}, Verifier grounded={vf_grounded} "
                             f"→ '{final_title}' 유지",
                             file=sys.stderr,
@@ -6467,21 +6410,21 @@ class ArbiterExpert:
                     elif vf_is_high and verifier_out.get("verification_result", {}).get("is_relevant"):
                         # Verifier가 High confidence로 is_relevant=True → 차단하지 않고 경고만
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 저신뢰 매칭 감지 but Verifier High 존중: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 저신뢰 매칭 감지 but Verifier High 존중: "
                             f"Decoder conf={dc_overall_conf}, Verifier conf={vf_conf} "
                             f"→ '{final_title}' 유지",
                             file=sys.stderr,
                         )
                     elif _cross_strong:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 저신뢰 매칭 감지 but cross-expert strong 존중: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 저신뢰 매칭 감지 but cross-expert strong 존중: "
                             f"gk={_gk_post_type}, discourse={_disc_domain}/{_disc_intent}, "
                             f"synth_conf={_sy_conf_low:.2f} → '{final_title}' 유지",
                             file=sys.stderr,
                         )
                     elif _lowconf_abbrev_verified:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 저신뢰 매칭 감지 but 축약어 검증+강증거 존중: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 저신뢰 매칭 감지 but 축약어 검증+강증거 존중: "
                             f"anchor={vf_anchor}, alias={vf_matched_alias or '-'}, "
                             f"decode_verified={vf_decode_verified}, title_supported={_lowconf_title_supported} "
                             f"→ '{final_title}' 유지",
@@ -6489,7 +6432,7 @@ class ArbiterExpert:
                         )
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 저신뢰 매칭 차단: "
+                            f"[{_ts()}][{self.emoji}] 저신뢰 매칭 차단: "
                             f"Decoder conf={dc_overall_conf}, Verifier grounded={vf_grounded}, anchor={vf_anchor} "
                             f"→ '{final_title}' → is_relevant=false",
                             file=sys.stderr,
@@ -6520,12 +6463,12 @@ class ArbiterExpert:
                 and decision.get("_verifier_veto_exempt")
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔒 저신뢰 차단 스킵: "
+                    f"[{_ts()}][{self.emoji}] 저신뢰 차단 스킵: "
                     f"Verifier 거부권 면제 플래그 유지 ('{final_title}')",
                     file=sys.stderr,
                 )
 
-            # 🧠 하드코딩 없는 최종 보정: 전문가 가설 점수로 담론 유형을 다시 검증
+            # 하드코딩 없는 최종 보정: 전문가 가설 점수로 담론 유형을 다시 검증
             _hypothesis_board = self._apply_hypothesis_guard(
                 ctx=ctx,
                 decision=decision,
@@ -6547,7 +6490,7 @@ class ArbiterExpert:
                 prev_dt = decision.get("discussion_type")
                 decision["discussion_type"] = "noise"
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ is_relevant=false 정합성 교정: "
+                    f"[{_ts()}][{self.emoji}] [WARN] is_relevant=false 정합성 교정: "
                     f"discussion_type '{prev_dt}' → 'noise'",
                     file=sys.stderr,
                 )
@@ -6556,7 +6499,7 @@ class ArbiterExpert:
             if decision.get("is_relevant") is False:
                 if decision.get("official_title") or decision.get("official_novel_title"):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🧹 비관련 정합성 교정: "
+                        f"[{_ts()}][{self.emoji}] 비관련 정합성 교정: "
                         f"official_title/heretic_url 제거",
                         file=sys.stderr,
                     )
@@ -6564,7 +6507,7 @@ class ArbiterExpert:
                 decision["official_novel_title"] = None
                 decision["heretic_url"] = None
             
-            # 🆕 FIX-6b: 비소설 미디어(만화/웹툰) 감지 가드
+            # FIX-6b: 비소설 미디어(만화/웹툰) 감지 가드
             # 제목+본문+댓글에 시각 미디어 지표가 2개 이상이면 noise 처리
             if decision.get("is_relevant") is True:
                 _vm_post_data = getattr(ctx, "post_data", {}) or {}
@@ -6582,7 +6525,7 @@ class ArbiterExpert:
                 _vm_hit_count = sum(1 for kw in _vm_visual_keywords if kw in _vm_all_text)
                 if _vm_hit_count >= 2:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 비소설 미디어 감지: "
+                        f"[{_ts()}][{self.emoji}] 비소설 미디어 감지: "
                         f"시각 미디어 키워드 {_vm_hit_count}개 → noise 처리 "
                         f"(title='{decision.get('official_title')}')",
                         file=sys.stderr,
@@ -6613,7 +6556,7 @@ class ArbiterExpert:
                 _official_ev_count = len(_bucket.get("official_urls", []))
                 
                 if _post_ev_count == 0 and _official_ev_count == 0:
-                    # 🆕 FIX-2: LLM reasoning 보호 — evidence_chain에 high-weight 항목이
+                    # FIX-2: LLM reasoning 보호 — evidence_chain에 high-weight 항목이
                     # 충분히 있으면 LLM의 판정을 신뢰하고 교체하지 않음
                     _eb_evidence_chain = decision.get("evidence_chain") or []
                     _eb_high_weight_count = sum(
@@ -6622,7 +6565,7 @@ class ArbiterExpert:
                     )
                     if _eb_high_weight_count >= 2:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ LLM 고신뢰 reasoning 보호: "
+                            f"[{_ts()}][{self.emoji}] LLM 고신뢰 reasoning 보호: "
                             f"'{_final_title_eb}' evidence_chain high={_eb_high_weight_count}건 "
                             f"→ bucket 증거 부족이지만 LLM 판정 유지 (confidence→Medium)",
                             file=sys.stderr,
@@ -6714,7 +6657,7 @@ class ArbiterExpert:
                         _vf_dom_supported_by_post = any(tok in _post_blob for tok in _vf_dom)
                         if _domain_conflict and (not _vf_dom_supported_by_post):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🚫 Verifier 우선 복구 보류: "
+                                f"[{_ts()}][{self.emoji}] Verifier 우선 복구 보류: "
                                 f"domain_conflict cur={sorted(_cur_dom)} vf={sorted(_vf_dom)} "
                                 f"(post_support=False, final='{_final_title_eb}', verifier='{_eb_verifier_title}')",
                                 file=sys.stderr,
@@ -6740,7 +6683,7 @@ class ArbiterExpert:
                             and (_cur_url_lock != _vf_url_lock)
                         ):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ Verifier 우선 복구 차단: "
+                                f"[{_ts()}][{self.emoji}] Verifier 우선 복구 차단: "
                                 f"current heretic_url='{_cur_url_lock}' ≠ verifier heretic_url='{_vf_url_lock}' "
                                 f"(final='{_final_title_eb}', verifier='{_eb_verifier_title}')",
                                 file=sys.stderr,
@@ -6774,7 +6717,7 @@ class ArbiterExpert:
                             or (_vf_strong and _eb_alt_search > _search_ev_count)
                         ):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔄 evidence bucket Verifier 우선 복구: "
+                                f"[{_ts()}][{self.emoji}] evidence bucket Verifier 우선 복구: "
                                 f"'{_final_title_eb}' (post={_post_ev_count}, search={_search_ev_count}, official={_official_ev_count}) "
                                 f"→ '{_eb_verifier_title}' "
                                 f"(post={_eb_alt_post}, search={_eb_alt_search}, official={_eb_alt_official}, vf_conf={_vf_conf or 'unknown'})",
@@ -6797,12 +6740,12 @@ class ArbiterExpert:
                             _eb_consensus_clean = self._sanitize_site_noise_title(_eb_consensus)
                             if _eb_consensus_clean != _eb_consensus:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ evidence bucket 합의제목 정제: "
+                                    f"[{_ts()}][{self.emoji}] evidence bucket 합의제목 정제: "
                                     f"'{_eb_consensus}' → '{_eb_consensus_clean}'",
                                     file=sys.stderr,
                                 )
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔄 evidence bucket 기반 제목 교체: "
+                                f"[{_ts()}][{self.emoji}] evidence bucket 기반 제목 교체: "
                                 f"'{_final_title_eb}' (증거 0) → '{_eb_consensus_clean}' "
                                 f"(post={_eb_alt_post}, search={_eb_alt_search}, official={_eb_alt_official}) "
                                 f"[Decoder+Verifier 합의]",
@@ -6816,7 +6759,7 @@ class ArbiterExpert:
                         else:
                             # 합의 제목도 증거 부족 → 교체하지 않고 Low
                             print(
-                                f"[{_ts()}][{self.emoji}] 📊 evidence bucket 검증: "
+                                f"[{_ts()}][{self.emoji}] evidence bucket 검증: "
                                 f"'{_final_title_eb}' 증거 부족, 합의 제목 '{_eb_consensus}'도 증거 부족 → Low",
                                 file=sys.stderr,
                             )
@@ -6824,10 +6767,10 @@ class ArbiterExpert:
                     elif _search_ev_count > 0:
                         # 합의 없지만 검색 증거만 있음 → confidence 하향
                         _old_conf = decision.get("confidence", "Low")
-                        if _old_conf in ("High", "high", "Max", "max"):
+                        if confidence_at_least(_old_conf, "high"):
                             decision["confidence"] = "Low"
                             print(
-                                f"[{_ts()}][{self.emoji}] 📊 evidence bucket 검증: "
+                                f"[{_ts()}][{self.emoji}] evidence bucket 검증: "
                                 f"'{_final_title_eb}' → 본문증거 0개, 검색만 {_search_ev_count}개 "
                                 f"→ confidence: {_old_conf}→Low (검색만으로 확정 불가)",
                                 file=sys.stderr,
@@ -6840,7 +6783,7 @@ class ArbiterExpert:
                             pass
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 📊 evidence bucket 검증: "
+                                f"[{_ts()}][{self.emoji}] evidence bucket 검증: "
                                 f"'{_final_title_eb}' → 증거 버킷 완전 비어있음 → is_relevant 유지하되 Low",
                                 file=sys.stderr,
                             )
@@ -6862,12 +6805,12 @@ class ArbiterExpert:
                     _vf_ni_for_crit["confidence"] = "Medium"
                     _vf_ni_for_crit["_confidence_downgraded_by_critical"] = True
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ Verifier critical counter detected → "
+                        f"[{_ts()}][{self.emoji}] [WARN] Verifier critical counter detected → "
                         f"novel_identity.confidence downgraded: {_orig_ni_conf} → Medium",
                         file=sys.stderr,
                     )
 
-            # 🧷 Verifier High-title lock:
+            # Verifier가 높은 신뢰도로 확인한 제목 유지
             # 강한 Verifier 근거(High + 앵커/증거 버킷)가 존재하면
             # Synthesizer/Arbiter 드리프트로 다른 제목이 최종 확정되는 것을 차단한다.
             _vf_title_lock2 = str(
@@ -6921,7 +6864,7 @@ class ArbiterExpert:
                 decision["_title_null_block_reasons"] = sorted(set(_null_block_reasons2))
                 _has_hard_null_block2 = True
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ Verifier High-title lock 차단: "
+                    f"[{_ts()}][{self.emoji}] Verifier High-title lock 차단: "
                     f"title='{_vf_title_lock2}', reason=memory_query_forced_upgrade_guard",
                     file=sys.stderr,
                 )
@@ -7011,7 +6954,7 @@ class ArbiterExpert:
                     if (not _vf_title_grounded_in_main_post2) or _vf_title_is_author_surface2:
                         _vf_skip_for_author_new_work2 = True
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ Verifier High-title lock 스킵: "
+                            f"[{_ts()}][{self.emoji}] Verifier High-title lock 스킵: "
                             f"author_new_work/title_unresolved (title='{_vf_title_lock2}', "
                             f"anchor={_vf_anchor_lock2}, title_in_main={_vf_title_in_main_text2}, "
                             f"abbrev_in_main={_vf_abbrev_in_main_text2}, author_surface={_vf_title_is_author_surface2})",
@@ -7040,7 +6983,7 @@ class ArbiterExpert:
                 ):
                     _vf_skip_for_author_talk2 = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Verifier High-title lock 스킵: "
+                        f"[{_ts()}][{self.emoji}] Verifier High-title lock 스킵: "
                         f"arbiter_author_talk_null "
                         f"(title='{_vf_title_lock2}', raw_dt={_raw_llm_dt_lock2 or 'none'}, dt={_decision_dt_lock2 or 'none'})",
                         file=sys.stderr,
@@ -7093,7 +7036,7 @@ class ArbiterExpert:
                 ):
                     _vf_skip_for_genre_talk2 = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Verifier High-title lock 스킵: "
+                        f"[{_ts()}][{self.emoji}] Verifier High-title lock 스킵: "
                         f"genre_talk/weak_anchor (title='{_vf_title_lock2}', anchor={_vf_anchor_lock2 or 'none'})",
                         file=sys.stderr,
                     )
@@ -7140,7 +7083,7 @@ class ArbiterExpert:
                 )
                 if _event_meta_lock_block:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ Verifier High-title lock 차단: "
+                        f"[{_ts()}][{self.emoji}] Verifier High-title lock 차단: "
                         f"title='{_vf_title_lock2}', reason=platform_event_meta",
                         file=sys.stderr,
                     )
@@ -7167,7 +7110,7 @@ class ArbiterExpert:
                         if decision.get("reason"):
                             decision["reason"] = decision["final_reasoning"]
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧷 Verifier High-title lock 적용: "
+                            f"[{_ts()}][{self.emoji}] Verifier High-title lock 적용: "
                             f"'{_prev_title_lock2}' → '{_vf_title_lock2}' "
                             f"(anchor={_vf_anchor_lock2 or 'none'}, post={_vf_post2}, search={_vf_snip2}, official={_vf_off2})",
                             file=sys.stderr,
@@ -7256,7 +7199,7 @@ class ArbiterExpert:
                 or _detected_author_norm.startswith("v") and _detected_author_norm[1:].isdigit()
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧹 detected_author 노이즈 제거: '{detected_author}'",
+                    f"[{_ts()}][{self.emoji}] detected_author 노이즈 제거: '{detected_author}'",
                     file=sys.stderr,
                 )
                 detected_author = ""
@@ -7272,13 +7215,13 @@ class ArbiterExpert:
                 )
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧹 detected_author 근거 부족 제거: "
+                    f"[{_ts()}][{self.emoji}] detected_author 근거 부족 제거: "
                     f"'{detected_author}' (title='{_final_title_for_author_check}')",
                     file=sys.stderr,
                 )
                 detected_author = ""
 
-            # 🆕 검색 결과에서 반복 패턴 기반 작가명 추출 (Decoder/Verifier 모두 실패한 경우)
+            # 검색 결과에서 반복 패턴 기반 작가명 추출 (Decoder/Verifier 모두 실패한 경우)
             # 기본 OFF: 불충분한 검색 스니펫에서 정렬 토큰/메타 텍스트가 작가로 오인되는 사례 방지.
             _author_search_fallback_enabled = os.getenv(
                 "ARBITER_ENABLE_SEARCH_AUTHOR_FALLBACK",
@@ -7299,25 +7242,25 @@ class ArbiterExpert:
                         ):
                             detected_author = _extracted_author
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔬 검색 패턴 기반 작가명 추출: "
+                                f"[{_ts()}][{self.emoji}] 검색 패턴 기반 작가명 추출: "
                                 f"'{detected_author}' (제목='{_final_title_for_author}')",
                                 file=sys.stderr,
                             )
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🧹 검색 기반 작가명 근거 부족 제거: "
+                                f"[{_ts()}][{self.emoji}] 검색 기반 작가명 근거 부족 제거: "
                                 f"'{_extracted_author}' (제목='{_final_title_for_author}')",
                                 file=sys.stderr,
                             )
                     elif _extracted_author:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🧹 검색 기반 작가명 노이즈 제거: "
+                                f"[{_ts()}][{self.emoji}] 검색 기반 작가명 노이즈 제거: "
                                 f"'{_extracted_author}' (제목='{_final_title_for_author}')",
                                 file=sys.stderr,
                             )
                 elif _final_title_for_author:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ 검색 기반 작가 fallback 스킵: "
+                        f"[{_ts()}][{self.emoji}] 검색 기반 작가 fallback 스킵: "
                         f"author_signals_absent (title='{_final_title_for_author}')",
                         file=sys.stderr,
                     )
@@ -7325,7 +7268,7 @@ class ArbiterExpert:
                 _final_title_for_author = _final_title_for_author_check
                 if _final_title_for_author:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ 검색 기반 작가 fallback 비활성: "
+                        f"[{_ts()}][{self.emoji}] 검색 기반 작가 fallback 비활성: "
                         f"ARBITER_ENABLE_SEARCH_AUTHOR_FALLBACK=0 (title='{_final_title_for_author}')",
                         file=sys.stderr,
                     )
@@ -7333,7 +7276,7 @@ class ArbiterExpert:
             if detected_author and not metadata_synthesis.get("detected_author"):
                 metadata_synthesis["detected_author"] = detected_author
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔬 metadata_synthesis.detected_author 보강: '{detected_author}'",
+                    f"[{_ts()}][{self.emoji}] metadata_synthesis.detected_author 보강: '{detected_author}'",
                     file=sys.stderr,
                 )
 
@@ -7380,7 +7323,7 @@ class ArbiterExpert:
                     _norm_author = lambda s: _re_author_inject.sub(r"\s+", "", str(s or "")).lower()
                     if _norm_author(_existing_author) != _norm_author(detected_author):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧹 작가 근거 주입 스킵(충돌): "
+                            f"[{_ts()}][{self.emoji}] 작가 근거 주입 스킵(충돌): "
                             f"reason='{_existing_author}' vs extracted='{detected_author}'",
                             file=sys.stderr,
                         )
@@ -7405,22 +7348,22 @@ class ArbiterExpert:
                         reasoning_text += " " + author_evidence_sentence
                         decision["final_reasoning"] = reasoning_text
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔬 final_reasoning 작가 근거 보강: '{detected_author}'",
+                            f"[{_ts()}][{self.emoji}] final_reasoning 작가 근거 보강: '{detected_author}'",
                             file=sys.stderr,
                         )
                     else:
                         # 근거 본문 없이 작가 문구만 reason으로 쓰면 품질이 급격히 떨어지므로 스킵.
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 작가 근거 주입 스킵: base reasoning 없음 "
+                            f"[{_ts()}][{self.emoji}] [WARN] 작가 근거 주입 스킵: base reasoning 없음 "
                             f"(author='{detected_author}')",
                             file=sys.stderr,
                         )
                 elif should_inject_author_reason and reasoning_text:
                     decision["final_reasoning"] = reasoning_text
             
-            # 🔧 Phase26-D: Arbiter 후처리 완료 후 official_title이 null이면
+            # Phase26-D: Arbiter 후처리 완료 후 official_title이 null이면
             # downstream(agentic_pipeline)이 Verifier로 폴백하지 않도록 플래그 설정
-            # 🔧 Phase27-B: 단, suspected_titles에 High confidence 후보가 있으면 플래그를 설정하지 않음
+            # Phase27-B: 단, suspected_titles에 High confidence 후보가 있으면 플래그를 설정하지 않음
             #   (downstream에서 suspected_titles 기반으로 title을 복구할 수 있도록 허용)
             _final_title = decision.get("official_title") or decision.get("official_novel_title")
             if not _final_title:
@@ -7438,7 +7381,7 @@ class ArbiterExpert:
                     for r in _null_block_reasons
                 )
 
-                # 🆕 Verifier 고신뢰 복구:
+                # Verifier 고신뢰 복구:
                 # Arbiter LLM/후처리로 title이 null이 되었더라도,
                 # Verifier novel_identity가 고신뢰이고 검색 버킷 근거가 충분하면 null 고정을 해제한다.
                 _vf_title_for_null = ""
@@ -7511,7 +7454,7 @@ class ArbiterExpert:
                     decision["_title_null_block_reasons"] = sorted(set(_null_block_reasons))
                     _has_strong_null_block = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ memory-query null 우회 차단: "
+                        f"[{_ts()}][{self.emoji}] memory-query null 우회 차단: "
                         f"verifier_title='{_vf_title_for_null or '-'}' "
                         "→ suspected title 복구 금지",
                         file=sys.stderr,
@@ -7559,7 +7502,7 @@ class ArbiterExpert:
                         if _gate_post_type == "community_banter" or _disc_intent == "community_banter":
                             decision["_meme_blocked"] = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ curated-alias null 우회 차단: "
+                        f"[{_ts()}][{self.emoji}] curated-alias null 우회 차단: "
                         f"verifier_title='{_vf_title_for_null or '-'}' "
                         "→ contextual work anchor 없음",
                         file=sys.stderr,
@@ -7578,7 +7521,7 @@ class ArbiterExpert:
                     if _vf_url_for_null and isinstance(_vf_url_for_null, str) and _vf_url_for_null.startswith("http"):
                         decision["heretic_url"] = _vf_url_for_null
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔓 Verifier null 복구 적용: "
+                        f"[{_ts()}][{self.emoji}] Verifier null 복구 적용: "
                         f"None → {_vf_title_for_null} "
                         f"(vf_conf={_vf_conf_for_null or 'unknown'}, anchor={_vf_anchor_for_null or 'none'}, "
                         f"post={_vf_post_cnt}, search={_vf_search_cnt}, official={_vf_official_cnt})",
@@ -7614,7 +7557,7 @@ class ArbiterExpert:
                         if _best_suspected.get("url"):
                             decision["heretic_url"] = _best_suspected["url"]
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔓 _title_deliberately_null 우회: "
+                            f"[{_ts()}][{self.emoji}] _title_deliberately_null 우회: "
                             f"suspected_titles에서 High 후보 적용: "
                             f"None → {_best_suspected['title']} (conf={_best_suspected.get('confidence')})",
                             file=sys.stderr
@@ -7622,13 +7565,13 @@ class ArbiterExpert:
                 elif not _final_title:
                     decision["_title_deliberately_null"] = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🏷️ _title_deliberately_null 플래그 설정: "
+                        f"[{_ts()}][{self.emoji}] _title_deliberately_null 플래그 설정: "
                         f"Arbiter 후처리 결과 official_title=null → Verifier 폴백 차단"
                         f"{' (block=' + ','.join(_null_block_reasons) + ')' if _null_block_reasons else ''}",
                         file=sys.stderr
                     )
 
-            # 🆕 heretic_url 폴백: Arbiter LLM이 null을 출력했지만 Verifier/Decoder에 URL이 있는 경우
+            # heretic_url 폴백: Arbiter LLM이 null을 출력했지만 Verifier/Decoder에 URL이 있는 경우
             _null_block_reasons_for_url = decision.get("_title_null_block_reasons")
             if not isinstance(_null_block_reasons_for_url, list):
                 _null_block_reasons_for_url = []
@@ -7675,12 +7618,12 @@ class ArbiterExpert:
                 if _fallback_url:
                     decision["heretic_url"] = _fallback_url
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔗 heretic_url 폴백 적용: "
+                        f"[{_ts()}][{self.emoji}] heretic_url 폴백 적용: "
                         f"{_fallback_url} (Arbiter LLM이 null 출력 → Verifier/Decoder에서 복구)",
                         file=sys.stderr,
                     )
 
-            # 🆕 최종 안전망: 후처리 과정에서 다시 유입된 사이트/게시판 접두 제거
+            # 최종 안전망: 후처리 과정에서 다시 유입된 사이트/게시판 접두 제거
             for title_key in ("official_title", "official_novel_title"):
                 _t = decision.get(title_key)
                 if not _t:
@@ -7688,7 +7631,7 @@ class ArbiterExpert:
                 _clean_t = self._sanitize_site_noise_title(_t)
                 if _clean_t != _t:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🧹 최종 제목 정제: "
+                        f"[{_ts()}][{self.emoji}] 최종 제목 정제: "
                         f"'{_t}' → '{_clean_t}'",
                         file=sys.stderr,
                     )
@@ -7697,7 +7640,7 @@ class ArbiterExpert:
             self._retain_qualified_relation_hold_subject(decision, verifier_out)
             self._retain_work_recall_question_speech_act(ctx, decision)
 
-            # 🔧 후처리로 final_decision이 바뀐 경우(강제승격/차단 등)에도
+            # 후처리로 final_decision이 바뀐 경우(강제승격/차단 등)에도
             # top-level final_reasoning이 stale해지지 않도록 동기화
             _decision_reasoning = decision.get("final_reasoning") or decision.get("reason")
             if isinstance(_decision_reasoning, str) and _decision_reasoning.strip():
@@ -7787,7 +7730,7 @@ class ArbiterExpert:
             _remainder = norm_post.replace(norm_title, "", 1).strip()
             if len(_remainder) <= 8:
                 print(
-                    f"[{_ts()}][{self.emoji}] ✅ 제목+짧은 접미사 허용: "
+                    f"[{_ts()}][{self.emoji}] [OK] 제목+짧은 접미사 허용: "
                     f"official_title='{final_title}' ⊂ post_title='{post_title}' "
                     f"(remainder='{_remainder or '-'}', official_url='{_detail_url}')",
                     file=sys.stderr,
@@ -7798,7 +7741,7 @@ class ArbiterExpert:
             _post_stem_norm = str(_post_stem or "").replace(" ", "").lower()
             if _post_stem_norm and norm_title and _post_stem_norm in norm_title and (len(norm_title) - len(_post_stem_norm)) <= 2:
                 print(
-                    f"[{_ts()}][{self.emoji}] ✅ 제목 stem 허용: "
+                    f"[{_ts()}][{self.emoji}] [OK] 제목 stem 허용: "
                     f"official_title='{final_title}' ~ post_stem='{_post_stem}' "
                     f"(official_url='{_detail_url}')",
                     file=sys.stderr,
@@ -7806,7 +7749,7 @@ class ArbiterExpert:
                 return
         if not decoder_has_platform_url:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ 게시글 제목 도용 감지: "
+                f"[{_ts()}][{self.emoji}] [WARN] 게시글 제목 도용 감지: "
                 f"official_title='{final_title}' ≈ post_title='{post_title}' "
                 f"(sim={sim:.2f}) → null 강제",
                 file=sys.stderr
@@ -7852,7 +7795,7 @@ class ArbiterExpert:
         # 비소설 이벤트/스포츠 명칭 오염 (대문자 약어 + ...시리즈/리그/컵)
         if re.match(r"^[A-Z]{2,6}\s*[가-힣A-Za-z]{1,12}(?:시리즈|리그|컵)\s*$", raw):
             return True
-        # 🆕 FIX-4: 사용자 블로그/서재 패턴 차단 ("세드릭군님의 서재" 등)
+        # FIX-4: 사용자 블로그/서재 패턴 차단 ("세드릭군님의 서재" 등)
         if re.match(r"^[가-힣A-Za-z0-9]+(?:군)?님의\s*(?:서재|작품\s*목록|소설\s*목록|글\s*목록)$", raw):
             return True
         # 작가 프로필/블로그 패턴
@@ -9206,7 +9149,7 @@ class ArbiterExpert:
     
     def _correct_title_from_search(self, llm_title: str, search_results: list) -> str:
         """
-        🔥 LLM 제목을 검색 결과의 공식 제목과 대조하여 교정.
+        LLM 제목을 검색 결과의 공식 제목과 대조하여 교정.
         best-match 방식 + 0.80 임계값 + LLM 제목이 검색에 있으면 교정 안 함
         """
         import re
@@ -9263,7 +9206,7 @@ class ArbiterExpert:
                 continue
             if not self._is_novel_detail_url(url):
                 continue
-            # 🆕 파생작/2차창작은 원작 확인 대상에서 제외
+            # 파생작/2차창작은 원작 확인 대상에서 제외
             if sr.get("_is_derivative"):
                 continue
             sr_title = sr.get("title", "") or ""
@@ -9295,7 +9238,7 @@ class ArbiterExpert:
             if not self._is_novel_detail_url(url):
                 continue
             sr_title = sr.get("title", "") or ""
-            # 🆕 파생작/2차창작 검색 결과는 교정 후보에서 제외
+            # 파생작/2차창작 검색 결과는 교정 후보에서 제외
             if sr.get("_is_derivative"):
                 continue
             for cand in _extract_titleish_candidates(sr_title):
@@ -9564,7 +9507,7 @@ class ArbiterExpert:
         
         expert_findings.append(vf_summary)
         
-        # Critical counter arguments
+        # 중대한 반론
         if vf_critical_issues:
             if self.reason_full_mode:
                 critical_issues = vf_critical_issues
@@ -9828,7 +9771,7 @@ class ArbiterExpert:
                     is_sub = norm_title in norm_post or norm_post in norm_title
                     if (sim >= 0.7 or is_sub) and len(fallback_title) > 3:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚨 폴백 제목 도용 차단: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 폴백 제목 도용 차단: "
                             f"'{fallback_title}' ≈ post_title='{post_title}' → null",
                             file=sys.stderr
                         )
@@ -10105,8 +10048,8 @@ class ArbiterExpert:
         if discourse_intent in {"request_recommendation", "recommendation"}:
             signals.append("discourse_intent")
         # 하드코딩 키워드가 아닌, 전문가(LLM) 의도 합의 신호만 사용.
-        # - gatekeeper post_type/context_clue
-        # - discourse intent
+        # - Gatekeeper의 post_type과 context_clue
+        # - Discourse가 파악한 의도
         #
         # 둘 이상 일치할 때만 recommendation으로 고정하여 과매칭을 줄인다.
         return (len(signals) >= 2), signals
@@ -10154,7 +10097,7 @@ class ArbiterExpert:
         merged_norm = merged_text_no_url.lower().replace(" ", "")
 
         # 신호 1) Decoder/Verifier에서 distinct 작품 후보가 2개 이상
-        # NOTE:
+        # 주의
         # - 과거에는 decoded_terms.candidates를 넓게 수집해 다중 후보가 과다 집계되는 문제가 있었음.
         # - 다중작 판정은 best_match + verifier 식별치 중심으로 보수적으로 계산한다.
         candidate_titles: Set[str] = set()
@@ -10265,7 +10208,7 @@ class ArbiterExpert:
             signals.append("single_work_override")
             return False, signals
 
-        # 🔧 단일 High 후보 + multi_titles 아닌 경우: list_connector+question_tone만으로
+        # 단일 High 후보 + multi_titles 아닌 경우: list_connector+question_tone만으로
         # 실제 단일 작품 논의를 잘못 차단하는 것 방지
         # 조건: Decoder 후보 1개 + High conf + (꺾쇠 패턴 또는 본문 플랫폼 URL)
         if not has_multi_titles and len(candidate_titles) == 1:
@@ -10294,10 +10237,9 @@ class ArbiterExpert:
                 signals.append("single_vf_confirmed_override")
                 return False, signals
 
-        # A named author's untitled new work can list characters and ask
-        # rhetorical questions. Those surfaces are not a list of works.
-        # Keep the override behind the work-focused discourse decision and
-        # absence of any independently identified title or comparison cue.
+        # 제목이 밝혀지지 않은 신작을 소개하면서 등장인물을 나열하거나 수사적 질문을 쓸 수 있다.
+        # 이런 표현만으로 여러 작품을 나열했다고 판단하지 않는다. 작품 중심의 글이고
+        # 별도로 확인된 제목과 비교 단서가 모두 없을 때만 판정을 바꾼다.
         semantic_seed = discourse_analysis.get("semantic_seed_review") or {}
         author_new_work_title = any(
             re.search(
@@ -10511,12 +10453,12 @@ class ArbiterExpert:
                             and name_lower != title_clean
                             and not name.isdigit()
                             and not _re_auth.fullmatch(r"[rv][0-9]+", name_lower)
-                            # 🆕 제목 부분 문자열 차단: "빌어먹을" ⊂ "빌어먹을환생"
+                            # 제목 부분 문자열 차단: "빌어먹을" ⊂ "빌어먹을환생"
                             and name_lower not in title_clean
                             and title_clean not in name_lower
-                            # 🆕 제목 개별 단어 차단: "즉사기" == title word
+                            # 제목 개별 단어 차단: "즉사기" == title word
                             and name_lower not in _title_words_lower
-                            # 🆕 노이즈 접두사 차단: "웹소설로", "카카오페이지에서" 등
+                            # 노이즈 접두사 차단: "웹소설로", "카카오페이지에서" 등
                             and not any(name_lower.startswith(nw) for nw in _noise_words)
                             and not name_lower.startswith("http")
                         ):

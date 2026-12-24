@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..domain.confidence import confidence_is
 from ..experts.source_spans import author_text_spans
 
 
@@ -525,7 +526,7 @@ def source_bound_review_section_alias_assertion(
             ]
             if not occurrences or any(not line_start < i < line_end for i, _, _, _ in occurrences):
                 continue
-            # One ambiguous use makes the whole row insufficient evidence.
+            # 용례 하나라도 모호하면 이 행 전체를 근거로 인정하지 않는다.
             accepted = []
             for i, line, start, match in occurrences:
                 clause = line.strip()
@@ -577,7 +578,7 @@ def source_anticipation_probe(
     if (not isinstance(review, dict)
         or review.get('is_specific_work_discussion') is not False
         or discourse.get('primary_domain') != 'novel_literature'
-        or discourse.get('domain_confidence') not in {'high', 'medium'}):
+        or not confidence_is(discourse.get('domain_confidence'), "high", "medium")):
         return None
     direct_title = authored_anticipation_title_span(post)
     if not direct_title and not anticipation_title_surface_present(post):
@@ -732,7 +733,7 @@ def source_anticipation_priority_query(
         values = discourse.get(key)
         if isinstance(values, list):
             terms.extend(value for value in values if isinstance(value, str))
-    # Reuse the original-text eligibility rules without changing expert output.
+    # 전문가 출력을 그대로 두고 원문 적격성 규칙을 재사용한다.
     eligibility_input = dict(discourse, semantic_seed_review_context_terms=terms)
     probe = source_anticipation_probe(post, comments, eligibility_input)
     if not probe:

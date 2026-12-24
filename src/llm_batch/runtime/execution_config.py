@@ -168,6 +168,8 @@ def source_snapshot(entry_point: Path) -> dict:
     entry = entry_point.resolve()
     root = entry.parent
     relative_files = ("expert_main.py", "src/llm_batch/agentic_pipeline.py",
+        "src/llm_batch/grounding/reviewed_work_details.py",
+        "src/llm_batch/domain/confidence.py",
         "src/llm_batch/runtime/expert_cli.py",
         "src/llm_batch/grounding/context_projection_contract.py",
         "src/llm_batch/grounding/source_context_explanation.py",
@@ -209,6 +211,8 @@ def source_snapshot(entry_point: Path) -> dict:
         "src/llm_batch/runtime/community_knowledge.py",
         "src/llm_batch/experts/orchestrator.py",
         "src/llm_batch/experts/decoder.py",
+        "src/llm_batch/experts/deliberation.py",
+        "src/llm_batch/experts/source_spans.py",
         "src/llm_batch/measurement/recovery_provider_contract.py",
         "src/llm_batch/measurement/recovery_input_projection.py",
         "src/llm_batch/measurement/recovery_provider_readback.py",

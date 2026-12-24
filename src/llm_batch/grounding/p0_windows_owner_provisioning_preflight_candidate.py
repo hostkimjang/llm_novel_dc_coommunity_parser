@@ -466,7 +466,7 @@ def _query_service_configuration_buffer(
             "SCM configuration query failed"
         )
     config = pointer.contents
-    # Copy pointer-backed strings before the bounded query buffer leaves scope.
+    # 조회 버퍼가 유효한 동안 포인터가 가리키는 문자열을 복사한다.
     return (
         int(config.dwServiceType),
         int(config.dwStartType),

@@ -43,8 +43,7 @@ JUDGE3905_SHADOW_PATH = "out/judge3905_p0_seed_registry/judge3905_p0_candidate_l
 ROWS_P01_PATH = "rows/full_post_judge_rows_p01.md"
 ROWS_P02_PATH = "rows/full_post_judge_rows_p02.md"
 
-# These literals describe the current evidence bytes. Changing any input is an
-# identity failure, even if a caller coordinates new hashes and self-seals.
+# 이 상수들은 현재 증거 바이트를 기준으로 한다. 해시와 자체 확정값을 함께 바꿔도 입력이 달라지면 동일성 검증에 실패한다.
 LEGACY_ARTIFACT_IDENTITIES = (
     ("RUN_SPEC", LEGACY_RUN_SPEC_PATH, 3249, "148c903cbae7664c79b5aa6cc4f0e7b5b7f20d243be9c050a746a7e5d3f71626"),
     ("COMPARISON", LEGACY_COMPARISON_PATH, 124062, "0dc5719e85e758ea4f3f68e89d44b48248b7117849bc61a45b411aef5220afe9"),

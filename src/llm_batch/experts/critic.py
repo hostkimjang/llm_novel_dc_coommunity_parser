@@ -16,7 +16,7 @@ from .utils import parse_json_with_think_removal, _ts
 
 class CriticExpert:
     """
-    📖 Critic - Literary Critic / Content Analyst
+    Critic - Literary Critic / Content Analyst
     
     Responsibilities:
     - Extract metadata (micro-tags, sentiment)
@@ -27,7 +27,7 @@ class CriticExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Critic"
-        self.emoji = "📖"
+        self.emoji = "CRIT"
     
     def analyze(
         self,
@@ -57,13 +57,13 @@ class CriticExpert:
             print(f"[{_ts()}][{self.emoji}] {self.name} 스킵: verifier_result 없음", file=sys.stderr)
             return self._empty_result()
         
-        # Skip if not relevant
+        # 관련 없는 글은 건너뛴다.
         verification = verifier_result.get("verification_result", {})
         if not verification.get("is_relevant"):
             print(f"[{_ts()}][{self.emoji}] {self.name} 스킵: is_relevant=False", file=sys.stderr)
             return self._empty_result()
         
-        # Build post JSON
+        # 게시글을 JSON으로 구성한다.
         post_json = self._build_post_json(post, comments)
         
         # Verifier 결과 요약 (토큰 압축)
@@ -76,7 +76,7 @@ class CriticExpert:
             for st in ctx.suspected_titles[:3]:
                 # 각 항목이 dict인지 검사
                 if not isinstance(st, dict):
-                    print(f"[{_ts()}][{self.emoji}] ⚠️  suspected_titles 항목이 dict가 아님: {type(st)}, value={st}", file=sys.stderr)
+                    print(f"[{_ts()}][{self.emoji}] [WARN] suspected_titles 항목이 dict가 아님: {type(st)}, value={st}", file=sys.stderr)
                     continue
                     
                 title = st.get('title', 'Unknown')
@@ -130,7 +130,7 @@ class CriticExpert:
                       "- 임의 번호([1], [2] 등) 생성 금지.\n"
                 )
         
-        # Format prompt
+        # 프롬프트 구성
         user_prompt = CRITIC_PROMPT.format(
             verifier_json=json.dumps(verifier_summary, ensure_ascii=False, indent=2),
             post_json=json.dumps(post_json, ensure_ascii=False, indent=2),
@@ -177,7 +177,7 @@ class CriticExpert:
         for st in ctx.suspected_titles:
             # 각 항목이 dict인지 검사
             if not isinstance(st, dict):
-                print(f"[{_ts()}][{self.emoji}] ⚠️  suspected_titles 항목이 dict가 아님 (skip): {type(st)}", file=sys.stderr)
+                print(f"[{_ts()}][{self.emoji}] [WARN] suspected_titles 항목이 dict가 아님 (skip): {type(st)}", file=sys.stderr)
                 continue
                 
             # verified 상태는 유지

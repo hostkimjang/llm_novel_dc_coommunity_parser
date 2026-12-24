@@ -19,7 +19,7 @@ import json
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 
 ANCHOR_SCHEMA = "p0_actual_external_owner_anchor_v1"

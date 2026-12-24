@@ -6,6 +6,8 @@ import json
 import re
 from typing import Mapping
 
+from ..domain.confidence import confidence_at_least
+
 
 def original_title_alias_conflicts(
     post_title: str,
@@ -52,7 +54,7 @@ def image_title_alias_conflict_retry_records(
         item.get("promotion_eligible") is True
         and item.get("title_role") == "work_title"
         and item.get("evidence_type") in {"cover_title", "explicit_text"}
-        and item.get("confidence") in {"High", "Max"}
+        and confidence_at_least(item.get("confidence"), "high")
         and str(item.get("source_url") or "").strip()
     ):
         return []
@@ -104,7 +106,7 @@ def _credible_ocr_title_disagreement(first: object, retry: object) -> bool:
         )
         if not (
             title and title in _ocr_title_key(item.get("ocr_text"))
-            and item.get("confidence") in ("High", "Max")
+            and confidence_at_least(item.get("confidence"), "high")
             and (promoted_title or nonpromoting_cover_transcription)
             and item.get("evidence_type") in ("cover_title", "explicit_text")
             and isinstance(item.get("source_url"), str) and item["source_url"].strip()
@@ -131,7 +133,7 @@ def _credible_ocr_title_reconfirmation(first: object, retry: object) -> bool:
             read.get("promotion_eligible") is True
             and read.get("title_role") == "work_title"
             and read.get("evidence_type") in {"cover_title", "explicit_text"}
-            and read.get("confidence") in {"High", "Max"}
+            and confidence_at_least(read.get("confidence"), "high")
             and title in _ocr_title_key(read.get("ocr_text"))
             for read in (first, retry)
         )
@@ -207,7 +209,7 @@ def unresolved_ocr_alias_conflict_authority_blocked(item: object) -> bool:
         first.get("promotion_eligible") is True
         and first.get("title_role") == "work_title"
         and first.get("evidence_type") in {"cover_title", "explicit_text"}
-        and first.get("confidence") in {"High", "Max"}
+        and confidence_at_least(first.get("confidence"), "high")
         and first_title_key in _ocr_title_key(first.get("ocr_text"))
     )
     if not first_is_promoted_work_title:
@@ -225,7 +227,7 @@ def unresolved_ocr_alias_conflict_authority_blocked(item: object) -> bool:
         retry.get("promotion_eligible") is False
         and retry.get("title_role") == "unknown"
         and retry.get("evidence_type") == "cover_title"
-        and retry.get("confidence") in {"High", "Max"}
+        and confidence_at_least(retry.get("confidence"), "high")
         and retry.get("screen_type") == "work_surface"
         and retry.get("focus_role") == "work_anchor"
         and retry.get("surface_type") in {"quoted_text_screenshot", "novel_cover", "official_detail_page"}
@@ -385,7 +387,7 @@ def merge_image_title_alias_conflict_retry(
         canonical and retry_title == canonical
         and retry.get("source_url") == first.get("source_url")
         and retry.get("block_index") == first.get("block_index")
-        and retry.get("confidence") in {"High", "Max"}
+        and confidence_at_least(retry.get("confidence"), "high")
         and retry.get("promotion_eligible") is True
         and retry.get("title_role") == "work_title"
         and retry.get("evidence_type") in {"cover_title", "explicit_text"}
@@ -474,7 +476,7 @@ def mark_image_ocr_reader_diagnostics(
         protected.extend((match.start(), match.end()) for match in re.finditer(
             _image_ocr_whole_surface_pattern(accepted_title), text, re.IGNORECASE))
     if isinstance(original_text, str):
-        # Actual complete author clauses only; never protect a generated mixed line.
+        # 완전한 작성자 원문 절만 보호한다. 여러 내용을 조합해 만든 문장은 제외한다.
         word = r"0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_"
         for clause in re.findall(r"[^\n.!?。！？;；]+(?:[.!?。！？;；]|$)", original_text):
             clause = clause.strip()

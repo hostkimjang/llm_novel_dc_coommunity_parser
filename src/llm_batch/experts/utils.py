@@ -10,24 +10,24 @@ import os
 import re
 import sys
 import threading
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 # ─── 스레드 안전 타임스탬프 (워커 ID 포함) ───────────────
-_ts_thread_local = threading.local()
+_ts_worker_context = ContextVar("expert_timestamp_worker", default=(None, 1))
 
 def _ts() -> str:
     """병렬 모드에서 워커 ID를 포함하는 타임스탬프"""
-    wid = getattr(_ts_thread_local, 'worker_id', None)
+    wid, parallel = _ts_worker_context.get()
     ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    if wid is not None and getattr(_ts_thread_local, 'parallel', 1) > 1:
+    if wid is not None and parallel > 1:
         return f"{ts}|W{wid}"
     return ts
 
 def set_worker_context(worker_id: int, parallel_count: int = 1) -> None:
     """현재 스레드에 워커 컨텍스트 설정 (파이프라인에서 호출)"""
-    _ts_thread_local.worker_id = worker_id
-    _ts_thread_local.parallel = parallel_count
+    _ts_worker_context.set((worker_id, parallel_count))
 
 
 # 배열 반복 루프 방어: 필드별 최대 허용 길이
@@ -41,7 +41,7 @@ _ARRAY_MAX_LENGTHS: Dict[str, int] = {
     "secondary_domains": 10,
     "key_terms": 15,
     "search_requests": 10,
-    # 🆕 Decoder 배열 제한 (반복 루프 방어)
+    # Decoder 배열 제한 (반복 루프 방어)
     "decoded_terms": 10,
     "candidates": 5,
     "unresolved_terms": 5,
@@ -168,7 +168,7 @@ def _extract_first_complete_json(text: str) -> str | None:
                 remaining = text[i + 1:].lstrip()
                 if remaining.startswith("{"):
                     print(
-                        f"[utils] ⚠️ JSON 반복 출력 감지: 첫 번째 완전 객체 추출 "
+                        f"[utils] [WARN] JSON 반복 출력 감지: 첫 번째 완전 객체 추출 "
                         f"({len(candidate)}자, 잔여 {len(remaining)}자 무시)",
                         file=sys.stderr,
                     )
@@ -276,13 +276,13 @@ def _try_repair_json(broken: str) -> Dict[str, Any]:
     broken, suffix_fixed = _merge_malformed_string_suffixes(broken)
     if suffix_fixed:
         print(
-            f"[utils] ⚠️ 문자열 suffix JSON 보정 적용 ({len(broken)}자)",
+            f"[utils] [WARN] 문자열 suffix JSON 보정 적용 ({len(broken)}자)",
             file=sys.stderr,
         )
     broken, control_fixed = _escape_control_chars_in_json_strings(broken)
     if control_fixed:
         print(
-            f"[utils] ⚠️ JSON 문자열 내부 제어문자 보정 적용 ({len(broken)}자)",
+            f"[utils] [WARN] JSON 문자열 내부 제어문자 보정 적용 ({len(broken)}자)",
             file=sys.stderr,
         )
 
@@ -305,7 +305,7 @@ def _try_repair_json(broken: str) -> Dict[str, Any]:
             result = json.loads(candidate)
             if isinstance(result, dict):
                 print(
-                    f"[utils] ⚠️ 불완전 JSON 복구 성공 (원본 {len(broken)}자 → {trim_pos}자에서 절단)",
+                    f"[utils] [WARN] 불완전 JSON 복구 성공 (원본 {len(broken)}자 → {trim_pos}자에서 절단)",
                     file=sys.stderr,
                 )
                 return result
@@ -346,7 +346,7 @@ def _sanitize_arrays(obj: Any, path: str = "") -> Any:
                         deduped.append(item)
                 if len(deduped) < len(obj):
                     print(
-                        f"[utils] ⚠️ 배열 중복 제거: {path} ({len(obj)}개 → {len(deduped)}개)",
+                        f"[utils] [WARN] 배열 중복 제거: {path} ({len(obj)}개 → {len(deduped)}개)",
                         file=sys.stderr,
                     )
                     obj = deduped
@@ -354,7 +354,7 @@ def _sanitize_arrays(obj: Any, path: str = "") -> Any:
         # (2) 최대 길이를 넘는 부분 잘라내기
         if len(obj) > max_len:
             print(
-                f"[utils] ⚠️ 배열 반복 루프 감지: {path} ({len(obj)}개 → {max_len}개 절삭)",
+                f"[utils] [WARN] 배열 반복 루프 감지: {path} ({len(obj)}개 → {max_len}개 절삭)",
                 file=sys.stderr,
             )
             obj = obj[:max_len]
@@ -404,7 +404,7 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
                 if sanitize_non_ko:
                     result, changed = _sanitize_non_korean_text(result)
                     if changed > 0:
-                        print(f"[utils] ⚠️ 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
+                        print(f"[utils] [WARN] 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
                 return result
         except json.JSONDecodeError:
             repaired_first_obj, fixed = _merge_malformed_string_suffixes(first_obj)
@@ -420,9 +420,9 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
                         if sanitize_non_ko:
                             result, changed = _sanitize_non_korean_text(result)
                             if changed > 0:
-                                print(f"[utils] ⚠️ 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
+                                print(f"[utils] [WARN] 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
                         print(
-                            "[utils] ⚠️ malformed string suffix 보정으로 JSON 파싱 성공",
+                            "[utils] [WARN] malformed string suffix 보정으로 JSON 파싱 성공",
                             file=sys.stderr,
                         )
                         return result
@@ -443,15 +443,15 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
                         if sanitize_non_ko:
                             result, changed = _sanitize_non_korean_text(result)
                             if changed > 0:
-                                print(f"[utils] ⚠️ 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
+                                print(f"[utils] [WARN] 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
                         print(
-                            "[utils] ⚠️ control-char 보정으로 JSON 파싱 성공",
+                            "[utils] [WARN] control-char 보정으로 JSON 파싱 성공",
                             file=sys.stderr,
                         )
                         return result
                 except json.JSONDecodeError:
                     pass
-            # fall through to legacy rfind approach
+            # 기존 rfind 방식으로 계속 탐색한다.
 
     # 3-b. fallback: rfind 기반 추출 (반복 없는 일반 케이스)
     start = text.find("{")
@@ -461,13 +461,13 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
         json_str, suffix_fixed = _merge_malformed_string_suffixes(json_str)
         if suffix_fixed:
             print(
-                "[utils] ⚠️ malformed string suffix 보정 적용 (fallback 경로)",
+                "[utils] [WARN] malformed string suffix 보정 적용 (fallback 경로)",
                 file=sys.stderr,
             )
         json_str, control_fixed = _escape_control_chars_in_json_strings(json_str)
         if control_fixed:
             print(
-                "[utils] ⚠️ JSON 문자열 내부 제어문자 보정 적용 (fallback 경로)",
+                "[utils] [WARN] JSON 문자열 내부 제어문자 보정 적용 (fallback 경로)",
                 file=sys.stderr,
             )
         try:
@@ -487,7 +487,7 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
         if sanitize_non_ko:
             result, changed = _sanitize_non_korean_text(result)
             if changed > 0:
-                print(f"[utils] ⚠️ 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
+                print(f"[utils] [WARN] 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
         
         return result
     
@@ -504,7 +504,7 @@ def parse_json_with_think_removal(text: str) -> Dict[str, Any]:
             if sanitize_non_ko:
                 result, changed = _sanitize_non_korean_text(result)
                 if changed > 0:
-                    print(f"[utils] ⚠️ 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
+                    print(f"[utils] [WARN] 비한국어(중문) 문자열 정리: {changed}건", file=sys.stderr)
             return result
         except (ValueError, json.JSONDecodeError):
             pass
@@ -729,7 +729,7 @@ KNOWN_TITLE_ABBREVIATIONS: Dict[str, str] = {
     "아생갤": "아카데미 생존 갤러리",
     "아카생존": "아카데미 생존 갤러리",
     "아카생갤": "아카데미 생존 갤러리",
-    # === source-native strong aliases ===
+    # 원문에 명시된 강한 약칭 근거
     "댓천마": "댓글창의 천재 마법사",
     "전1시": "전지적 1인칭 시점",
     "탐재": "탐식의 재림",

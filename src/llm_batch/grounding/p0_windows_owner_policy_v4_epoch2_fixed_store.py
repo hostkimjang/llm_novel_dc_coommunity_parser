@@ -1044,8 +1044,7 @@ def _observe_with_held_handles(
                         label=_NAME_BY_ROLE[child_role],
                     )
 
-        # All six file handles are open and every individual/aggregate size is
-        # bounded before this first read.
+        # 처음 읽기 전에 파일 핸들 여섯 개를 모두 열고 개별 크기와 총크기가 한도 안에 있는지 확인한다.
         raws: dict[str, bytes] = {}
         member_evidence: list[dict[str, Any]] = []
         total = 0
@@ -1192,9 +1191,8 @@ def _observe_with_held_handles(
                         f"V4 ancestor reopen mismatch: {index}"
                     )
 
-        # Recheck the child receipt locally without invoking its producer a
-        # second time; the distinct parent module above owns the independent
-        # raw/schema/epoch/scope replay.
+        # 생성기를 다시 호출하지 않고 하위 증빙을 여기서 재검사한다.
+        # 별도 상위 모듈에서 원본, 스키마, 세대, 범위를 독립적으로 다시 확인한다.
         _assert_component_and_dependency_integrity()
         replay_parent = _validate_v4_receipt(first_parent, raws=raws)
         _assert_component_and_dependency_integrity()
@@ -1534,9 +1532,8 @@ _SELF_HELPER_PINS = tuple(
 def observe_fixed_windows_owner_policy_v4_epoch2_store() -> dict[str, Any]:
     """Observe the compiled ProgramData V4 epoch2 layout without caller inputs."""
 
-    # Integrity failure propagates.  Calling any module-global receipt builder
-    # after integrity has failed would let the compromised helper choose the
-    # returned truth table.
+    # 무결성 검증 실패는 그대로 전달한다. 실패한 뒤 모듈 전역의 증빙 생성기를 호출하면
+    # 변조된 함수가 반환할 판정표를 결정할 수 있다.
     _assert_component_and_dependency_integrity()
     if os.name != "nt":
         return _checked_failure_receipt("PLATFORM")

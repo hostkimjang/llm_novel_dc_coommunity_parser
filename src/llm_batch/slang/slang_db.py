@@ -1283,7 +1283,7 @@ class SlangDBManager:
         if not obs_preview:
             obs_preview = "-"
         self.log_fn(
-            "🗂️ Slang DB flush: "
+            "Slang DB flush: "
             f"reason={reason}, buffered_posts={buffered_posts}, buffered_observations={buffered_observations}, "
             f"titles={len(touched_titles)} [{title_preview}], previews=[{obs_preview}], "
             f"written_at={written_at}, path={self.path}"

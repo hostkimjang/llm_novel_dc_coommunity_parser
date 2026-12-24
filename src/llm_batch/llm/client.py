@@ -50,8 +50,8 @@ class RetryAttemptObservation:
     error_type: Optional[str] = None
     error_message: Optional[str] = None
     retry_operation_id: str = ""
-    # Hash-only success evidence.  Raw provider results never cross the
-    # observer boundary; callers that do not need it can ignore this field.
+    # 성공한 응답의 해시만 관측자에게 전달한다. 원본 응답은 전달하지 않으며,
+    # 호출자는 이 필드가 필요할 때만 읽는다.
     result_sha256: Optional[str] = None
 
 
@@ -70,9 +70,8 @@ def _emit_retry_attempt_observation(observation: RetryAttemptObservation) -> Non
     try:
         observer(observation)
     except Exception:
-        # Cost/trace observers must never change retry, fallback, or provider
-        # outcomes.  Deliberately do not log here: an observer can be used in
-        # error paths where another secondary failure would be misleading.
+        # 비용과 호출 이력을 기록하다 실패해도 재시도, 대체 경로, 최종 결과는 그대로 유지한다.
+        # 오류 처리 중에도 호출되므로 원래 오류와 혼동할 수 있는 추가 로그는 남기지 않는다.
         return
 
 
@@ -429,7 +428,7 @@ class _LLMServerSuspendController:
     def _prompt_until_resume(self, *, count: int, threshold: int, error_text: str) -> str:
         ts = time.strftime("%H:%M:%S")
         self._write_notice(
-            f"\n[{ts}][llm-watchdog] ⚠️ HTTP 스트리밍 오류가 발생했습니다. "
+            f"\n[{ts}][llm-watchdog] [WARN] HTTP 스트리밍 오류가 발생했습니다. "
             "LLM 서버 상태를 확인해 주세요. "
             f"(연속 실패 {count}회, 임계값 {threshold}회)"
         )
@@ -475,7 +474,7 @@ def request_llm_server_resume(source: str = "external") -> bool:
 
 def _llm_http_concurrency_limit() -> int:
     """한 프로세스에서 같은 모델 endpoint로 열 수 있는 HTTP 전송 수."""
-    return max(1, min(64, _env_int("LLM_HTTP_CONCURRENCY", 4)))
+    return max(1, min(64, _env_int("LLM_HTTP_CONCURRENCY", 4), _env_int("LLM_HTTP_MAX_CONCURRENCY", 64)))
 
 
 def _llm_endpoint_key(url: str) -> str:
@@ -731,8 +730,32 @@ def retry_with_backoff(
                 print(f"[{ts}][llm-retry] {delay:.1f}초 후 재시도...", file=sys.stderr, flush=True)
             time.sleep(delay)
     
-    # Should not reach here, but for type checker
+    # 실제로 도달하지 않는 경로지만 타입 검사에 필요한 반환값이다.
     raise last_exception  # type: ignore
+
+
+def _product_envelope(raw, *, stream=False):
+    """An ambiguous envelope cannot attest either the choice or its termination."""
+    from llm_batch.hybrid_m3.uev_verifier import _reject_constant, _unique_object
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # SSE 청크 간 ID를 대조하되 이어지는 청크의 ID는 비어 있어도 된다.
+    if not stream and "id" in data and (not isinstance(data["id"], str) or not data["id"].strip()):
+        return None
+    return data
+
+
+def _single_product_choice(choices):
+    """An unindexed singleton is implicitly zero. Never coerce a supplied index."""
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    index = choices[0].get("index", 0)
+    return choices[0] if type(index) is int and index == 0 else None
 
 
 class LLMClient:
@@ -771,15 +794,15 @@ class LLMClient:
             else os.getenv("LLM_STREAM", "0") == "1"
         )
 
-        # Sampling defaults (Z.ai recommended)
+        # 샘플링 기본값(Z.ai 권장)
         self.profile = (profile or os.getenv("LLM_PROFILE", "tool")).lower()
         if self.profile not in ("tool", "general"):
             self.profile = "tool"
 
         default_temp = 0.7 if self.profile == "tool" else 1.0
         default_top_p = 1.0 if self.profile == "tool" else 0.95
-        default_min_p = 0.01  # llama.cpp default 0.05 is often too high
-        default_repeat_penalty = 1.0  # disable
+        default_min_p = 0.01  # llama.cpp 기본값 0.05는 너무 높을 때가 많다.
+        default_repeat_penalty = 1.0  # 사용 안 함
 
         self.temperature = float(os.getenv("LLM_TEMP", str(default_temp))) if temperature is None else float(temperature)
         self.top_p = float(os.getenv("LLM_TOP_P", str(default_top_p))) if top_p is None else float(top_p)
@@ -797,16 +820,49 @@ class LLMClient:
         # 0 또는 음수면 truncate 없이 전체 출력
         self.debug_dump_max_chars = int(os.getenv("LLM_DEBUG_DUMP_MAX_CHARS", "0"))
 
-        # last call meta (for tracing)
-        self.last_usage: Optional[Dict[str, Any]] = None
-        self.last_usage_provenance: Optional[str] = None
-        self.last_model: Optional[str] = None
-        self.last_finish_reason: Optional[str] = None
+        # Jury와 Debate가 같은 클라이언트를 사용하므로 최근 호출 정보는 스레드별로 유지한다.
+        self._call_meta = threading.local()
+        self.last_usage = None
+        self.last_usage_provenance = None
+        self.last_model = None
+        self.last_finish_reason = None
 
         self._local_llm = None
         self._local_lock = threading.Lock()
         self._json_grammar_obj = None
         self._json_object_grammar_obj = None
+
+    @property
+    def last_usage(self) -> Optional[Dict[str, Any]]:
+        return getattr(self._call_meta, "usage", None)
+
+    @last_usage.setter
+    def last_usage(self, usage: Optional[Dict[str, Any]]) -> None:
+        self._call_meta.usage = usage
+
+    @property
+    def last_usage_provenance(self) -> Optional[str]:
+        return getattr(self._call_meta, "usage_provenance", None)
+
+    @last_usage_provenance.setter
+    def last_usage_provenance(self, provenance: Optional[str]) -> None:
+        self._call_meta.usage_provenance = provenance
+
+    @property
+    def last_model(self) -> Optional[str]:
+        return getattr(self._call_meta, "model", None)
+
+    @last_model.setter
+    def last_model(self, model: Optional[str]) -> None:
+        self._call_meta.model = model
+
+    @property
+    def last_finish_reason(self) -> Optional[str]:
+        return getattr(self._call_meta, "finish_reason", None)
+
+    @last_finish_reason.setter
+    def last_finish_reason(self, reason: Optional[str]) -> None:
+        self._call_meta.finish_reason = reason
 
     def _resolve_reason_review_max_tokens(self) -> int:
         try:
@@ -840,7 +896,7 @@ class LLMClient:
         if self.server_type != "vllm":
             return body
 
-        # repeat_penalty → repetition_penalty
+        # repeat_penalty를 repetition_penalty로 변환
         if "repeat_penalty" in body:
             val = body.pop("repeat_penalty")
             body["repetition_penalty"] = val
@@ -1071,7 +1127,7 @@ class LLMClient:
         stream_body = self._replace_lone_surrogates(stream_body)
         _start = _time.time()
         ts = self._timestamp()
-        print(f"[{ts}][llm-stream] ▶ {tag} 토큰 생성 시작...", file=sys.stderr, flush=True)
+        print(f"[{ts}][llm-stream] {tag} 토큰 생성 시작...", file=sys.stderr, flush=True)
         _emit_llm_stream_event("queued", tag)
         
         acc: List[str] = []
@@ -1079,6 +1135,10 @@ class LLMClient:
         last_usage = None
         last_model = None
         last_finish_reason = None
+        product_stream = tag == "verifier_product_alignment"
+        response_id = None
+        indexed = None
+        invalid_choice = False
         all_chunks: List[Dict[str, Any]] = []  # 모든 청크 저장 (디버깅용)
         first_token_at: Optional[float] = None
         last_chunk_at: Optional[float] = None
@@ -1147,7 +1207,7 @@ class LLMClient:
             _usage_drain_last_progress_at = _usage_drain_started_at
             ts_drain = self._timestamp()
             print(
-                f"\n[{ts_drain}][llm-stream] ℹ️ {tag} 의미 출력 고정 후 provider usage drain 시작 "
+                f"\n[{ts_drain}][llm-stream] {tag} 의미 출력 고정 후 provider usage drain 시작 "
                 f"(reason={_usage_drain_reason}, "
                 f"signal_idle_limit={_USAGE_DRAIN_SIGNAL_IDLE_TIMEOUT_S:.2f}s, "
                 f"absolute_limit={_USAGE_DRAIN_MAX_SECONDS:.2f}s)",
@@ -1237,7 +1297,7 @@ class LLMClient:
                 first_token_at = now
                 ts_ttft = self._timestamp()
                 print(
-                    f"[{ts_ttft}][llm-stream] ⏱️ {tag} TTFT={first_token_at - _start:.2f}s "
+                    f"[{ts_ttft}][llm-stream] {tag} TTFT={first_token_at - _start:.2f}s "
                     f"({kind} first signal, events={sse_event_count})",
                     file=sys.stderr,
                     flush=True,
@@ -1301,7 +1361,7 @@ class LLMClient:
             _emit_llm_stream_event("start", tag)
 
         try:
-            # httpx streaming with iter_text() for better SSE handling
+            # SSE 이벤트를 처리할 때 httpx 스트림을 iter_text()로 읽는다.
             _stream_context = _UsageDrainStreamContext(
                 _model_http_stream("POST", url, on_admitted=_stream_admitted,
                                    json=stream_body, timeout=_stream_timeout)
@@ -1344,7 +1404,7 @@ class LLMClient:
                         )
                     ts_abort = self._timestamp()
                     print(
-                        f"\n[{ts_abort}][llm-stream] ℹ️ {tag} provider usage drain "
+                        f"\n[{ts_abort}][llm-stream] {tag} provider usage drain "
                         f"bounded transport cleanup={_usage_drain_cleanup_status}",
                         file=sys.stderr,
                         flush=True,
@@ -1461,7 +1521,7 @@ class LLMClient:
                             try:
                                 ts_reader = self._timestamp()
                                 print(
-                                    f"\n[{ts_reader}][llm-stream] ℹ️ {tag} provider usage "
+                                    f"\n[{ts_reader}][llm-stream] {tag} provider usage "
                                     "drain reader thread 시작 요청",
                                     file=sys.stderr,
                                     flush=True,
@@ -1469,7 +1529,7 @@ class LLMClient:
                                 _usage_drain_thread.start()
                                 ts_reader = self._timestamp()
                                 print(
-                                    f"[{ts_reader}][llm-stream] ℹ️ {tag} provider usage "
+                                    f"[{ts_reader}][llm-stream] {tag} provider usage "
                                     "drain reader thread 시작 완료",
                                     file=sys.stderr,
                                     flush=True,
@@ -1551,7 +1611,7 @@ class LLMClient:
                         if _json_complete_pos >= 0:
                             ts_signal = self._timestamp()
                             print(
-                                f"\n[{ts_signal}][llm-stream] ⚠️ {tag} JSON 완성 후 의미 토큰 공백 "
+                                f"\n[{ts_signal}][llm-stream] [WARN] {tag} JSON 완성 후 의미 토큰 공백 "
                                 f"{_signal_gap:.2f}s 감지, 완성 JSON 보존 후 조기 종료 "
                                 f"(limit={_STREAM_SIGNAL_IDLE_TIMEOUT_S:.2f}s, "
                                 f"events={sse_event_count}, content_chunks={content_chunk_count}, "
@@ -1574,7 +1634,7 @@ class LLMClient:
                         if _gap >= _STREAM_GAP_WARN_S:
                             ts_gap = self._timestamp()
                             print(
-                                f"[{ts_gap}][llm-stream] ⏳ {tag} 청크 공백 {_gap:.2f}s 후 수신 재개 "
+                                f"[{ts_gap}][llm-stream] {tag} 청크 공백 {_gap:.2f}s 후 수신 재개 "
                                 f"(events={sse_event_count}, content_chunks={content_chunk_count}, "
                                 f"reasoning_chunks={reasoning_chunk_count}, pieces={token_count})",
                                 file=sys.stderr,
@@ -1630,7 +1690,19 @@ class LLMClient:
                             if not data_str:
                                 continue
                             try:
-                                chunk = _json.loads(data_str)
+                                if product_stream:
+                                    chunk = _product_envelope(data_str, stream=True)
+                                    if chunk is None:
+                                        invalid_choice = True
+                                        continue
+                                    chunk_id = chunk.get("id", "")
+                                    if (not isinstance(chunk_id, str)
+                                            or (chunk_id and response_id and chunk_id != response_id)):
+                                        invalid_choice = True
+                                        continue
+                                    response_id = chunk_id or response_id
+                                else:
+                                    chunk = _json.loads(data_str)
                                 if not _usage_drain_active:
                                     all_chunks.append(chunk)  # 의미 처리 청크만 저장
                                 if (
@@ -1654,6 +1726,14 @@ class LLMClient:
                                 # hardcap은 출력을 고정하는 기존 계약을 유지하고, 반복 감지 early-stop의
                                 # drain만 tail의 non-null 값을 보존한다.
                                 choices = chunk.get("choices", [])
+                                if product_stream and choices != []:
+                                    choice = _single_product_choice(choices)
+                                    # 사용량은 끝까지 읽되, 응답이 섞였거나 스트림이 닫힌 뒤의 stop은 인정하지 않는다.
+                                    if (choice is None or last_finish_reason is not None
+                                            or (indexed is not None and indexed != ("index" in choice))):
+                                        invalid_choice = True
+                                        continue
+                                    indexed = "index" in choice
                                 if choices and (
                                     not _usage_drain_active
                                     or _usage_drain_capture_finish_reason
@@ -1666,7 +1746,7 @@ class LLMClient:
                                         _usage_drain_complete = True
                                         ts_drain = self._timestamp()
                                         print(
-                                            f"\n[{ts_drain}][llm-stream] ✅ {tag} provider usage drain 완료 "
+                                            f"\n[{ts_drain}][llm-stream] [OK] {tag} provider usage drain 완료 "
                                             f"(reason={_usage_drain_reason})",
                                             file=sys.stderr,
                                             flush=True,
@@ -1741,7 +1821,7 @@ class LLMClient:
                                                     _acc_len_now = sum(len(s) for s in acc)
                                                     ts = self._timestamp()
                                                     print(
-                                                        f"\n[{ts}][llm-stream] ⚠️ JSON 객체 반복 감지 "
+                                                        f"\n[{ts}][llm-stream] [WARN] JSON 객체 반복 감지 "
                                                         f"(첫 객체 {_json_complete_pos}자에서 완료, "
                                                         f"총 {_acc_len_now}자), 조기 종료",
                                                         file=sys.stderr, flush=True,
@@ -1762,7 +1842,7 @@ class LLMClient:
                                                     _json_complete_piece_count = token_count
                                                     ts_json = self._timestamp()
                                                     print(
-                                                        f"\n[{ts_json}][llm-stream] ✅ {tag} 첫 JSON 완성 "
+                                                        f"\n[{ts_json}][llm-stream] [OK] {tag} 첫 JSON 완성 "
                                                         f"(elapsed={_json_complete_at - _start:.2f}s, "
                                                         f"events={_json_complete_event_count}, pieces={_json_complete_piece_count}, "
                                                         f"chars={_json_complete_pos:,})",
@@ -1793,7 +1873,7 @@ class LLMClient:
                                                 if _abort_reason:
                                                     ts_abort = self._timestamp()
                                                     print(
-                                                        f"\n[{ts_abort}][llm-stream] ⚠️ {tag} JSON 후속 생성 차단 "
+                                                        f"\n[{ts_abort}][llm-stream] [WARN] {tag} JSON 후속 생성 차단 "
                                                         f"({_abort_reason})",
                                                         file=sys.stderr,
                                                         flush=True,
@@ -1811,7 +1891,7 @@ class LLMClient:
                                                     else 0.0
                                                 )
                                                 print(
-                                                    f"\n[{ts_post_json}][llm-stream] ⚠️ {tag} JSON 완성 후 추가 생성 시작 "
+                                                    f"\n[{ts_post_json}][llm-stream] [WARN] {tag} JSON 완성 후 추가 생성 시작 "
                                                     f"(since_complete={_since_complete:.2f}s, "
                                                     f"post_json_pieces={_post_json_piece_count}, "
                                                     f"post_json_chars={_post_json_char_count})",
@@ -1826,7 +1906,7 @@ class LLMClient:
                                         _acc_len = sum(len(s) for s in acc)
                                         if _acc_len > _ACC_HARD_CAP:
                                             ts = self._timestamp()
-                                            print(f"\n[{ts}][llm-stream] ⚠️ 누적 출력 하드캡 초과 ({_acc_len:,}자 > {_ACC_HARD_CAP:,}), 조기 종료", file=sys.stderr, flush=True)
+                                            print(f"\n[{ts}][llm-stream] [WARN] 누적 출력 하드캡 초과 ({_acc_len:,}자 > {_ACC_HARD_CAP:,}), 조기 종료", file=sys.stderr, flush=True)
                                             _begin_usage_drain(
                                                 "ACC_HARD_CAP",
                                                 enabled=_hard_cap_usage_drain_enabled,
@@ -1876,7 +1956,7 @@ class LLMClient:
                                                     if _cnt >= _threshold:
                                                         ts = self._timestamp()
                                                         _show = _candidate[:30].replace('\n', '\\n')
-                                                        print(f"\n[{ts}][llm-stream] ⚠️ 텍스트 반복 감지 ('{_show}' x{_cnt}, 패턴{_plen}자), 조기 종료", file=sys.stderr, flush=True)
+                                                        print(f"\n[{ts}][llm-stream] [WARN] 텍스트 반복 감지 ('{_show}' x{_cnt}, 패턴{_plen}자), 조기 종료", file=sys.stderr, flush=True)
                                                         _found_loop = True
                                                         break
                                                 if _found_loop:
@@ -1887,6 +1967,8 @@ class LLMClient:
                                                     )
                                                     break
                             except _json.JSONDecodeError:
+                                if product_stream:
+                                    invalid_choice = True
                                 continue
         except Exception as e:
             ts = self._timestamp()
@@ -1921,7 +2003,7 @@ class LLMClient:
         
         _elapsed = _time.time() - _start
         ts = self._timestamp()
-        print(f"\n[{ts}][llm-stream] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+        print(f"\n[{ts}][llm-stream] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
         if last_finish_reason:
             print(
                 f"[{ts}][llm-stream] finish_reason={last_finish_reason}",
@@ -1948,13 +2030,13 @@ class LLMClient:
                 else None
             )
             _json_summary = (
-                f"[{ts}][llm-stream] 📌 {tag} JSON 이후 추가 생성 요약 "
+                f"[{ts}][llm-stream] {tag} JSON 이후 추가 생성 요약 "
                 f"(post_json_pieces={_post_json_piece_count}, post_json_chars={_post_json_char_count}, "
                 f"json_complete_chars={_json_complete_pos:,}, total_chars={len(_raw):,}, "
                 f"json_complete_elapsed={_json_complete_elapsed:.2f}s)"
                 if _json_complete_elapsed is not None
                 else
-                f"[{ts}][llm-stream] 📌 {tag} JSON 이후 추가 생성 요약 "
+                f"[{ts}][llm-stream] {tag} JSON 이후 추가 생성 요약 "
                 f"(post_json_pieces={_post_json_piece_count}, post_json_chars={_post_json_char_count}, "
                 f"json_complete_chars={_json_complete_pos:,}, total_chars={len(_raw):,})"
             )
@@ -1965,7 +2047,7 @@ class LLMClient:
             )
             if _post_json_tail_final:
                 print(
-                    f"[{ts}][llm-stream] 📌 {tag} post-JSON tail: {_post_json_tail_final[:400]}",
+                    f"[{ts}][llm-stream] {tag} post-JSON tail: {_post_json_tail_final[:400]}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -2016,7 +2098,7 @@ class LLMClient:
             "PROVIDER_REPORTED" if last_usage else "ESTIMATED"
         )
         self.last_model = last_model
-        self.last_finish_reason = last_finish_reason
+        self.last_finish_reason = None if invalid_choice else last_finish_reason
         if last_usage and not reasoning_chunk_count:
             _learn_llm_tokens_per_char(int(completion_tokens or 0), sum(len(s) for s in acc))
         _emit_llm_stream_event(
@@ -2069,6 +2151,10 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         quiet: bool = False,
         temperature: Optional[float] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        seed: Optional[int] = None,
+        enable_thinking: Optional[bool] = None,
+        thinking_token_budget: Optional[int] = None,
     ) -> str:
         """
         Expert 시스템을 위한 범용 스트리밍 채팅 호출 (HTTP 및 Local 백엔드 모두 지원).
@@ -2079,12 +2165,59 @@ class LLMClient:
             use_grammar: JSON object grammar 강제 여부
             max_tokens: 최대 토큰 수 (None이면 self.max_tokens 사용)
             temperature: 전문가별 temperature (None이면 LLM_TEMP_{TAG} → self.temperature 순 적용)
+            response_format: 명시적 JSON Schema 등 response_format 오버라이드 (None이면 기본 동작 유지)
+            seed: 결정적 생성용 seed 오버라이드 (None이면 생략)
+            enable_thinking: 호출 단위 thinking 오버라이드 (None이면 self.enable_thinking 사용)
             
         Returns:
             LLM 응답 텍스트 (JSON 문자열)
         """
+        self.last_usage = self.last_usage_provenance = self.last_finish_reason = None
+        schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+        name = schema.get("name") if isinstance(schema, dict) else None
+        product = name == "m3_product_alignment"
+        if product != (tag == "verifier_product_alignment"):
+            raise ValueError("PRODUCT_TAG_SCHEMA")
+        if product or name in ("m3_hybrid_t1_assessment", "m3_unified_evidence_v2_1"):
+            if use_grammar is not True or type(temperature) not in (int, float) or temperature != 0:
+                raise ValueError("UNBOUND_GENERATION")
+            if product:
+                if (enable_thinking is not True or type(thinking_token_budget) is not int
+                        or thinking_token_budget != 1280 or type(max_tokens) is not int or max_tokens != 1536):
+                    raise ValueError("UNBOUND_GENERATION")
+                encoded = json.dumps(response_format, ensure_ascii=False, sort_keys=True,
+                                     allow_nan=False, separators=(",", ":")).encode("utf-8")
+                if hashlib.sha256(encoded).hexdigest() not in {
+                    "3bb82b1d6cbfc0fdfc97558e14bd3070517044708666bd585fe457c685e5ee3c",
+                    "c06a3be745a08e4c22eb275f4b2bd86c85b4b556a4744a5831baf2cf3ae870bc",
+                }:
+                    raise ValueError("PRODUCT_SCHEMA_DRIFT")
+            elif enable_thinking is not False or thinking_token_budget is not None:
+                raise ValueError("UNBOUND_GENERATION")
+
+        def failed(exc):
+            if product and getattr(getattr(exc, "response", None), "status_code", None) in (400, 422):
+                raise exc
+            return "{}"
+
+        def content_of(data):
+            try:
+                if product:
+                    choice = _single_product_choice(data["choices"])
+                    if choice is None:
+                        return "{}"
+                    self.last_finish_reason = choice.get("finish_reason")
+                    if self.last_finish_reason != "stop":
+                        return "{}"
+                else:
+                    choice = data["choices"][0]
+                return choice["message"]["content"]
+            except (KeyError, IndexError):
+                return "{}"
+
         # 전문가별 temperature 해석
         resolved_temp = self._resolve_expert_temperature(tag, temperature)
+        resolved_thinking = self.enable_thinking if enable_thinking is None else bool(enable_thinking)
         messages = self._replace_lone_surrogates(messages)
         
         # Local 백엔드 처리
@@ -2093,6 +2226,11 @@ class LLMClient:
         
         # HTTP 백엔드 처리
         url = f"{self.endpoint.rstrip('/')}/v1/chat/completions"
+        resolved_response_format = (
+            response_format
+            if response_format is not None
+            else ({"type": "json_object"} if (use_grammar and not resolved_thinking) else None)
+        )
         body = {
             "model": self.model,
             "messages": messages,
@@ -2103,10 +2241,12 @@ class LLMClient:
             "max_tokens": max_tokens if max_tokens is not None else self.max_tokens,
             # JSON output 강제 - thinking 활성화 시 response_format 사용 안 함 (충돌)
             # thinking이 활성화되면 <think>블록 + JSON을 출력하므로 후처리 필요
-            "response_format": {"type": "json_object"} if (use_grammar and not self.enable_thinking) else None,
+            "response_format": resolved_response_format,
+            "seed": seed,
             # thinking 활성화 설정
-            "enable_thinking": self.enable_thinking,
-            "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
+            "enable_thinking": resolved_thinking,
+            "chat_template_kwargs": {"enable_thinking": resolved_thinking},
+            "thinking_token_budget": thinking_token_budget,
         }
         if self.server_type == "vllm":
             body["stream_options"] = {"include_usage": True}
@@ -2142,13 +2282,13 @@ class LLMClient:
         context_limit = max(4096, context_limit)
         if estimated_tokens > context_limit:
             print(
-                f"[{ts}][llm-warn] ⚠️  컨텍스트 초과 가능: {estimated_tokens:,} > {context_limit:,} 토큰",
+                f"[{ts}][llm-warn] [WARN] 컨텍스트 초과 가능: {estimated_tokens:,} > {context_limit:,} 토큰",
                 file=sys.stderr,
                 flush=True,
             )
         elif estimated_tokens >= int(context_limit * 0.9):
             print(
-                f"[{ts}][llm-warn] ⚠️  컨텍스트 임박: {estimated_tokens:,}/{context_limit:,} 토큰",
+                f"[{ts}][llm-warn] [WARN] 컨텍스트 임박: {estimated_tokens:,}/{context_limit:,} 토큰",
                 file=sys.stderr,
                 flush=True,
             )
@@ -2164,7 +2304,9 @@ class LLMClient:
                 print(f"[{ts}][llm] nonstream fallback 시작...", file=sys.stderr, flush=True)
                 response = _model_http_post(url, json=self._replace_lone_surrogates(body), timeout=self.timeout_s)
                 response.raise_for_status()
-                data = response.json()
+                data = _product_envelope(response.content) if product else response.json()
+                if product and data is None:
+                    return "{}"
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
                 print(f"[{ts}][llm] nonstream fallback 종료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
@@ -2187,13 +2329,11 @@ class LLMClient:
                 )
                 self.last_model = data.get("model") if isinstance(data, dict) else None
                 self._print_usage_details(tag, {"usage": self.last_usage}, _elapsed)
-                try:
-                    return data["choices"][0]["message"]["content"]
-                except (KeyError, IndexError):
-                    return "{}"
+                return content_of(data)
 
             def _do_stream():
-                return self._http_stream_completion(url, body, tag, messages, quiet=quiet, json_mode=use_grammar)
+                content = self._http_stream_completion(url, body, tag, messages, quiet=quiet, json_mode=use_grammar)
+                return "{}" if product and self.last_finish_reason != "stop" else content
 
             try:
                 return retry_with_backoff(
@@ -2201,7 +2341,7 @@ class LLMClient:
                     max_retries=self.max_retries,
                     base_delay=self.retry_base_delay,
                     exceptions=(httpx.HTTPError, httpx.TimeoutException, ConnectionError, OSError),
-                    on_failure=lambda e: "{}",  # 최종 실패시 빈 JSON 반환
+                    on_failure=failed,  # 최종 실패시 빈 JSON 반환
                 )
             except Exception as e:
                 if self._is_socket_transport_error(e):
@@ -2216,7 +2356,7 @@ class LLMClient:
                         max_retries=self.max_retries,
                         base_delay=self.retry_base_delay,
                         exceptions=(httpx.HTTPError, httpx.TimeoutException, ConnectionError, OSError),
-                        on_failure=lambda e: "{}",
+                        on_failure=failed,
                     )
                 raise
         # socket/stream 장애 시 비스트리밍 폴백용 임시 함수
@@ -2231,7 +2371,7 @@ class LLMClient:
                 max_retries=self.max_retries,
                 base_delay=self.retry_base_delay,
                 exceptions=(httpx.HTTPError, httpx.TimeoutException, ConnectionError, OSError),
-                on_failure=lambda e: "{}",  # 최종 실패시 빈 JSON 반환
+                on_failure=failed,  # 최종 실패시 빈 JSON 반환
             )
         
         # 비스트리밍 모드 (재시도 로직 포함)
@@ -2239,15 +2379,17 @@ class LLMClient:
             import time as _time
             _start = _time.time()
             ts = self._timestamp()
-            print(f"[{ts}][llm] ▶ {tag} 요청 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm] {tag} 요청 시작...", file=sys.stderr, flush=True)
             
             response = _model_http_post(url, json=self._replace_lone_surrogates(body), timeout=self.timeout_s)
             response.raise_for_status()
-            data = response.json()
+            data = _product_envelope(response.content) if product else response.json()
+            if product and data is None:
+                return "{}"
             
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             
             # usage 정규화 및 저장
             usage = data.get("usage") if isinstance(data, dict) else None
@@ -2271,18 +2413,14 @@ class LLMClient:
             self.last_model = data.get("model") if isinstance(data, dict) else None
             self._print_usage_details(tag, {"usage": self.last_usage}, _elapsed)
             
-            try:
-                content = data["choices"][0]["message"]["content"]
-                return content
-            except (KeyError, IndexError):
-                return "{}"
+            return content_of(data)
         
         return retry_with_backoff(
             _do_non_stream,
             max_retries=self.max_retries,
             base_delay=self.retry_base_delay,
             exceptions=(httpx.HTTPError, httpx.TimeoutException, ConnectionError, OSError),
-            on_failure=lambda e: "{}",  # 최종 실패시 빈 JSON 반환
+            on_failure=failed,  # 최종 실패시 빈 JSON 반환
         )
     
     def _stream_chat_local(
@@ -2318,7 +2456,7 @@ class LLMClient:
         
         # 스트리밍 모드
         if self.stream:
-            print(f"[{ts}][llm-stream] ▶ {tag} 토큰 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] {tag} 토큰 생성 시작...", file=sys.stderr, flush=True)
             
             chunks = llm.create_chat_completion(
                 messages=messages,
@@ -2402,7 +2540,7 @@ class LLMClient:
                                 _acc_len_now = sum(len(s) for s in acc)
                                 ts = self._timestamp()
                                 print(
-                                    f"\n[{ts}][llm-stream] ⚠️ JSON 객체 반복 감지 "
+                                    f"\n[{ts}][llm-stream] [WARN] JSON 객체 반복 감지 "
                                     f"(첫 객체 {_json_complete_pos}자에서 완료, "
                                     f"총 {_acc_len_now}자), 조기 종료",
                                     file=sys.stderr, flush=True,
@@ -2439,7 +2577,7 @@ class LLMClient:
                             if _abort_reason:
                                 ts_abort = self._timestamp()
                                 print(
-                                    f"\n[{ts_abort}][llm-stream] ⚠️ {tag} JSON 후속 생성 차단 "
+                                    f"\n[{ts_abort}][llm-stream] [WARN] {tag} JSON 후속 생성 차단 "
                                     f"({_abort_reason})",
                                     file=sys.stderr,
                                     flush=True,
@@ -2453,7 +2591,7 @@ class LLMClient:
                                 else 0.0
                             )
                             print(
-                                f"\n[{ts_post_json}][llm-stream] ⚠️ {tag} JSON 완성 후 추가 생성 시작 "
+                                f"\n[{ts_post_json}][llm-stream] [WARN] {tag} JSON 완성 후 추가 생성 시작 "
                                 f"(since_complete={_since_complete:.2f}s, "
                                 f"post_json_pieces={_post_json_piece_count}, "
                                 f"post_json_chars={_post_json_char_count})",
@@ -2468,7 +2606,7 @@ class LLMClient:
                     _acc_len = sum(len(s) for s in acc)
                     if _acc_len > _ACC_HARD_CAP:
                         ts = self._timestamp()
-                        print(f"\n[{ts}][llm-stream] ⚠️ 누적 출력 하드캡 초과 ({_acc_len:,}자 > {_ACC_HARD_CAP:,}), 조기 종료", file=sys.stderr, flush=True)
+                        print(f"\n[{ts}][llm-stream] [WARN] 누적 출력 하드캡 초과 ({_acc_len:,}자 > {_ACC_HARD_CAP:,}), 조기 종료", file=sys.stderr, flush=True)
                         _loop_detected = True
                         break
                     
@@ -2512,7 +2650,7 @@ class LLMClient:
                                 if _cnt >= _threshold:
                                     ts = self._timestamp()
                                     _show = _candidate[:30].replace('\n', '\\n')
-                                    print(f"\n[{ts}][llm-stream] ⚠️ 텍스트 반복 감지 ('{_show}' x{_cnt}, 패턴{_plen}자), 조기 종료", file=sys.stderr, flush=True)
+                                    print(f"\n[{ts}][llm-stream] [WARN] 텍스트 반복 감지 ('{_show}' x{_cnt}, 패턴{_plen}자), 조기 종료", file=sys.stderr, flush=True)
                                     _found_loop = True
                                     break
                             if _found_loop:
@@ -2521,7 +2659,7 @@ class LLMClient:
             
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"\n[{ts}][llm-stream] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"\n[{ts}][llm-stream] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             if last_finish_reason:
                 print(
                     f"[{ts}][llm-stream] finish_reason={last_finish_reason}",
@@ -2590,7 +2728,7 @@ class LLMClient:
             return "".join(acc)
         
         # 비스트리밍 모드
-        print(f"[{ts}][llm] ▶ {tag} 요청 시작...", file=sys.stderr, flush=True)
+        print(f"[{ts}][llm] {tag} 요청 시작...", file=sys.stderr, flush=True)
         
         data = llm.create_chat_completion(
             messages=messages,
@@ -2604,7 +2742,7 @@ class LLMClient:
         
         _elapsed = _time.time() - _start
         ts = self._timestamp()
-        print(f"[{ts}][llm] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+        print(f"[{ts}][llm] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
         
         self.last_usage = data.get("usage") if isinstance(data, dict) else None
         self.last_model = data.get("model") if isinstance(data, dict) else None
@@ -2772,7 +2910,7 @@ class LLMClient:
                             add_generation_prompt=True,
                             stop_token_ids=[eos_id_int] if eos_id_int is not None else None,
                         )
-                        self._local_llm = None  # ensure not set early
+                        self._local_llm = None  # 초기화가 끝날 때까지 로컬 모델을 등록하지 않는다.
                         chat_handler = lcf.chat_formatter_to_chat_completion_handler(formatter)
                         chosen_chat_format = None
                         if os.getenv("LLM_PRINT_SYSTEM_INFO", "0") == "1":
@@ -2850,7 +2988,7 @@ class LLMClient:
         except Exception:
             return None
 
-        # Generic JSON grammar (array root) for llama.cpp GBNF
+        # llama.cpp GBNF용 JSON 문법(최상위 배열)
         grammar = r"""
 root ::= ws array ws
 array ::= "[" ws (value (ws "," ws value)*)? ws "]"
@@ -2976,7 +3114,7 @@ ws ::= [ \t\n\r]*
         if self.backend == "local":
             llm = self._get_local_llm()
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ▶ {tag} 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] {tag} 생성 시작...", file=sys.stderr, flush=True)
 
             if self.think_stream and self.stream:
                 chunks = llm.create_chat_completion(
@@ -3006,7 +3144,7 @@ ws ::= [ \t\n\r]*
 
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
-                print(f"\n[{ts}][llm-stream] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+                print(f"\n[{ts}][llm-stream] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
                 if self.print_timings and isinstance(last_chunk, dict):
                     self._print_usage_details(tag, last_chunk, _elapsed)
                 parsed = self._parse_json_object_best_effort("".join(acc))
@@ -3023,7 +3161,7 @@ ws ::= [ \t\n\r]*
             )
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ■ {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] {tag} 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             self._print_usage_details(tag, data, _elapsed)
             try:
                 self.last_usage = data.get("usage") if isinstance(data, dict) else None
@@ -3253,7 +3391,7 @@ ws ::= [ \t\n\r]*
         if self.backend == "local":
             llm = self._get_local_llm()
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ▶ plan_search 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] plan_search 생성 시작...", file=sys.stderr, flush=True)
             
             # think_stream 모드면 스트리밍으로 reasoning 출력
             if self.think_stream and self.stream:
@@ -3284,7 +3422,7 @@ ws ::= [ \t\n\r]*
                 
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
-                print(f"\n[{ts}][llm-stream] ■ plan_search 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+                print(f"\n[{ts}][llm-stream] plan_search 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
                 
                 # usage 정보 출력
                 usage = last_chunk.get("usage") if last_chunk and isinstance(last_chunk, dict) else None
@@ -3325,7 +3463,7 @@ ws ::= [ \t\n\r]*
             )
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ■ plan_search 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] plan_search 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             self._print_usage_details("plan_search", data, _elapsed)
             try:
                 self.last_usage = data.get("usage") if isinstance(data, dict) else None
@@ -3341,7 +3479,7 @@ ws ::= [ \t\n\r]*
             except Exception:
                 return {"need_search": False, "queries": [], "why": "파싱 실패"}
 
-        # http backend: best-effort (server may or may not support response_format)
+        # HTTP 서버에 따라 response_format을 지원하지 않을 수 있다.
         url = f"{self.endpoint.rstrip('/')}/v1/chat/completions"
         body = {
             "model": self.model,
@@ -3471,7 +3609,7 @@ ws ::= [ \t\n\r]*
         if self.backend == "local":
             llm = self._get_local_llm()
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ▶ hypothesis 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] hypothesis 생성 시작...", file=sys.stderr, flush=True)
             
             if self.think_stream and self.stream:
                 chunks = llm.create_chat_completion(
@@ -3499,7 +3637,7 @@ ws ::= [ \t\n\r]*
                 
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
-                print(f"\n[{ts}][llm-stream] ■ hypothesis 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+                print(f"\n[{ts}][llm-stream] hypothesis 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
                 
                 content = "".join(acc)
                 parsed = _parse_json_object(content)
@@ -3517,7 +3655,7 @@ ws ::= [ \t\n\r]*
             )
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ■ hypothesis 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] hypothesis 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             self._print_usage_details("hypothesis", data, _elapsed)
             try:
                 content = data["choices"][0]["message"]["content"]
@@ -3526,7 +3664,7 @@ ws ::= [ \t\n\r]*
             except Exception:
                 return default_response
 
-        # HTTP backend
+        # HTTP 방식
         url = f"{self.endpoint.rstrip('/')}/v1/chat/completions"
         body = {
             "model": self.model,
@@ -3631,7 +3769,7 @@ ws ::= [ \t\n\r]*
         if self.backend == "local":
             llm = self._get_local_llm()
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ▶ reason_review 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] reason_review 생성 시작...", file=sys.stderr, flush=True)
 
             if self.think_stream and self.stream:
                 chunks = llm.create_chat_completion(
@@ -3661,7 +3799,7 @@ ws ::= [ \t\n\r]*
 
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
-                print(f"\n[{ts}][llm-stream] ■ reason_review 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+                print(f"\n[{ts}][llm-stream] reason_review 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
 
                 usage = last_chunk.get("usage") if last_chunk and isinstance(last_chunk, dict) else None
                 if self.print_timings:
@@ -3702,7 +3840,7 @@ ws ::= [ \t\n\r]*
             )
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ■ reason_review 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] reason_review 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             self._print_usage_details("reason_review", data, _elapsed)
             try:
                 content = data["choices"][0]["message"]["content"]
@@ -3711,7 +3849,7 @@ ws ::= [ \t\n\r]*
             except Exception:
                 return default_response
 
-        # HTTP backend
+        # HTTP 방식
         url = f"{self.endpoint.rstrip('/')}/v1/chat/completions"
         body = {
             "model": self.model,
@@ -3784,7 +3922,7 @@ ws ::= [ \t\n\r]*
         if self.backend == "local":
             llm = self._get_local_llm()
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ▶ analyze 생성 시작...", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] analyze 생성 시작...", file=sys.stderr, flush=True)
             
             # think_stream 모드면 스트리밍으로 reasoning 출력
             if self.think_stream and self.stream:
@@ -3815,7 +3953,7 @@ ws ::= [ \t\n\r]*
                 
                 _elapsed = _time.time() - _start
                 ts = self._timestamp()
-                print(f"\n[{ts}][llm-stream] ■ analyze 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+                print(f"\n[{ts}][llm-stream] analyze 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
                 
                 # usage 정보 출력
                 usage = last_chunk.get("usage") if last_chunk and isinstance(last_chunk, dict) else None
@@ -3889,7 +4027,7 @@ ws ::= [ \t\n\r]*
             )
             _elapsed = _time.time() - _start
             ts = self._timestamp()
-            print(f"[{ts}][llm-stream] ■ analyze 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"[{ts}][llm-stream] analyze 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
             self._print_usage_details("analyze", data, _elapsed)
             try:
                 self.last_usage = data.get("usage") if isinstance(data, dict) else None
@@ -4087,7 +4225,7 @@ ws ::= [ \t\n\r]*
         token_count = 0
         last_chunk = None  # 마지막 청크에서 usage 정보 추출용
         ts = self._timestamp()
-        print(f"[{ts}][llm-stream] ▶ enrich 토큰 생성 시작...", file=sys.stderr, flush=True)
+        print(f"[{ts}][llm-stream] enrich 토큰 생성 시작...", file=sys.stderr, flush=True)
         for chunk in chunks:
             last_chunk = chunk  # 마지막 청크 저장
             try:
@@ -4105,7 +4243,7 @@ ws ::= [ \t\n\r]*
         # stderr 줄 정리 및 토큰 사용량 표시
         ts = self._timestamp()
         if acc:
-            print(f"\n[{ts}][llm-stream] ■ enrich 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
+            print(f"\n[{ts}][llm-stream] enrich 완료 ({_elapsed:.2f}s)", file=sys.stderr, flush=True)
 
         # 스트리밍 마지막 청크에서 usage 정보 추출 시도
         usage = None

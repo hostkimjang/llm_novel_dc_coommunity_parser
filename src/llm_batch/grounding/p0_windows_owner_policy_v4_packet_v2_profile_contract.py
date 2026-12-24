@@ -35,8 +35,8 @@ from llm_batch.grounding import (
 from llm_batch.grounding import p0_windows_owner_policy_contract as owner_policy
 
 
-# Capture the full V3 structural replay functions before any caller-controlled
-# test/runtime mutation.  Their module globals are independently pinned below.
+# 테스트나 실행 중 호출자가 변경하기 전에 V3 구조 재검증 함수를 모두 확보한다.
+# 각 함수의 모듈 전역값은 아래에서 별도로 고정한다.
 _OWNER_POLICY_PARENT_VALIDATOR = (
     owner_policy.validate_presented_windows_owner_policy_contract
 )
@@ -1752,8 +1752,8 @@ COMPONENT_MANIFEST = {
     "external_authority": False,
 }
 COMPONENT_MANIFEST_SHA256 = canonical_sha256(COMPONENT_MANIFEST)
-# Replaced after every intentional manifest change.  Runtime recomputation must
-# match both this literal and the public manifest SHA at entry and exit.
+# 명세를 의도적으로 변경할 때마다 갱신한다. 진입과 종료 시 다시 계산한 값이
+# 이 상수 및 공개 명세의 SHA와 모두 일치해야 한다.
 EXPECTED_COMPONENT_MANIFEST_SHA256 = (
     "9224e3c69c2748a882b81d5ccd29d02f3a9ad689e29a20ea6de6f100edbb9fc7"
 )

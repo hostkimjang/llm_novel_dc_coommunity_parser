@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any, Mapping
+from typing import Any
 
 
 RESULT_SCHEMA = "p0_raw_capture_neutral_observation_result_v1"

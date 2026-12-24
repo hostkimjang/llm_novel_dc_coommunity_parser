@@ -5,7 +5,6 @@ import hashlib
 import json
 import re
 import uuid
-from pathlib import Path
 
 from ..grounding.candidate_reranker_capture import (
     SCOPE, MAX_CAPTURE_BYTES, MAX_CAPTURE_V2_BYTES, SCHEMA_V2 as CAPTURE_V2,

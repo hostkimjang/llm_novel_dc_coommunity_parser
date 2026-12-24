@@ -14,12 +14,12 @@ import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable, Tuple
 from urllib.parse import urlparse
+from ..domain import confidence as confidence_labels
 from ..domain.rules import (
     GENRE_ARCHETYPE_TERMS,
     NOVEL_SITES,
@@ -29,6 +29,7 @@ from ..domain.rules import (
     surface_expression_reread_notes,
     is_novel_domain,
     is_non_novel_domain,
+    strip_tracking_query,
 )
 from .decoder import (
     KNOWN_ABBREVIATIONS,
@@ -39,7 +40,11 @@ from .decoder import (
 from .utils import _ts, set_worker_context, get_kiwi, KNOWN_TITLE_ABBREVIATIONS
 from .source_spans import author_text_spans, has_direct_author_recommendation_request, direct_author_recommendation_request_spans
 from ..search.content_trim import smart_trim_content, smart_trim_contents_parallel
+from ..search.failure_cause import FAILURE_CAUSE_LIMIT_PER_POST, describe_failed_search
 from ..grounding.candidate_audit import TITLE_LED_WORK_CONSUMPTION_RE
+from ..grounding.claim_scope_contract import ClaimScopeSource
+from ..grounding.context_projection_contract import _author_clauses
+from ..grounding.reviewed_work_details import ReviewedWorkDetail
 from ..grounding.image_title_conflict import (
     unresolved_ocr_alias_conflict_authority_blocked, image_ocr_diagnostic_title_surfaces,
     image_ocr_source_title_visible,
@@ -162,8 +167,8 @@ def _verified_munpia_original_detail(
         return False
     official_title = str(structured.get("title") or "").strip()
     official_author = str(structured.get("author") or "").strip()
-    # Munpia's own detail parser can preserve this fixed site branding in the
-    # page title. Strip only that exact suffix before exact card comparison.
+    # 문피아 상세 페이지에서 읽은 제목 끝에 사이트명이 남을 수 있다.
+    # 카드와 정확히 대조하기 전에 해당 접미사만 제거한다.
     if official_title.endswith(" - 문피아 웹소설"):
         official_title = official_title[:-len(" - 문피아 웹소설")].strip()
     return bool(
@@ -337,24 +342,24 @@ class ConversationContext:
     )
 
     # 단계 1: DiscourseAnalyzer 결과 저장 (도메인 교차 검증용)
-    primary_domain: Optional[str] = None  # "novel_work", "real_world", "meta", etc.
-    discourse_intent: Optional[str] = None  # "discussion", "recommendation", "meme", etc.
+    primary_domain: Optional[str] = None  # "novel_work", "real_world", "meta" 등
+    discourse_intent: Optional[str] = None  # "discussion", "recommendation", "meme" 등
 
-    # ⚡ Discourse Override: non-novel 도메인(high) 경고
-    discourse_warning: Optional[str] = None  # e.g. "memes_humor(high)"
+    # Discourse Override: non-novel 도메인(high) 경고
+    discourse_warning: Optional[str] = None  # 예시 "memes_humor(high)"
 
-    # ⚡ Phase31: Gatekeeper 원본 noise 판정 보존 (noise override 시 소멸 방지)
+    # Phase31: Gatekeeper 원본 noise 판정 보존 (noise override 시 소멸 방지)
     # orchestrator가 noise를 취소해도, 원래 Gatekeeper가 noise라고 판단한 사실과
     # 그 추론을 후속 전문가(EvidenceScorer, Debate/Skeptic)에 전달
     original_gatekeeper_noise: bool = False
     original_gatekeeper_noise_reason: Optional[str] = None
-    noise_override_reason: Optional[str] = None  # e.g. "discourse_novel_literature"
+    noise_override_reason: Optional[str] = None  # 예시 "discourse_novel_literature"
 
-    # ⚡ 연상기호 판정: is_association_not_discussion + title_body_consistency=false
+    # 연상기호 판정: is_association_not_discussion + title_body_consistency=false
     is_association_post: bool = False
 
-    # 단계 2: 전문가별 신뢰도 추적 (Arbiter 가중 평가용)
-    expert_confidence: Dict[str, float] = field(default_factory=dict)  # {"gatekeeper": 0.6, "verifier": 0.95}
+    # 단계 2: 전문가가 스스로 매긴 confidence 라벨. Arbiter 프롬프트에 라벨 그대로 보여 준다.
+    expert_confidence: Dict[str, str] = field(default_factory=dict)  # {"gatekeeper": "medium", "verifier": "max"}
 
     # 단계 4: 불확실성 요인 축적 (카운터 및 low-confidence 판정용)
     uncertainty_sources: List[str] = field(default_factory=list)
@@ -443,7 +448,7 @@ class ConversationContext:
                 (plan.occurrence for plan in plans if plan.producer == normalized),
                 default=0,
             )
-            # Reserve before I/O so concurrent fetches cannot claim the same plan.
+            # 동시에 여러 요청이 같은 계획을 차지하지 않도록 입출력 전에 예약한다.
             occurrence = max(
                 recorded_max,
                 self._candidate_producer_reserved_occurrences.get(normalized, 0),
@@ -718,6 +723,18 @@ class ConversationContext:
                     p_stat["zero"] = int(p_stat.get("zero", 0) or 0) + 1
                 else:
                     p_stat["nonzero"] = int(p_stat.get("nonzero", 0) or 0) + 1
+        try:
+            # 실패·저하로 끝난 검색은 글별 search_health에서 원인을 볼 수 있게 짧게 남긴다.
+            failure = describe_failed_search(producer_query, purpose, producer_meta)
+            if failure:
+                causes = stats.get("failure_causes")
+                if not isinstance(causes, list):
+                    causes = []
+                    stats["failure_causes"] = causes
+                if len(causes) < FAILURE_CAUSE_LIMIT_PER_POST:
+                    causes.append(failure)
+        except Exception:
+            pass
         if producer_query not in (None, "") and producer_plan_fingerprint:
             try:
                 self.record_candidate_producer_outcome(
@@ -848,7 +865,7 @@ class ConversationContext:
             # 첫 가설 설정
             self.active_hypothesis = new_hyp
             self.hypothesis_history.append(new_hyp)
-            print(f"[{_ts()}][🎯] 🧪 가설 v{new_hyp['version']} 수립: '{title}' (conf={confidence})", file=sys.stderr)
+            print(f"[{_ts()}][ORCH] 가설 v{new_hyp['version']} 수립: '{title}' (conf={confidence})", file=sys.stderr)
             return True
 
         old_title = self.active_hypothesis["title"]
@@ -862,7 +879,7 @@ class ConversationContext:
 
             # 이전 후보의 증거를 새 후보에 재사용하지 않도록 분리
             print(
-                f"[{_ts()}][🎯] ⚠️ 가설 충돌: v{old_version} '{old_title}' → v{new_hyp['version']} '{title}'"
+                f"[{_ts()}][ORCH] [WARN] 가설 충돌: v{old_version} '{old_title}' → v{new_hyp['version']} '{title}'"
                 f" (이전 증거 격리, 새 증거로 재시작)",
                 file=sys.stderr,
             )
@@ -920,7 +937,7 @@ class ConversationContext:
         if not url:
             return ""
         try:
-            from urllib.parse import urlparse, parse_qs, urlencode
+            from urllib.parse import urlparse, parse_qs
             parsed = urlparse(url)
             host = (parsed.hostname or "").lower()
             path = parsed.path.rstrip("/")
@@ -1038,7 +1055,7 @@ class ConversationContext:
         if not hasattr(self, '_logged_self_ref_filter'):
             from datetime import datetime
             ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            print(f"[{ts}][🎯] 📋 자기참조 필터: post_id='{current_post_id}'", file=sys.stderr)
+            print(f"[{ts}][ORCH] 자기참조 필터: post_id='{current_post_id}'", file=sys.stderr)
             self._logged_self_ref_filter = True
 
         # 중복 제거하며 추가
@@ -1061,9 +1078,14 @@ class ConversationContext:
 
         for result in new_results:
             url = str(result.get("url", ""))
-            # This source can establish only a separately verified, private
-            # alias candidate. Its search snippet must not enter model-facing
-            # evidence rows as an official work title.
+            # 추적용 쿼리(노벨피아 ?sid= 등)는 중복 판정·근거·공식 URL로 이어지기 전에 지운다.
+            # 다른 단계가 같은 dict 객체를 들고 있으므로(filtered preview 회수 등) 새 dict로 바꾸지 않는다.
+            clean_url = strip_tracking_query(url)
+            if clean_url != url:
+                result["url"] = clean_url
+                url = clean_url
+            # 이 출처는 별도 검증을 거친 내부 약칭 후보에만 쓴다.
+            # 검색 요약을 공식 작품명으로 간주해 모델에 전달하지 않는다.
             if _munpia_url(url, fanart=True) == url:
                 private_rows = getattr(self, "_candidate_only_fanart_search_rows", None)
                 if private_rows is None:
@@ -1099,7 +1121,7 @@ class ConversationContext:
 
             if is_self_ref:
                 skipped_self_ref += 1
-                # print(f"[{self._ts()}][🎯]   ⚠️ 자기참조 스킵: {url[:80]}...", file=sys.stderr)
+                # print(f"[{self._ts()}][ORCH] 자기참조 스킵: {url[:80]}...", file=sys.stderr)
                 continue  # 자기 참조 스킵
 
             result_role = diagnostic_role(result)
@@ -1152,11 +1174,11 @@ class ConversationContext:
         if skipped_self_ref > 0:
             from datetime import datetime
             ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            print(f"[{ts}][ℹ️] self-reference filtered: {skipped_self_ref}", file=sys.stderr)
+            print(f"[{ts}][INFO] self-reference filtered: {skipped_self_ref}", file=sys.stderr)
         if skipped_duplicate > 0:
             from datetime import datetime
             ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            print(f"[{ts}][ℹ️] duplicate filtered: {skipped_duplicate}", file=sys.stderr)
+            print(f"[{ts}][INFO] duplicate filtered: {skipped_duplicate}", file=sys.stderr)
 
         return added_count
 
@@ -1206,7 +1228,7 @@ class ConversationContext:
         for _, eid, sr in items[: max(1, int(max_items or 30))]:
             title = str(sr.get("title") or "").replace("\n", " ").strip()
             url = str(sr.get("url") or "").strip()
-            # 🆕 파생작/2차창작 어노테이션
+            # 파생작/2차창작 어노테이션
             if sr.get("_is_derivative"):
                 _d_of = sr.get("_derivative_of", "")
                 title += f" (⚠️ 이 작품은 '{_d_of}'의 2차창작/팬픽이며 원작 제목이 아닙니다)"
@@ -1343,7 +1365,7 @@ class ConversationContext:
         from datetime import datetime as _dt
         _ts = _dt.now().strftime("%H:%M:%S.%f")[:-3]
         _pretty = _json.dumps(output, ensure_ascii=False, indent=2)
-        print(f"\n[{_ts}][📊 {expert.value}] 결과 JSON:\n{_pretty}\n", file=_sys.stderr, flush=True)
+        print(f"\n[{_ts}][{expert.value}] 결과 JSON:\n{_pretty}\n", file=_sys.stderr, flush=True)
 
 
 class Orchestrator:
@@ -1383,9 +1405,9 @@ class Orchestrator:
         self.worker_id = worker_id
         self.parallel_count = parallel_count
         self.name = "Orchestrator"
-        self.emoji = "🎯"
+        self.emoji = "ORCH"
         self._active_ctx: Optional[ConversationContext] = None
-        self.batch_context = batch_context  # BatchContextMemory instance
+        self.batch_context = batch_context  # BatchContextMemory 인스턴스
         try:
             self.fetch_concurrency = max(
                 1,
@@ -1428,6 +1450,25 @@ class Orchestrator:
             _emit_monitor(event_type, data, post_id=post_id)
         else:
             sink(event_type, dict(data or {}), post_id=post_id)
+
+    def _emit_worker_activity(self, post_id, activity, state):
+        worker_id = getattr(self, "worker_id", None)
+        if worker_id is None or post_id is None:
+            return
+        try:
+            self._emit_monitor(
+                "worker_activity",
+                {
+                    "post_id": post_id,
+                    "worker_id": worker_id,
+                    "activity": activity,
+                    "state": state,
+                    "at_epoch": time.time(),
+                },
+                post_id=post_id,
+            )
+        except Exception:
+            pass
 
     def recheck_context(self, ctx, rules_config, *, control):
         """명시 소유 ctx를 직렬 재검토한다. 일반 process/검색 루프에 재진입하지 않는다."""
@@ -1551,8 +1592,7 @@ class Orchestrator:
             fetch_meta[url] = dict(meta) if isinstance(meta, dict) else {}
             setattr(ctx, "_source_bound_direct_fetch_meta", fetch_meta)
         if ctx is not None and isinstance(result, dict):
-            # Bind transport metadata to this exact response object. A later
-            # cache replay must not inherit an earlier fresh operation's meta.
+            # 전송 정보는 이 응답 객체에만 연결한다. 캐시를 재사용할 때 이전 요청의 전송 정보를 물려주지 않는다.
             bounded_meta = {
                 key: meta.get(key) for key in _MUNPIA_PRIVATE_FETCH_META_KEYS
             } if isinstance(meta, dict) else {}
@@ -1570,8 +1610,7 @@ class Orchestrator:
             ctx is not None and isinstance(result, dict)
             and (_munpia_url(url, fanart=True) == url or _munpia_url(url, fanart=False) == url)
         ):
-            # This result-identity side channel is private to the current context.
-            # Cache replay of the same object overwrites a prior fresh receipt.
+            # 결과 객체별 정보는 현재 맥락에서만 유지한다. 같은 객체를 캐시에서 다시 읽으면 기존 요청 기록을 덮어쓴다.
             bounded_meta = {
                 key: meta.get(key) for key in _MUNPIA_PRIVATE_FETCH_META_KEYS
             } if isinstance(meta, dict) else {}
@@ -1643,6 +1682,26 @@ class Orchestrator:
             entry["source_post_id"] = meta.get("post_id")
         return entry
 
+    @staticmethod
+    def _model_facing_fetch_result(url: str, result: Dict[str, Any]) -> Dict[str, Any]:
+        """fetch 응답을 주 경로(Phase32)와 같은 모델용 정보로 바꾼 복사본을 돌려준다.
+
+        문피아 상세의 저자 근거(author_byline)는 source_text에 페이지 HTML 전체를 담는다. 주 경로는
+        qualify_munpia_fetch로 이번 소비용 복사본의 저자 근거를 다시 확인하고, model_facing_author_metadata로
+        요약해 ctx.fetched_page_info에 넣는다. AdaptiveChain 계열 fetch(adaptive_chain_fetch)와 source-bound 직접 상세
+        확인(_resolve_source_bound_direct_details)도 같은 두 단계를 거친다.
+        원본 응답(캐시 객체)은 바꾸지 않는다. text·final_url·전송 메타처럼 다른 판정이 읽는 최상위 값은 그대로 둔다.
+        저자 선택에 쓰는 관찰 기록(_munpia_author_byline_observations)은 지금처럼 주 경로 fetch만 남긴다.
+        """
+        from ..grounding.munpia_author_byline import model_facing_author_metadata, qualify_munpia_fetch
+
+        qualified = qualify_munpia_fetch(url, result)
+        entry = dict(qualified)
+        structured = qualified.get("structured_info")
+        if isinstance(structured, dict):
+            entry["structured_info"] = model_facing_author_metadata(structured)
+        return entry
+
     def _fetch_urls_ordered(
         self,
         fetch_fn: Callable[[str], Optional[Dict[str, Any]]],
@@ -1675,7 +1734,7 @@ class Orchestrator:
             return ordered_results
 
         print(
-            f"[{_ts()}] {self.emoji} 🌐 {phase_label} URL 페치 병렬 실행: "
+            f"[{_ts()}] {self.emoji} {phase_label} URL 페치 병렬 실행: "
             f"{len(urls)}건 (concurrency={max_workers})",
             file=sys.stderr,
         )
@@ -1848,7 +1907,7 @@ class Orchestrator:
                 limited = (official_detail or trimmed)[:2]
             if len(limited) < len(trimmed):
                 print(
-                    f"[{_ts()}] {self.emoji} ✂️ core_fast_resolve fetch trim: "
+                    f"[{_ts()}] {self.emoji} core_fast_resolve fetch trim: "
                     f"{len(trimmed)}→{len(limited)} "
                     f"(stop_reason={ctx.search_stop_reason}, "
                     f"official_detail={len(official_detail)}, direct_detail={len(direct_detail)})",
@@ -1907,7 +1966,7 @@ class Orchestrator:
             ):
                 return True
 
-        # 1) Strong explicit clue from Gatekeeper
+        # 1) Gatekeeper가 찾은 명확한 단서
         if gk_clues.get("has_url_in_comments"):
             return True
         if gk_clues.get("has_episode_reference"):
@@ -1916,7 +1975,7 @@ class Orchestrator:
         if isinstance(episode_info, dict) and episode_info.get("episode_number"):
             return True
 
-        # 2) Direct novel-platform URL in comments
+        # 2) 댓글에 직접 기재된 소설 플랫폼 URL
         for comment in (ctx.comments or []):
             if not isinstance(comment, str):
                 continue
@@ -1924,7 +1983,7 @@ class Orchestrator:
             if any(site in c_low for site in OFFICIAL_PLATFORMS):
                 return True
 
-        # 3) Known abbreviation in title + additional in-post anchor.
+        # 3) 제목에 등록 약칭이 있고 글 안에 추가 단서가 있는 경우
         #    KNOWN_ABBREVIATIONS 단독 매칭은 느슨하므로, 추가 앵커(캐릭터/스포일러 문맥)가 있어야 strong.
         post_title = (ctx.post_data or {}).get("title", "")
         post_title_norm = self._normalize_hint_text(post_title)
@@ -2013,7 +2072,7 @@ class Orchestrator:
                 if kt_norm in post_body_norm and kt_norm in comments_norm:
                     return True
 
-        # 4) Official/platform title hints tied to current post text
+        # 4) 현재 게시글과 연결되는 공식 제목이나 플랫폼 제목 단서
         snippet_hints = getattr(ctx, "snippet_hints", None) or {}
         title_hints = snippet_hints.get("title_hints") or []
         official_sources = {"url_fetch_platform", "platform_title", "author_bridge"}
@@ -2522,10 +2581,7 @@ class Orchestrator:
             title_confidence = _text(novel_identity.get("confidence")).lower()
         if not title_confidence:
             title_confidence = _text(vf_result.get("confidence") or verifier_out.get("final_confidence")).lower()
-        confidence_rank = {"none": 0, "low": 1, "medium": 2, "high": 3, "max": 4}.get(
-            title_confidence,
-            0,
-        )
+        confidence_rank = confidence_labels.confidence_rank(title_confidence)
         relation_reason = _text(
             relation.get("reason")
             or vf_result.get("relation_hold_reason")
@@ -3065,7 +3121,7 @@ class Orchestrator:
                 existing_queries.add(q_key)
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🖼️ 잘린 작품상세 제목 검색 보강: "
+                f"[{_ts()}] {self.emoji} 잘린 작품상세 제목 검색 보강: "
                 f"{[req['query'] for req in injected[:4]]}",
                 file=sys.stderr,
             )
@@ -3144,8 +3200,7 @@ class Orchestrator:
                 continue
             authority_blocked = unresolved_ocr_alias_conflict_authority_blocked(item)
             if authority_blocked:
-                # The retained transcription is diagnostic. It must not lead
-                # search even when both reads repeated the same title.
+                # 두 번 모두 같은 제목을 읽었어도 진단용 판독문을 검색어로 쓰지 않는다.
                 return None
             screen_type = str(item.get("screen_type") or "").strip().lower()
             surface_type = str(item.get("surface_type") or "").strip().lower()
@@ -3214,7 +3269,7 @@ class Orchestrator:
         typed_queries = [str(req.get("query") or "").strip() for req in typed_requests]
         if before_queries != typed_queries:
             print(
-                f"[{_ts()}] {self.emoji} 🖼️ typed OCR 작품명 초기 검색 고정"
+                f"[{_ts()}] {self.emoji} typed OCR 작품명 초기 검색 고정"
                 f"({phase}): {len(before_queries)}→{len(typed_queries)}, "
                 f"queries={typed_queries}",
                 file=sys.stderr,
@@ -3381,7 +3436,7 @@ class Orchestrator:
                 existing_queries.add(q_key)
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🖼️ OCR 작품 단서 검색 보강: "
+                f"[{_ts()}] {self.emoji} OCR 작품 단서 검색 보강: "
                 f"{[req['query'] for req in injected[:4]]}",
                 file=sys.stderr,
             )
@@ -3544,7 +3599,7 @@ class Orchestrator:
                 existing_queries.add(q_key)
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 직접 별칭+인물 검색 보강: "
+                f"[{_ts()}] {self.emoji} 직접 별칭+인물 검색 보강: "
                 f"{[req['query'] for req in injected[:4]]}",
                 file=sys.stderr,
             )
@@ -4210,9 +4265,8 @@ class Orchestrator:
             seen.add(norm)
             out.append(cleaned)
 
-        # When normalized_title has already compacted spaces, recover packet-local
-        # compact terms from Discourse surfaces instead of searching the whole
-        # sentence-like title.
+        # normalized_title에 공백이 없으면 문장처럼 긴 제목 전체를 검색하지 않는다.
+        # Discourse가 찾은 표현에서 이번 입력에 해당하는 짧은 용어를 복원한다.
         for surface in discourse_surfaces:
             _maybe_add_probe(surface)
             if len(out) >= limit:
@@ -4414,6 +4468,96 @@ class Orchestrator:
             ):
                 return True
         return model_work_signal
+
+    def _body_led_work_question_search_anchor(
+        self, ctx: ConversationContext, reviewed_work: Optional[ReviewedWorkDetail] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Return a literal body target and title audience term for search ordering only."""
+        post = ctx.post_data or {}
+        title = str(post.get("title") or "").strip()
+        title = re.sub(r"^(?:\[(?:중요|질문|긴급)\]|(?:중요|질문|긴급)\s*[):：])\s*", "", title)
+        address = re.fullmatch(
+            r"([가-힣A-Za-z0-9]{1,12}들아|여러분|님들|형들|갤럼들)"
+            r"(?:[\s,]+(?:급함|급해|급하다|질문|질문있음|잠깐|도와줘|제발))*[\s!?！？,.]*",
+            title,
+        )
+        if self._has_source_bound_author_recommendation_request(ctx):
+            return None
+        discourse_output = ctx.get_expert_output(ExpertType.DISCOURSE) or {}
+        discourse = discourse_output.get("discourse_analysis") or {}
+        if not address:
+            return self._body_reading_search_anchor(post, title, discourse)
+        review = discourse.get("semantic_seed_review") or {}
+        reviewed_surface = (
+            self._normalize_kor_token(reviewed_work.surface)
+            if reviewed_work is not None and reviewed_work.surface_in_body else ""
+        )
+        work_terms = set()
+        if discourse.get("target_kind") == "work" and review.get("is_specific_work_discussion") is True:
+            work_terms.update(
+                self._normalize_kor_token(term)
+                for term in [*(discourse.get("domain_evidence") or []), *(discourse.get("title_novel_terms") or [])]
+            )
+        question = re.compile(
+            r"(?P<term>[가-힣A-Za-z0-9]+(?:[ \t]+[가-힣A-Za-z0-9]+){0,3})\s+"
+            r"(?:볼\s*만(?:함|한가(?:요)?|해(?:요)?|할까)|읽을\s*만(?:함|한가(?:요)?|해(?:요)?|할까)|"
+            r"재밌(?:음|냐|나요)|재미있(?:음|나|나요)|어떰|어때(?:요)?)[!?！？.\s]*"
+        )
+        terms = set()
+        for span in author_text_spans(post):
+            if span["source"] != "author_body":
+                continue
+            for line in span["text"].splitlines():
+                match = question.fullmatch(line.strip())
+                if not match:
+                    continue
+                term = " ".join(match["term"].split())
+                norm = self._normalize_kor_token(term)
+                if (
+                    not 3 <= len(norm) <= 28
+                    or (
+                        norm not in work_terms and norm != reviewed_surface
+                        and self._is_low_specificity_search_seed(term)
+                    )
+                    or self._is_generic_topic_gap_term(term)
+                    or re.search(r"(?:^|\s)(?:뭐|뭐가|둘|중|어느|어떤|비슷한|같은|각각|작품|소설)(?:\s|$)", term)
+                    or re.search(r"(?:[가-힣](?:이랑|랑|하고))\s+", term)
+                ):
+                    return None
+                terms.add(term)
+        if len(terms) != 1:
+            return None
+        return terms.pop(), address[1]
+
+    def _body_reading_search_anchor(
+        self, post: Dict[str, Any], title: str, discourse: Dict[str, Any],
+    ) -> Optional[Tuple[str, str]]:
+        """Prefer the author's reading target when the title addresses other readers."""
+        address = re.match(
+            r"^([가-힣A-Za-z]{2,12}들)\s+(?:댓글|덧글|반응)\s*(?:때문|대문|땜|보고)", title,
+        )
+        if (
+            not address or discourse.get("primary_domain") != "novel_literature"
+            or discourse.get("intent") != "express_opinion"
+            or discourse.get("target_kind") not in {"work", "unknown"}
+            or discourse.get("is_association_not_discussion") is not False
+        ):
+            return None
+        body = "\n".join(span["text"] for span in author_text_spans(post) if span["source"] == "author_body")
+        first = re.match(r"\s*([가-힣A-Za-z0-9]{3,16})[ \t]+\S", body)
+        if not first or not re.search(r"(?:보는|읽는)\s*중|(?:읽고|보고)\s*있|읽다가|정주행|완독", body):
+            return None
+        if re.search(r"비교|동시에|(?:같은|비슷한)\s*(?:작품|소설)|(?:작품|소설)\s*추천", body):
+            return None
+        surface = first[1]
+        norm = self._normalize_kor_token(surface)
+        evidence = {self._normalize_kor_token(term) for term in discourse.get("domain_evidence") or []}
+        if (
+            norm not in evidence or norm in self._normalize_kor_token(title)
+            or self._is_generic_topic_gap_term(surface) or self._is_low_specificity_search_seed(surface)
+        ):
+            return None
+        return surface, address[1]
 
     def _collect_title_led_work_consumption_probe_terms(
         self,
@@ -4646,7 +4790,7 @@ class Orchestrator:
                 existing_queries.add(q_key)
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 제목선두 평가 공식상세 검색 보존({phase or 'search'}): "
+                f"[{_ts()}] {self.emoji} 제목선두 평가 공식상세 검색 보존({phase or 'search'}): "
                 f"terms={terms[:2]}, added={len(injected)}",
                 file=sys.stderr,
             )
@@ -4711,7 +4855,7 @@ class Orchestrator:
             normalized_count += 1
         if normalized_count:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 제목선두 평가 platform probe purpose 정규화"
+                f"[{_ts()}] {self.emoji} 제목선두 평가 platform probe purpose 정규화"
                 f"({phase or 'search'}): normalized={normalized_count}",
                 file=sys.stderr,
             )
@@ -4899,7 +5043,7 @@ class Orchestrator:
                 existing_queries.add(q_key)
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 Discourse 보존 제목선두 alias 검색 보강({phase}): "
+                f"[{_ts()}] {self.emoji} Discourse 보존 제목선두 alias 검색 보강({phase}): "
                 f"added={len(injected)}, queries={[item.get('query') for item in injected[:4]]}",
                 file=sys.stderr,
             )
@@ -4932,6 +5076,86 @@ class Orchestrator:
                 )
             )
         )
+
+    def _glued_work_alias_search_probe(self, ctx: ConversationContext) -> Optional[Dict[str, Any]]:
+        """Recover one source search when Discourse kept an alias from a glued title token."""
+        discourse_out = ctx.get_expert_output(ExpertType.DISCOURSE) or {}
+        discourse = discourse_out.get("discourse_analysis") if isinstance(discourse_out, dict) else None
+        if not isinstance(discourse, dict):
+            return None
+        review = discourse.get("semantic_seed_review")
+        if (
+            not isinstance(review, dict)
+            or review.get("is_specific_work_discussion") is not False
+            or review.get("recommended_target_kind") not in ("work", "character")
+            or discourse.get("primary_domain") != "novel_literature"
+            or not confidence_labels.confidence_is(discourse.get("domain_confidence"), "high", "max")
+            or discourse.get("intent") != "express_opinion"
+            or discourse.get("speech_act") != "opinion"
+            or discourse.get("is_coherent") is not True
+            or discourse.get("title_body_consistency") is not True
+            or discourse.get("is_association_not_discussion") is not False
+        ):
+            return None
+
+        post = ctx.post_data or {}
+        title = str(post.get("title") or "").strip()
+        lead = re.match(r"^([가-힣]{6,16})\s+\S", title)
+        if (
+            not lead
+            or lead[1] not in (discourse.get("semantic_seed_review_context_terms") or [])
+            or self._has_source_bound_author_recommendation_request(ctx)
+        ):
+            return None
+        evidence = [
+            item.strip()
+            for item in (discourse.get("domain_evidence") or [])
+            if isinstance(item, str) and len(item.strip()) >= 4
+        ]
+        if not any(
+            cue in span["text"] and cue not in title
+            for span in author_text_spans(post) if span["source"] == "author_body"
+            for cue in evidence
+        ):
+            return None
+
+        reasoning = str(discourse.get("reasoning") or "")
+        aliases: set[Tuple[str, str]] = set()
+        for suggestion in (discourse.get("search_suggestions") or []):
+            if not isinstance(suggestion, dict):
+                continue
+            query = str(suggestion.get("query") or "").strip()
+            match = re.fullmatch(r"([가-힣]{4,12})\s+(?:웹소설|소설)", query)
+            if not match or not lead[1].startswith(match[1]):
+                continue
+            alias = match[1]
+            suffix = lead[1][len(alias):]
+            if not re.fullmatch(r"[가-힣]{2,4}", suffix):
+                continue
+            # 접미사가 다른 작품명이나 일반 태그일 수 있다. 원래 Discourse 분석에서 이 토큰을 캐릭터와 연결했는지 확인한다.
+            character_role = r"(?:등장인물|인물|캐릭터)"
+            named_suffix = rf"[\"'‘“]?(?<!\w){re.escape(suffix)}[\"'’”]?"
+            if not re.search(
+                rf"{named_suffix}\s*(?:이라는|라는|은|는|이|가)?\s*{character_role}"
+                rf"|{character_role}\s+{named_suffix}(?!\w)",
+                reasoning,
+            ):
+                continue
+            titles = {
+                self._normalize_kor_token(mapping[alias])
+                for mapping in (KNOWN_ABBREVIATIONS, KNOWN_TITLE_ABBREVIATIONS)
+                if alias in mapping and mapping[alias]
+            }
+            if (
+                len(titles) == 1
+                and not self._is_low_specificity_search_seed(alias)
+                and not self._is_low_specificity_search_seed(suffix)
+            ):
+                aliases.add((alias, suffix))
+        if len(aliases) != 1:
+            return None
+        alias, suffix = aliases.pop()
+        return {"query": f"{alias} {suffix}", "purpose": "title_anchor_official_probe", "priority": 0}
 
     def _has_contextual_exact_title_official_detail_gap_probe(
         self,
@@ -5491,7 +5715,7 @@ class Orchestrator:
             gatekeeper_result["search_requests"] = []
             gatekeeper_result["post_type"] = "community_banter"
             print(
-                f"[{_ts()}] {self.emoji} ⚡ Gatekeeper weak-single-token guard: "
+                f"[{_ts()}] {self.emoji} Gatekeeper weak-single-token guard: "
                 f"titles={(entities.get('possible_titles') or [])[:4]} chars={possible_characters[:4]} "
                 f"-> noise/community_banter",
                 file=sys.stderr,
@@ -5512,7 +5736,7 @@ class Orchestrator:
             gatekeeper_result["search_requests"] = []
             gatekeeper_result["post_type"] = "community_banter"
             print(
-                f"[{_ts()}] {self.emoji} ⚡ Gatekeeper continuation-fragment guard: "
+                f"[{_ts()}] {self.emoji} Gatekeeper continuation-fragment guard: "
                 f"titles={(entities.get('possible_titles') or [])[:4]} chars={possible_characters[:4]} "
                 f"-> noise/community_banter",
                 file=sys.stderr,
@@ -5533,7 +5757,7 @@ class Orchestrator:
             gatekeeper_result["search_requests"] = []
             gatekeeper_result["post_type"] = "community_banter"
             print(
-                f"[{_ts()}] {self.emoji} ⚡ Gatekeeper surface-only guard: "
+                f"[{_ts()}] {self.emoji} Gatekeeper surface-only guard: "
                 f"titles={(entities.get('possible_titles') or [])[:4]} -> noise/community_banter",
                 file=sys.stderr,
             )
@@ -5612,7 +5836,7 @@ class Orchestrator:
         if gatekeeper_result.get("post_type") not in {"community_banter", "noise"}:
             gatekeeper_result["post_type"] = "community_banter"
         print(
-            f"[{_ts()}] {self.emoji} ⚡ Gatekeeper low-specific guard: "
+            f"[{_ts()}] {self.emoji} Gatekeeper low-specific guard: "
             f"titles={possible_titles[:4]} -> noise/community_banter",
             file=sys.stderr,
         )
@@ -6527,7 +6751,7 @@ class Orchestrator:
         ):
             reasons.append(f"primary_domain={primary_domain}")
 
-        # Extra media-signal check on raw text
+        # 원문에서 매체 단서 추가 확인
         post_title = (ctx.post_data or {}).get("title", "")
         post_texts: List[str] = [post_title]
         for block in (ctx.post_data or {}).get("content_blocks", []):
@@ -7042,6 +7266,7 @@ class Orchestrator:
             ctx,
             gatekeeper_result=gatekeeper_result,
         )
+        glued_alias_probe = self._glued_work_alias_search_probe(ctx)
         direct_worklike_alias_norms = self._collect_direct_worklike_alias_probe_norms(
             ctx,
             gatekeeper_result=gatekeeper_result,
@@ -7485,6 +7710,13 @@ class Orchestrator:
             purpose = str(req.get("purpose") or "").strip().lower().split(":", 1)[0]
             query_text = str(req.get("query") or "")
             if (
+                glued_alias_probe
+                and query_text == glued_alias_probe["query"]
+                and purpose == glued_alias_probe["purpose"]
+            ):
+                kept.append(req)
+                continue
+            if (
                 purpose == "image_ocr_diagnostic_probe"
                 and req.get("_ocr_diagnostic_only") is True
                 and (
@@ -7492,8 +7724,8 @@ class Orchestrator:
                     or self._is_typed_unpromoted_image_diagnostic_query(ctx, query_text)
                 )
             ):
-                # Retain one source-bound OCR lookup after an image-only title
-                # was demoted. The diagnostic purpose grants no title authority.
+                # 이미지에만 나온 제목의 신뢰도를 낮춘 뒤에도 출처와 연결된 OCR 조회를 한 번 허용한다.
+                # 진단용 조회만으로 제목을 확정하지 않는다.
                 kept.append(req)
                 continue
             if (
@@ -7567,7 +7799,7 @@ class Orchestrator:
             except Exception:
                 pass
             print(
-                f"[{_ts()}] {self.emoji} 🛑 intent permit 검색 차단({phase or 'search'}): "
+                f"[{_ts()}] {self.emoji} [STOP] intent permit 검색 차단({phase or 'search'}): "
                 f"blocked={skipped}, kept={len(kept)}, reason={reason}, examples={examples}",
                 file=sys.stderr,
             )
@@ -7920,8 +8152,7 @@ class Orchestrator:
                     if bounded not in conditions:
                         conditions.append(bounded)
                     break
-        # The model's target is a hypothesis. Require two independent lexical
-        # anchors in the quoted author question before using it in a decision.
+        # 모델이 제시한 대상은 가설이다. 인용한 작성자 질문에 독립적인 어휘 단서가 두 개 있어야 판정에 쓴다.
         source_terms = set(re.findall(r"[가-힣]{2,}", span_text))
         target_terms = set(re.findall(r"[가-힣]{2,}", target))
         supported_terms = {
@@ -7953,8 +8184,7 @@ class Orchestrator:
             and re.sub(r"\s+", "", self_term).lower() in author_question
         ]
         def _source_supports_kind(kind: str) -> bool:
-            # These are veto checks over the verified author excerpt and its
-            # supported target, not a classifier that invents a target kind.
+            # 검증한 작성자 발췌문과 해당 대상의 기각 조건만 확인한다. 새 대상 유형을 추론하지 않는다.
             if kind == "community":
                 return bool(
                     re.search(r"댓글|독자|갤러리|갤질|이용자|완장|사람들", author_question)
@@ -8885,7 +9115,7 @@ class Orchestrator:
 
         if boosted_requests or shadowed_count:
             print(
-                f"[{_ts()}] {self.emoji} 🪄 자모형 약칭 검색 보정: "
+                f"[{_ts()}] {self.emoji} 자모형 약칭 검색 보정: "
                 f"priority+={len(boosted_requests)}, shadowed_skip={shadowed_count}, terms={raw_terms[:2]}",
                 file=sys.stderr,
             )
@@ -9557,13 +9787,13 @@ class Orchestrator:
             ]
             if alias_only:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧯 confident query expansion alias-only({phase}): {limit_reason}",
+                    f"[{_ts()}] {self.emoji} confident query expansion alias-only({phase}): {limit_reason}",
                     file=sys.stderr,
                 )
                 seeds = alias_only
             else:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧯 confident query expansion 스킵({phase}): {limit_reason}",
+                    f"[{_ts()}] {self.emoji} confident query expansion 스킵({phase}): {limit_reason}",
                     file=sys.stderr,
                 )
                 return search_requests
@@ -9574,13 +9804,13 @@ class Orchestrator:
             ]
             if alias_only:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧪 confident query expansion alias-only({phase}): trope_generalization",
+                    f"[{_ts()}] {self.emoji} confident query expansion alias-only({phase}): trope_generalization",
                     file=sys.stderr,
                 )
                 seeds = alias_only
             else:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧪 confident query expansion 스킵({phase}): trope_generalization",
+                    f"[{_ts()}] {self.emoji} confident query expansion 스킵({phase}): trope_generalization",
                     file=sys.stderr,
                 )
                 return search_requests
@@ -9647,7 +9877,7 @@ class Orchestrator:
 
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 confident query expansion({phase}): "
+                f"[{_ts()}] {self.emoji} confident query expansion({phase}): "
                 f"seeds={[s.get('seed') for s in seeds[:max_seeds]]}, added={len(injected)}",
                 file=sys.stderr,
             )
@@ -9746,7 +9976,7 @@ class Orchestrator:
 
         if pruned:
             print(
-                f"[{_ts()}] {self.emoji} 🧹 접두사 과집중 쿼리 정리({phase}): "
+                f"[{_ts()}] {self.emoji} 접두사 과집중 쿼리 정리({phase}): "
                 f"pruned={len(pruned)} {pruned[:4]}",
                 file=sys.stderr,
             )
@@ -10114,7 +10344,7 @@ class Orchestrator:
 
         if injected:
             print(
-                f"[{_ts()}] {self.emoji} 🔎 제목표면 앵커 검색 보강({phase}): "
+                f"[{_ts()}] {self.emoji} 제목표면 앵커 검색 보강({phase}): "
                 f"terms={anchors[:3]}, added={len(injected)}",
                 file=sys.stderr,
             )
@@ -10324,7 +10554,7 @@ class Orchestrator:
 
         if skipped:
             print(
-                f"[{_ts()}] {self.emoji} 🧹 저특이 seed 검색 정리: "
+                f"[{_ts()}] {self.emoji} 저특이 seed 검색 정리: "
                 f"skip={skipped}, risky_terms={sorted(risky_terms)[:4]}, "
                 f"examples={skipped_examples}",
                 file=sys.stderr,
@@ -10386,8 +10616,7 @@ class Orchestrator:
                     "registry_relations": registry_relations,
                 })
         if not alias:
-            # Unregistered author tokens are relation inputs, never alias facts.
-            # The exact independent wiki declaration must bind each token to title.
+            # 미등록 작가명은 관계 확인에만 쓴다. 위키가 각 표현과 제목의 관계를 독립적으로 명시해야 한다.
             for term in re.findall(r"(?<![0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_])[0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_]{2,32}(?![0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_])", source_text):
                 terms = [term]
                 # Longest quote/particle tail first; never retain alias+이 from alias+이라고.
@@ -10397,7 +10626,7 @@ class Orchestrator:
                         terms.append(term[:-len(particle)])
                         break
                 aliases.extend(value for value in terms if value not in aliases)
-        # Direct author declarations need both objects in the same positive clause.
+        # 작가를 직접 명시한 경우 한 긍정절에 두 대상이 함께 있어야 한다.
         for span in spans:
             for line_match in re.finditer(r"[^\n.!?。！？;；]+[.!?。！？;；]?", str(span["text"])):
                 line = line_match.group(0)
@@ -10418,7 +10647,7 @@ class Orchestrator:
                     declaration = next((match for pattern in patterns
                                         if (match := re.fullmatch(pattern, clause)) is not None), None)
                     if declaration is not None:
-                        # Group coordinates are bound to this exact positive author clause.
+                        # 그룹 좌표는 작가를 명시한 바로 그 긍정절을 기준으로 한다.
                         clause_start = line_match.start() + len(line) - len(line.lstrip())
                         occurrences = {}
                         for role, group in (("full", "declared_full"), ("alias", "declared_alias")):
@@ -10484,7 +10713,7 @@ class Orchestrator:
 
         gk_out = gatekeeper_result or ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
         gk_entities = (gk_out.get("detected_entities") or {}) if isinstance(gk_out, dict) else {}
-        # Single OCR also needs an origin boundary when no stable seed exists.
+        # 안정적인 초기 단서가 없으면 단일 OCR 결과도 출처 경계를 확인한다.
         candidate_surfaces: List[str] = []
 
         def _push_candidate(raw: Any) -> None:
@@ -10652,7 +10881,7 @@ class Orchestrator:
 
         if pruned_queries:
             print(
-                f"[{_ts()}] {self.emoji} 🧽 OCR/image-only 제목 seed 정리({phase}): "
+                f"[{_ts()}] {self.emoji} OCR/image-only 제목 seed 정리({phase}): "
                 f"skip={len(pruned_queries)}, image_only_titles={image_only_titles[:3]}, "
                 f"queries={pruned_queries[:4]}",
                 file=sys.stderr,
@@ -11012,25 +11241,25 @@ class Orchestrator:
 
         if pruned:
             print(
-                f"[{_ts()}] {self.emoji} 🧹 meta_platform 쿼리 정리({phase}): "
+                f"[{_ts()}] {self.emoji} meta_platform 쿼리 정리({phase}): "
                 f"pruned={len(pruned)} {pruned[:4]}",
                 file=sys.stderr,
             )
         if rewrites:
             print(
-                f"[{_ts()}] {self.emoji} ✏️ meta_platform 쿼리 정규화({phase}): "
+                f"[{_ts()}] {self.emoji} meta_platform 쿼리 정규화({phase}): "
                 f"rewritten={len(rewrites)} {rewrites[:3]}",
                 file=sys.stderr,
             )
         if penalized:
             print(
-                f"[{_ts()}] {self.emoji} ⚖️ meta_platform soft-penalty({phase}): "
+                f"[{_ts()}] {self.emoji} meta_platform soft-penalty({phase}): "
                 f"penalized={len(penalized)} {penalized[:4]}",
                 file=sys.stderr,
             )
         if extra_added > 0:
             print(
-                f"[{_ts()}] {self.emoji} 🧩 플랫폼 이슈 쿼리 보강({phase}): +{extra_added}",
+                f"[{_ts()}] {self.emoji} 플랫폼 이슈 쿼리 보강({phase}): +{extra_added}",
                 file=sys.stderr,
             )
         return kept
@@ -11118,7 +11347,7 @@ class Orchestrator:
                     has_conflict = True
             if has_conflict and not has_resolved_title:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡ decoder verification_search 스킵: "
+                    f"[{_ts()}] {self.emoji} decoder verification_search 스킵: "
                     f"title_anchor_conflict + no_resolved_title",
                     file=sys.stderr,
                 )
@@ -11323,7 +11552,7 @@ class Orchestrator:
 
         if generic_context and not strong_anchor and anchor_terms and not non_low_anchor_terms:
             print(
-                f"[{_ts()}] {self.emoji} ⚡ verification_search 스킵: "
+                f"[{_ts()}] {self.emoji} verification_search 스킵: "
                 f"generic/low-specific anchors only={sorted(anchor_terms)[:4]}",
                 file=sys.stderr,
             )
@@ -11377,7 +11606,7 @@ class Orchestrator:
 
         if pruned:
             print(
-                f"[{_ts()}] {self.emoji} 🧹 verification_search 정합성 필터: "
+                f"[{_ts()}] {self.emoji} verification_search 정합성 필터: "
                 f"kept={len(kept)} pruned={len(pruned)} anchors={sorted(anchor_terms)[:4]} "
                 f"examples={pruned[:3]}",
                 file=sys.stderr,
@@ -11408,7 +11637,7 @@ class Orchestrator:
         rules_config: Dict[str, Any],
     ) -> Optional[ConversationContext]:
         """
-        ⚡ Fast-Path 경량 사전판별
+        Fast-Path 경량 사전판별
 
         LLM 실행 없이 규칙 기반으로 명확한 게시글을 빠르게 처리합니다.
 
@@ -11434,14 +11663,14 @@ class Orchestrator:
 
         # ───>Fast-Path 1: 제목+본문 모두 비어있음 ───>
         if not title_stripped and not content_joined.strip():
-            print(f"[{_ts()}] {self.emoji} ⚡Fast-Path NOISE: 제목+본문 비어있음", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} Fast-Path NOISE: 제목+본문 비어있음", file=sys.stderr)
             return self._build_fast_noise_ctx(ctx, "제목과 본문이 비어있습니다.")
 
         # ───>Fast-Path 2: 자음/모음/특수문자만 있는 제목 ───>
         if title_stripped and re.fullmatch(r'[\u3131-\u314e\u314f-\u3163\s!?.~,;:\u314b\u314e\u3160\u315c]+', title_stripped):
             if len(content_joined.strip()) < 10:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡ Fast-Path NOISE: non-semantic title + short body ({len(content_joined.strip())})",
+                    f"[{_ts()}] {self.emoji} Fast-Path NOISE: non-semantic title + short body ({len(content_joined.strip())})",
                     file=sys.stderr,
                 )
                 return self._build_fast_noise_ctx(ctx, f"이벤트입력 패턴: '{title_stripped}'")
@@ -11450,7 +11679,7 @@ class Orchestrator:
         if content_joined.strip():
             unique_chars = set(content_joined.replace(" ", ""))
             if len(unique_chars) <= 3 and len(content_joined.strip()) > 5:
-                print(f"[{_ts()}] {self.emoji} ⚡Fast-Path NOISE: 반복 패턴 (고유 문자 {len(unique_chars)}개)", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} Fast-Path NOISE: 반복 패턴 (고유 문자 {len(unique_chars)}개)", file=sys.stderr)
                 return self._build_fast_noise_ctx(
                     ctx,
                     f"반복 패턴 노이즈: unique_chars={len(unique_chars)}",
@@ -11466,7 +11695,7 @@ class Orchestrator:
             if len(korean_chars) >= 2:
                 if self._should_skip_short_post_fast_path(title_stripped, content_joined.strip()):
                     print(
-                        f"[{_ts()}] {self.emoji} ⏭️ Short-Post Fast-Path 스킵: "
+                        f"[{_ts()}] {self.emoji} Short-Post Fast-Path 스킵: "
                         f"platform/author/meta or multi-work signal in title='{title_stripped[:40]}'",
                         file=sys.stderr,
                     )
@@ -11477,7 +11706,7 @@ class Orchestrator:
                     ep_info = f" (회차: {ep_match.group(0)})" if ep_match else ""
 
                     print(
-                        f"[{_ts()}] {self.emoji} ⚡ Fast-Path SHORT-POST: "
+                        f"[{_ts()}] {self.emoji} Fast-Path SHORT-POST: "
                         f"body={body_len}자, title='{title_stripped[:30]}'{ep_info} "
                         f"→ 제목 기반 판정으로 전환",
                         file=sys.stderr,
@@ -11495,7 +11724,7 @@ class Orchestrator:
                 # 본문이 짧거나 없으면 해독해도 얻을 것이 없음
                 if body_len <= 30:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚡ Fast-Path UNDECODABLE: "
+                        f"[{_ts()}] {self.emoji} Fast-Path UNDECODABLE: "
                         f"masking='{mask_pat}' in '{title_stripped[:30]}', body={body_len}자 "
                         f"→ undecodable_reference",
                         file=sys.stderr,
@@ -11549,7 +11778,7 @@ class Orchestrator:
             content={"decision": "noise", "reason": reason, "fast_path": True},
         ))
 
-        print(f"[{_ts()}] {self.emoji} ⚡ Fast-Path 완료: LLM 호출 0회, 검색 0회", file=sys.stderr)
+        print(f"[{_ts()}] {self.emoji} Fast-Path 완료: LLM 호출 0회, 검색 0회", file=sys.stderr)
         return ctx
 
     def _guard_synthesizer_override(self, ctx: ConversationContext) -> None:
@@ -11609,7 +11838,7 @@ class Orchestrator:
                     # Synthesizer가 Verifier 단독 식별을 뒤집으려 함
                     # → Verifier 결과로 복원
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ Verifier-only 가드 발동!\n"
+                        f"[{_ts()}] {self.emoji} Verifier-only 가드 발동!\n"
                         f"  Decoder: '{decoder_title or '(null)'}' (conf={decoder_conf or '(empty)'})\n"
                         f"  Verifier 단독 식별: '{vf_title_vo}' (conf={vf_conf_vo})\n"
                         f"  Synthesizer 제안: '{synth_title_vo}'\n"
@@ -11648,7 +11877,7 @@ class Orchestrator:
 
         # 5) 합의 이탈 감지! → Synthesizer 결과를 기각
         print(
-            f"[{_ts()}] {self.emoji} 🛡️ Synthesizer 합의-이탈 가드 발동!\n"
+            f"[{_ts()}] {self.emoji} Synthesizer 합의-이탈 가드 발동!\n"
             f"  Decoder/Verifier 합의: '{decoder_title}' (conf={decoder_conf})\n"
             f"  Synthesizer 제안: '{synth_title}'\n"
             f"  → Synthesizer 결과 기각, 합의 작품으로 복원",
@@ -11680,7 +11909,7 @@ class Orchestrator:
         """
         Fast-Path 해독불가(undecodable_reference) 결과 생성.
 
-        🔒 마스킹 제목(ㅁㅁ, ■■ 등) + 본문 부족 → 작품 언급은 확실하지만
+        마스킹 제목(ㅁㅁ, ■등) + 본문 부족 → 작품 언급은 확실하지만
         특정할 수 있는 정보가 없으므로 Decoder 투입 없이 즉시 판정.
 
         is_relevant=False이지만 discussion_type=undecodable_reference로
@@ -11735,7 +11964,7 @@ class Orchestrator:
         ))
 
         print(
-            f"[{_ts()}] {self.emoji} ⚡ Fast-Path UNDECODABLE 완료: "
+            f"[{_ts()}] {self.emoji} Fast-Path UNDECODABLE 완료: "
             f"LLM 호출 0회, 검색 0회 (마스킹='{masking_pattern}')",
             file=sys.stderr,
         )
@@ -11750,14 +11979,13 @@ class Orchestrator:
         """
         Fast-Path 본문 20자 이하 short-post 결과 생성.
 
-        💡 본문이 극단적으로 짧지만 제목에 작품명이 있는 경우,
+        본문이 극단적으로 짧지만 제목에 작품명이 있는 경우,
         noise로 처리하지 않고 '제목 기반 작품 논의 후보'로 판정하여
         정규 파이프라인에 제목만 넘깁니다 (LLM Decoder에게 제목 해석 위임).
 
         이것은 noise 판정도 아니고 최종 판정도 아님 — Gatekeeper 결과만
         세팅하고 이후 Decoder/Arbiter에 위임합니다.
         """
-        import re
         from ..domain.rules import EPISODE_NUMBER_PATTERN
 
         prefill_title = self._short_post_prefill_title(title)
@@ -11798,7 +12026,7 @@ class Orchestrator:
             "notes": f"Short-post Fast-Path: body={len(body)}자, 제목 기반 판정 위임",
         })
 
-        # 🔑 핵심: Arbiter까지 세팅하지 않고 정규 파이프라인에 이어서 처리
+        # 핵심: Arbiter까지 세팅하지 않고 정규 파이프라인에 이어서 처리
         # → Decoder가 제목을 해석하고, Arbiter가 최종 판정
         # 하지만 Gatekeeper 결과를 미리 세팅해서 빠르게 통과
 
@@ -11816,7 +12044,7 @@ class Orchestrator:
         ))
 
         print(
-            f"[{_ts()}] {self.emoji} ⚡ Short-Post Fast-Path: "
+            f"[{_ts()}] {self.emoji} Short-Post Fast-Path: "
             f"Gatekeeper 세팅 완료 → Decoder 위임 (body={len(body)}자)",
             file=sys.stderr,
         )
@@ -12047,6 +12275,8 @@ class Orchestrator:
         rules_config: Dict[str, Any],
         community_knowledge_context: Optional[Dict[str, Any]] = None,
         community_knowledge_original_inputs: Optional[Tuple[Dict[str, Any], ...]] = None,
+        *,
+        reviewed_work: Optional[ReviewedWorkDetail] = None,
     ) -> ConversationContext:
         """게시글 하나를 전문가 협업으로 분석하고 이 호출의 ``ConversationContext``를 돌려준다.
 
@@ -12077,7 +12307,7 @@ class Orchestrator:
         if initial_search_results:
             added_initial = ctx.add_search_results(initial_search_results)
             print(
-                f"[{_ts()}] {self.emoji} 📎 source-evidence search seed: "
+                f"[{_ts()}] {self.emoji} source-evidence search seed: "
                 f"{added_initial}/{len(initial_search_results)} results loaded from input row",
                 file=sys.stderr,
             )
@@ -12089,8 +12319,8 @@ class Orchestrator:
         print(f"\n[{_ts()}] {self.emoji} Orchestrator 시작: post_id={ctx.post_id}", file=sys.stderr)
         self._prev_expert = ''  # 이전 전문가 초기화 (파이프라인 흐름 추적)
 
-        # ⚡ Fast-Path: 경량 사전판별, 명확한 게시글은 빠르게 처리
-        fast_path = self._try_fast_path(ctx, rules_config)
+        # Fast-Path: 경량 사전판별, 명확한 게시글은 빠르게 처리
+        fast_path = self._try_fast_path(ctx, rules_config) if reviewed_work is None else None
         if fast_path is not None:
             if community_knowledge_context is not None:
                 fast_path._community_knowledge_readback = ctx._community_knowledge_readback
@@ -12109,7 +12339,7 @@ class Orchestrator:
         )
         if _gk_prefilled_short:
             print(
-                f"[{_ts()}] {self.emoji} ♻️ prefilled short-post Gatekeeper 재사용: "
+                f"[{_ts()}] {self.emoji} prefilled short-post Gatekeeper 재사용: "
                 f"post_id={ctx.post_id} -> Decoder/Verifier 계속 진행",
                 file=sys.stderr,
             )
@@ -12125,7 +12355,7 @@ class Orchestrator:
         if gatekeeper_result.get("is_noise"):
             discourse_override = False
             if ExpertType.DISCOURSE in self.experts:
-                print(f"[{_ts()}] {self.emoji} 🔍 노이즈 후보 → DiscourseAnalyzer 2차 확인", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} 노이즈 후보 → DiscourseAnalyzer 2차 확인", file=sys.stderr)
                 discourse_result = self._call_expert(
                     ExpertType.DISCOURSE, ctx, rules_config
                 )
@@ -12134,10 +12364,10 @@ class Orchestrator:
                 domain_conf = discourse_analysis.get('domain_confidence')
                 ctx.primary_domain = domain
                 ctx.discourse_intent = discourse_analysis.get('intent')
-                print(f"[{_ts()}] {self.emoji} 🔖 담론 분석 완료: domain={domain}, confidence={domain_conf}", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} 담론 분석 완료: domain={domain}, confidence={domain_conf}", file=sys.stderr)
 
                 # novel_literature 도메인이면 noise 취소 후 전문가 루프 진행
-                # ⚡ Gatekeeper가 genre_discussion이고 엔티티가 0개이면 → 장르 일반론
+                # Gatekeeper가 genre_discussion이고 엔티티가 0개이면 → 장르 일반론
                 #    이 경우 Discourse가 novel_literature여도 noise 취소 금지
                 #    (예: "창작물에 나오는 모든 형식이 아님" 등 장르 일반론)
                 gk_entities = gatekeeper_result.get("detected_entities") or {}
@@ -12220,7 +12450,7 @@ class Orchestrator:
                     and discourse_intent != "discuss_work"
                 )
 
-                # ⚡Discourse 근거 접지(lexical grounding) 검사: Discourse가 표시한 핵심 근거(domain_evidence/title_novel_terms)가
+                # Discourse 근거 접지(lexical grounding) 검사: Discourse가 표시한 핵심 근거(domain_evidence/title_novel_terms)가
                 # 실제 제목/본문/댓글 텍스트에 존재하는지 확인한다.
                 # (모델 환각 근거로 noise를 취소하는 것을 방지)
                 _post_title = str((ctx.post_data or {}).get("title") or "")
@@ -12264,7 +12494,7 @@ class Orchestrator:
                 _min_discourse_hits = 1 if _has_url_clue else 2
                 _title_body_cont = bool(_gk_context.get("title_as_body_continuation"))
 
-                # ⚡ non_novel 도메인이면 noise 유지 (웹소설 외 도메인)
+                # non_novel 도메인이면 noise 유지 (웹소설 외 도메인)
                 # 단, 강한 작품 앵커(URL/회차/공식플랫폼 근거)가 있는 경우만 면제
                 _gk_has_strong_anchor = self._has_strong_work_anchor(
                     ctx, gatekeeper_result=gatekeeper_result
@@ -12319,7 +12549,7 @@ class Orchestrator:
                     and not (gk_entities.get("possible_characters") or [])
                     and (not _complaint_focus_keep)
                 )
-                if is_non_novel_domain(domain) and domain_conf in ('high', 'medium') and not _gk_has_strong_anchor:
+                if is_non_novel_domain(domain) and confidence_labels.confidence_is(domain_conf, "high", "medium") and not _gk_has_strong_anchor:
                     _ambiguous_work_signal = self._has_ambiguous_work_signal(
                         ctx, gatekeeper_result=gatekeeper_result
                     )
@@ -12339,7 +12569,7 @@ class Orchestrator:
                         else:
                             _probe_reason = "direct_alias_character_probe"
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ Discourse={domain}({domain_conf}) "
+                            f"[{_ts()}] {self.emoji} [WARN] Discourse={domain}({domain_conf}) "
                             f"non_novel이지만 약한 작품 신호 감지({_probe_reason}) → 조기 종료 보류",
                             file=sys.stderr
                         )
@@ -12359,7 +12589,7 @@ class Orchestrator:
                         discourse_override = True
                     else:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡Discourse={domain}({domain_conf}) "
+                            f"[{_ts()}] {self.emoji} Discourse={domain}({domain_conf}) "
                             f"비소설 도메인, noise 유지",
                             file=sys.stderr
                         )
@@ -12395,11 +12625,11 @@ class Orchestrator:
                     )
                     _block_noise_cancel = (
                         _has_explicit_non_novel_media
-                        or (_has_media_term_explicit and domain in ("manga_comics", "anime") and domain_conf == "high")
+                        or (_has_media_term_explicit and domain in ("manga_comics", "anime") and confidence_labels.confidence_is(domain_conf, "high"))
                     )
                     if _block_noise_cancel:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡ Discourse={domain} + strong_anchor=True "
+                            f"[{_ts()}] {self.emoji} Discourse={domain} + strong_anchor=True "
                             f"BUT 명시적 비소설 매체 감지 (media_kw={_has_explicit_non_novel_media}, "
                             f"media_term={_has_media_term_explicit}) → noise 유지",
                             file=sys.stderr
@@ -12410,7 +12640,7 @@ class Orchestrator:
                         )
                     else:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ Discourse={domain} BUT strong_anchor=True "
+                            f"[{_ts()}] {self.emoji} [WARN] Discourse={domain} BUT strong_anchor=True "
                             f"(possible_titles={gk_entities.get('possible_titles')})"
                             f" → noise 취소, 검증 판단",
                             file=sys.stderr
@@ -12427,7 +12657,7 @@ class Orchestrator:
                         # non_novel 경고 유지 (Decoder에서 참고)
                         ctx.discourse_warning = f"{domain}({domain_conf}):possible_titles_exist"
                         discourse_override = True
-                elif domain == 'novel_literature' and domain_conf in ('high', 'medium') and not is_genre_general:
+                elif domain == 'novel_literature' and confidence_labels.confidence_is(domain_conf, "high", "medium") and not is_genre_general:
                     # community_banter/noise에서 나오는 경우: Discourse 근거가 실제 텍스트에 충분히 접지되었는지 확인 후 취소
                     _short_support_signal = self._looks_like_short_support_signal(
                         ctx,
@@ -12456,7 +12686,7 @@ class Orchestrator:
                         )
                     ):
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ worklike/title-led signal 감지 "
+                            f"[{_ts()}] {self.emoji} [WARN] worklike/title-led signal 감지 "
                             f"→ noise 조기 종료 보류",
                             file=sys.stderr,
                         )
@@ -12507,7 +12737,7 @@ class Orchestrator:
                         discourse_override = True
                     elif _community_banter_low_specific or _strict_noise_low_specific:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡Gatekeeper={gk_post_type} + "
+                            f"[{_ts()}] {self.emoji} Gatekeeper={gk_post_type} + "
                             f"low-specific title entities only "
                             f"→ noise 유지",
                             file=sys.stderr,
@@ -12519,7 +12749,7 @@ class Orchestrator:
                         )
                     elif _requires_strict_grounding and _disc_hit_count < _min_discourse_hits:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡Gatekeeper=noise + Discourse 근거 불충분: "
+                            f"[{_ts()}] {self.emoji} Gatekeeper=noise + Discourse 근거 불충분: "
                             f"hits={_disc_hit_count}<{_min_discourse_hits}, "
                             f"terms={_disc_hit_terms[:4]} → noise 유지",
                             file=sys.stderr
@@ -12531,7 +12761,7 @@ class Orchestrator:
                             f"(hits={_disc_hit_count}, post_type={gk_post_type})"
                         )
                     else:
-                        print(f"[{_ts()}] {self.emoji} ⚠️ Gatekeeper=noise BUT Discourse=novel_literature → noise 취소, 분석 계속", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} [WARN] Gatekeeper=noise BUT Discourse=novel_literature → noise 취소, 분석 계속", file=sys.stderr)
                         # Phase31: 원본 보존
                         ctx.original_gatekeeper_noise = True
                         ctx.original_gatekeeper_noise_reason = gatekeeper_result.get("noise_reason")
@@ -12545,11 +12775,22 @@ class Orchestrator:
                         discourse_override = True
                 elif is_genre_general:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚡Gatekeeper=genre_discussion(엔티티0) + Discourse intent={discourse_intent}"
+                        f"[{_ts()}] {self.emoji} Gatekeeper=genre_discussion(엔티티0) + Discourse intent={discourse_intent}"
                         f" → noise 취소 차단, 장르 일반론으로 유지",
                         file=sys.stderr
                     )
 
+            if (
+                not discourse_override and reviewed_work is not None
+                and gatekeeper_result.get("post_type") not in {"meta_platform", "off_topic"}
+            ):
+                ctx.original_gatekeeper_noise = True
+                ctx.original_gatekeeper_noise_reason = gatekeeper_result.get("noise_reason")
+                ctx.noise_override_reason = "reviewed_original_work_relation"
+                gatekeeper_result.update(is_noise=False, noise_reason=None, post_type="work_discussion")
+                ctx.set_expert_output(ExpertType.GATEKEEPER, gatekeeper_result)
+                discourse_override = True
+                print(f"[{_ts()}] reviewed original work relation: deferred noise exit", file=sys.stderr)
             if not discourse_override:
                 print(f"[{_ts()}] {self.emoji} 노이즈 감지 → 조기 종료", file=sys.stderr)
                 ctx.add_message(ExpertMessage(
@@ -12571,9 +12812,9 @@ class Orchestrator:
             discourse_analysis = discourse_result.get('discourse_analysis', {})
             ctx.primary_domain = discourse_analysis.get('primary_domain')
             ctx.discourse_intent = discourse_analysis.get('intent')
-            print(f"[{_ts()}] {self.emoji} 🔖 담론 분석 완료: domain={ctx.primary_domain}, intent={ctx.discourse_intent}", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} 담론 분석 완료: domain={ctx.primary_domain}, intent={ctx.discourse_intent}", file=sys.stderr)
 
-        # ⚡ 연상기호 감지: is_association_not_discussion + title_body_consistency 불일치
+        # 연상기호 감지: is_association_not_discussion + title_body_consistency 불일치
         # 제목이 작품명처럼 보이는 것이 있어도, 본문과 전혀 무관하면 → 작품 검색 강도를 더 축소
         disc_out_assoc = ctx.get_expert_output(ExpertType.DISCOURSE)
         if disc_out_assoc:
@@ -12587,7 +12828,7 @@ class Orchestrator:
                 ctx.is_association_post = True
                 assoc_evidence = str(d_assoc.get('association_evidence') or "")
                 print(
-                    f"[{_ts()}] {self.emoji} ❗연상기호 감지: "
+                    f"[{_ts()}] {self.emoji} [WARN] 연상기호 감지: "
                     f"is_association=true, title_body_consistency=false"
                     f" 작품매칭 강도 축소",
                     file=sys.stderr,
@@ -12602,7 +12843,7 @@ class Orchestrator:
                 # is_association은 아니지만 비일관 + 제목-본문 불일치 시 약한 연상기호
                 ctx.is_association_post = True
                 print(
-                    f"[{_ts()}] {self.emoji} ❗비일관 글 감지: "
+                    f"[{_ts()}] {self.emoji} [WARN] 비일관 글 감지: "
                     f"is_coherent=false, title_body_consistency=false"
                     f" 작품매칭 강도 축소",
                     file=sys.stderr,
@@ -12611,7 +12852,7 @@ class Orchestrator:
                     ctx.discourse_warning = "incoherent_post(title_body_mismatch)"
             elif soften_assoc:
                 print(
-                    f"[{_ts()}] {self.emoji} ℹ️ short announcement/cheer 연상 경고 약화: "
+                    f"[{_ts()}] {self.emoji} short announcement/cheer 연상 경고 약화: "
                     f"title_terms={d_assoc.get('title_novel_terms')}",
                     file=sys.stderr,
                 )
@@ -12619,7 +12860,7 @@ class Orchestrator:
                     "DiscourseAnalyzer: short cheer/announcement with work-like title terms → association warning softened"
                 )
 
-        # ⚡ Discourse Override: non-novel 도메인(high)이면 경고 설정
+        # Discourse Override: non-novel 도메인(high)이면 경고 설정
         # Decoder/Verifier/Arbiter가 이 경고를 받아서 과잉 근거를 방지
         if ctx.primary_domain and is_non_novel_domain(ctx.primary_domain):
             discourse_output = ctx.get_expert_output(ExpertType.DISCOURSE)
@@ -12630,25 +12871,25 @@ class Orchestrator:
                 ctx,
                 discourse_output.get("discourse_analysis", {}) if discourse_output else {},
             )
-            if d_conf in ("high", "medium") and not _soften_non_novel:
+            if confidence_labels.confidence_is(d_conf, "high", "medium") and not _soften_non_novel:
                 ctx.discourse_warning = f"non_novel({ctx.primary_domain},{d_conf})"
                 ctx.uncertainty_sources.append(
                     f"DiscourseAnalyzer: domain={ctx.primary_domain}({d_conf}), intent={ctx.discourse_intent} 소설 관련 포스트가 아닐 가능성 높음스트가 아닐 가능성 높음"
                 )
             elif _soften_non_novel:
                 print(
-                    f"[{_ts()}] {self.emoji} ℹ️ non_novel domain 경고 약화: "
+                    f"[{_ts()}] {self.emoji} non_novel domain 경고 약화: "
                     f"short work-like announcement/cheer",
                     file=sys.stderr,
                 )
-                print(f"[{_ts()}] {self.emoji} ⚠️ Discourse 경고: {ctx.discourse_warning} → Decoder/Arbiter 전달", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} [WARN] Discourse 경고: {ctx.discourse_warning} → Decoder/Arbiter 전달", file=sys.stderr)
 
-                # ⚡ non_novel 도메인 강제 noise: 소설이 아닌 무관한 매체
+                # non_novel 도메인 강제 noise: 소설이 아닌 무관한 매체
                 # Gatekeeper가 noise=false여도 Discourse가 non_novel(high/medium)이면 조기 종료 가능
                 # 단, 강한 작품 앵커가 있는 경우는 검증 단계로 진행
                 _gk2 = (ctx.get_expert_output(ExpertType.GATEKEEPER) or {}).get("detected_entities") or {}
                 _gk2_has_strong_anchor = self._has_strong_work_anchor(ctx)
-                if is_non_novel_domain(ctx.primary_domain) and d_conf == "high" and not _gk2_has_strong_anchor:
+                if is_non_novel_domain(ctx.primary_domain) and confidence_labels.confidence_is(d_conf, "high") and not _gk2_has_strong_anchor:
                     # 본문에 비소설 매체 의심어가 실제로 있는지 한번 더 확인
                     from ..domain.rules import NON_NOVEL_MEDIA_KEYWORDS
                     post_title = (ctx.post_data.get("title") or "").lower()
@@ -12677,7 +12918,7 @@ class Orchestrator:
 
                     if has_media_keyword or has_media_term:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡non_novel 강제 noise: "
+                            f"[{_ts()}] {self.emoji} non_novel 강제 noise: "
                             f"Discourse={ctx.primary_domain}({d_conf}) + 비소설 매체 의심어 감지 → 조기 종료",
                             file=sys.stderr
                         )
@@ -12692,20 +12933,20 @@ class Orchestrator:
                         ))
                         return ctx
 
-        # ⚡ 장르/트로프 일반론 감지: discuss_genre intent면 특정 작품 근거 무효
+        # 장르/트로프 일반론 감지: discuss_genre intent면 특정 작품 근거 무효
         if ctx.discourse_intent == "discuss_genre" and not ctx.discourse_warning:
             discourse_output = ctx.get_expert_output(ExpertType.DISCOURSE)
             d_conf = "high"
             if discourse_output:
                 d_conf = discourse_output.get("discourse_analysis", {}).get("intent_confidence", "medium")
-            if d_conf in ("high", "medium"):
+            if confidence_labels.confidence_is(d_conf, "high", "medium"):
                 ctx.discourse_warning = f"discuss_genre({d_conf})"
                 ctx.uncertainty_sources.append(
                     f"DiscourseAnalyzer: intent=discuss_genre({d_conf}) -> generic genre discussion, title grounding uncertain"
                 )
                 print(f"[{_ts()}] {self.emoji} genre-generalization warning: {ctx.discourse_warning} -> decoder rerun", file=sys.stderr)
 
-        # ⚡ 추천요청형 글은 기본적으로 특정 작품 토론이 아님.
+        # 추천요청형 글은 기본적으로 특정 작품 토론이 아님.
         # 강한 작품 앵커가 없는 추천요청은 조기 종료하여 과탐(장르명/플랫폼명→작품명) 방지.
         _direct_author_request_spans = self._source_bound_author_recommendation_request_spans(ctx)
         _direct_author_recommendation = bool(_direct_author_request_spans)
@@ -12733,7 +12974,7 @@ class Orchestrator:
                     "특정 작품 토론으로 보기 어려움"
                 )
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡추천요청 조기종료: {reason}",
+                    f"[{_ts()}] {self.emoji} 추천요청 조기종료: {reason}",
                     file=sys.stderr,
                 )
                 if isinstance(gatekeeper_result, dict):
@@ -12790,7 +13031,7 @@ class Orchestrator:
                     "추천 요청형이지만 작품 약칭과 소비/이벤트 맥락이 있어 검색 검증으로 보류"
                 )
 
-        # ⚡ 플랫폼 기능/장애 불만형 조기 종료
+        # 플랫폼 기능/장애 불만형 조기 종료
         # 작품 고유 앵커가 없고, 제목-본문 불일치/연상글 성격이 강하면
         # 검색/decoder로 다시 작품명 환각이 생기지 않도록 초기에 차단한다.
         _disc_meta_out = ctx.get_expert_output(ExpertType.DISCOURSE) or {}
@@ -12817,7 +13058,7 @@ class Orchestrator:
                 "제목의 플랫폼/기능 용어는 특정 소설명이 아니라 서비스 메타 이슈를 가리킴"
             )
             print(
-                f"[{_ts()}] {self.emoji} ⚡meta_platform 조기종료: {reason}",
+                f"[{_ts()}] {self.emoji} meta_platform 조기종료: {reason}",
                 file=sys.stderr,
             )
             gatekeeper_result["is_noise"] = True
@@ -12837,8 +13078,11 @@ class Orchestrator:
             ))
             return ctx
 
-        if (
+        _character_age_query = self._character_age_search_query(ctx) if self.search_fn else None
+        _semantic_seed_would_end = (
             self._has_discourse_semantic_seed_demotion(ctx)
+            and reviewed_work is None
+            and _character_age_query is None
             and not self._has_strong_work_anchor(ctx, gatekeeper_result=gatekeeper_result)
             and not self._post_has_image_or_vlm_context(ctx)
             and not self._has_title_body_official_search_probe(ctx, gatekeeper_result=gatekeeper_result)
@@ -12846,7 +13090,11 @@ class Orchestrator:
             and not self._has_internal_work_cluster_search_probe(ctx, gatekeeper_result=gatekeeper_result)
             and not self._has_contextual_exact_title_official_detail_gap_probe(ctx, gatekeeper_result=gatekeeper_result)
             and not self._has_source_bound_author_speech_act(ctx)
-        ):
+        )
+        _glued_alias_probe = (
+            self._glued_work_alias_search_probe(ctx) if _semantic_seed_would_end and self.search_fn else None
+        )
+        if _semantic_seed_would_end and _glued_alias_probe is None:
             question_receipt = self._source_bound_author_question_receipt(ctx)
             if question_receipt:
                 question_span = question_receipt["span"][:160]
@@ -12880,7 +13128,7 @@ class Orchestrator:
                 gatekeeper_result["noise_reason"] = reason
                 gatekeeper_result["post_type"] = gatekeeper_result.get("post_type") or "community_banter"
             print(
-                f"[{_ts()}] {self.emoji} 🧠 semantic seed demotion 조기종료: {reason}",
+                f"[{_ts()}] {self.emoji} semantic seed demotion 조기종료: {reason}",
                 file=sys.stderr,
             )
             ctx.set_expert_output(ExpertType.GATEKEEPER, gatekeeper_result)
@@ -12915,7 +13163,7 @@ class Orchestrator:
         # Phase 2: 검색 수행
         search_requests = gatekeeper_result.get("search_requests", [])
 
-        # 🆕 Phase34.5: Gatekeeper possible_titles/key_terms 보강
+        # Phase34.5: Gatekeeper possible_titles/key_terms 보강
         # LLM이 반복음절 약어를 축약 추출하는 문제 보정
         # 예: "마좋좋좋 결말이 왜이러냐.." → LLM "마좋" (2음절) vs 실제 "마좋좋좋" (4음절)
         # 게시글 제목의 선두 토큰이 possible_titles/key_terms의 상위집합이면 보강
@@ -12978,7 +13226,7 @@ class Orchestrator:
                     )
                     if _lead_low_specific:
                         print(
-                            f"[{_ts()}] {self.emoji} ⏭️ Phase34.5 선두토큰 보강 스킵(저특이 토큰): "
+                            f"[{_ts()}] {self.emoji} Phase34.5 선두토큰 보강 스킵(저특이 토큰): "
                             f"'{_lead_token}' -> '{_lead_aug_token}', discourse_warning='{_disc_warn_345[:80]}'",
                             file=sys.stderr,
                         )
@@ -12986,7 +13234,7 @@ class Orchestrator:
                         _has_exact_particle_stripped or _has_exact_aug or _has_particle_equivalent
                     ):
                         print(
-                            f"[{_ts()}] {self.emoji} ⏭️ Phase34.5 선두토큰 보강 스킵: "
+                            f"[{_ts()}] {self.emoji} Phase34.5 선두토큰 보강 스킵: "
                             f"'{_lead_token}' -> 조사 제거형 '{_lead_particle_stripped}' 이미 존재",
                             file=sys.stderr,
                         )
@@ -13045,7 +13293,7 @@ class Orchestrator:
                                 if _nq["query"].lower() not in _existing_queries:
                                     search_requests.insert(0, _nq)
                         print(
-                            f"[{_ts()}] {self.emoji} 🔧 Phase34.5 선두토큰 보강: "
+                            f"[{_ts()}] {self.emoji} Phase34.5 선두토큰 보강: "
                             f"'{_lead_token}' -> '{_lead_aug_token}' "
                             f"(Gatekeeper 축약 감지, search_seed='{_lead_search_seed}')",
                             file=sys.stderr,
@@ -13053,7 +13301,7 @@ class Orchestrator:
                         # ctx에도 반영
                         ctx.set_expert_output(ExpertType.GATEKEEPER, gatekeeper_result)
 
-        # 🆕 Phase34.6: DC 갤러리 TAG) TERM) 패턴 → TERM을 작품 약어로 인식
+        # Phase34.6: DC 갤러리 TAG) TERM) 패턴 → TERM을 작품 약어로 인식
         # "TS) 주전무) 좆같이 굴어서..." 에서 TS=장르태그, 주전무=작품 약칭
         # Gatekeeper가 TERM을 character로 분류하는 오류 교정
         if _post_title_raw:
@@ -13128,12 +13376,12 @@ class Orchestrator:
                         gatekeeper_result["detected_entities"] = gk_ent_346
                         ctx.set_expert_output(ExpertType.GATEKEEPER, gatekeeper_result)
                     print(
-                        f"[{_ts()}] {self.emoji} 🏷️ Phase34.6 TAG 패턴 작품약어 보강: "
+                        f"[{_ts()}] {self.emoji} Phase34.6 TAG 패턴 작품약어 보강: "
                         f"tag='{_tag_346}', abbr='{_abbr_346}' → possible_titles에 추가",
                         file=sys.stderr,
                     )
 
-        # ⚡ 개선A: Gatekeeper 실패 시 key_terms 복구
+        # 개선A: Gatekeeper 실패 시 key_terms 복구
         # Gatekeeper가 JSON 파싱 에러 형식으로 _default_result를 반환하면 key_terms=[] (falsy)
         # DiscourseAnalyzer가 novel_literature 도메인을 감지한 경우, title_novel_terms를 key_terms로 복구
         gk_key_terms = gatekeeper_result.get("key_terms") or []
@@ -13146,13 +13394,13 @@ class Orchestrator:
 
                 if recovered_terms:
                     gatekeeper_result["key_terms"] = recovered_terms
-                    print(f"[{_ts()}] {self.emoji} 🔗 Gatekeeper key_terms 복구 (Discourse에서): {recovered_terms}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} Gatekeeper key_terms 복구 (Discourse에서): {recovered_terms}", file=sys.stderr)
                 else:
                     # Discourse에서도 못 찾으면 게시글 제목에서 기본 추출
                     post_title = ctx.post_data.get("title", "") if ctx.post_data else ""
                     if post_title and len(post_title) >= 2:
                         gatekeeper_result["key_terms"] = [post_title.strip()]
-                        print(f"[{_ts()}] {self.emoji} 🔗 Gatekeeper key_terms 복구 (게시글 제목): [{post_title.strip()}]", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} Gatekeeper key_terms 복구 (게시글 제목): [{post_title.strip()}]", file=sys.stderr)
 
         # 비소설 강신호일 때 공격적 검색 확장 축소 (완전 검색 차단 아님)
         _limit_non_novel_expansion, _limit_non_novel_reason = self._should_limit_non_novel_expansion(
@@ -13160,11 +13408,11 @@ class Orchestrator:
         )
         if _limit_non_novel_expansion:
             print(
-                f"[{_ts()}] {self.emoji} 🧯 비소설 강신호 감지: 검색 확장 축소 ({_limit_non_novel_reason})",
+                f"[{_ts()}] {self.emoji} 비소설 강신호 감지: 검색 확장 축소 ({_limit_non_novel_reason})",
                 file=sys.stderr,
             )
 
-        # ⚡ 초기 검색 억제 판정 (non-novel 경고 + 강한 앵커 없음)
+        # 초기 검색 억제 판정 (non-novel 경고 + 강한 앵커 없음)
         _suppress_initial_search, _suppress_initial_reason = self._get_search_suppression_state(
             ctx, gatekeeper_result=gatekeeper_result
         )
@@ -13174,7 +13422,7 @@ class Orchestrator:
             )
             if _force:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔓초기 search_requests 스킵 해제: "
+                    f"[{_ts()}] {self.emoji} 초기 search_requests 스킵 해제: "
                     f"{_suppress_initial_reason} -> {_force_reason}",
                     file=sys.stderr,
                 )
@@ -13184,7 +13432,7 @@ class Orchestrator:
                     deficit = max(1, floor - len(getattr(ctx, "executed_queries", []) or []))
                     max_terms = max(1, min(len(key_terms), deficit))
                     print(
-                        f"[{_ts()}] {self.emoji} 🔍 최소 검색 바닥 보강: "
+                        f"[{_ts()}] {self.emoji} 최소 검색 바닥 보강: "
                         f"key_terms={key_terms[:max_terms]}",
                         file=sys.stderr,
                     )
@@ -13198,7 +13446,7 @@ class Orchestrator:
                             })
             else:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡초기 search_requests 스킵: {_suppress_initial_reason}",
+                    f"[{_ts()}] {self.emoji} 초기 search_requests 스킵: {_suppress_initial_reason}",
                     file=sys.stderr,
                 )
                 search_requests = []
@@ -13207,14 +13455,14 @@ class Orchestrator:
             if not search_requests and gatekeeper_result.get("key_terms"):
                 if _limit_non_novel_expansion:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚡ key_terms 자동검색 생략: 비소설 강신호",
+                        f"[{_ts()}] {self.emoji} key_terms 자동검색 생략: 비소설 강신호",
                         file=sys.stderr,
                     )
                 else:
                     auto_seed_terms = self._derive_auto_search_seed_terms(ctx, gatekeeper_result, limit=4)
                     if not auto_seed_terms and self._has_discourse_semantic_seed_demotion(ctx):
                         print(
-                            f"[{_ts()}] {self.emoji} 🧠 semantic seed review demotion → key_terms 자동검색 생략",
+                            f"[{_ts()}] {self.emoji} semantic seed review demotion → key_terms 자동검색 생략",
                             file=sys.stderr,
                         )
                         key_terms = []
@@ -13222,7 +13470,7 @@ class Orchestrator:
                         key_terms = auto_seed_terms or gatekeeper_result["key_terms"]
                     auto_seed_norms = {self._normalize_search_term(t) for t in auto_seed_terms}
                     if key_terms:
-                        print(f"[{_ts()}] {self.emoji} 🔍 검색 요청 없음 → 자동 seed 생성: {key_terms[:4]}", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 검색 요청 없음 → 자동 seed 생성: {key_terms[:4]}", file=sys.stderr)
                     for term in key_terms[:4]:
                         t_norm = self._normalize_search_term(term)
                         if len(t_norm) < 2:
@@ -13232,7 +13480,7 @@ class Orchestrator:
                             discourse_warning=getattr(ctx, "discourse_warning", ""),
                         ) and t_norm not in auto_seed_norms:
                             print(
-                                f"[{_ts()}] {self.emoji} 🧹 key_terms 자동검색 스킵(low_specific): '{term}'",
+                                f"[{_ts()}] {self.emoji} key_terms 자동검색 스킵(low_specific): '{term}'",
                                 file=sys.stderr,
                             )
                             continue
@@ -13261,7 +13509,7 @@ class Orchestrator:
             phase="initial",
         )
 
-        # 🆕 KNOWN_ABBREVIATIONS 기반 정식 제목 검색 쿼리 보강
+        # KNOWN_ABBREVIATIONS 기반 정식 제목 검색 쿼리 보강
         # key_terms에 알려진 약칭이 있으면 정식 제목으로도 검색하여 매칭률 향상
         _seen_queries_ka = {str(r.get("query", "")).strip().lower() for r in search_requests if isinstance(r, dict)}
         _gk_kt = gatekeeper_result.get("key_terms") or []
@@ -13279,7 +13527,7 @@ class Orchestrator:
                         })
                         _seen_queries_ka.add(_q.lower())
                 print(
-                    f"[{_ts()}] {self.emoji} 🔑 KNOWN_ABBREVIATIONS 검색 보강: "
+                    f"[{_ts()}] {self.emoji} KNOWN_ABBREVIATIONS 검색 보강: "
                     f"'{_kt_clean}' → '{_full_title}'",
                     file=sys.stderr,
                 )
@@ -13354,7 +13602,7 @@ class Orchestrator:
                     _added += _cross_added
             if _added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 👤 author_disambiguation 쿼리 추가: {_added}건",
+                    f"[{_ts()}] {self.emoji} author_disambiguation 쿼리 추가: {_added}건",
                     file=sys.stderr,
                 )
 
@@ -13364,12 +13612,28 @@ class Orchestrator:
             _after = len(search_requests)
             if _after < _before:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧯 비소설 강신호로 search_requests 축소: {_before}→{_after}",
+                    f"[{_ts()}] {self.emoji} 비소설 강신호로 search_requests 축소: {_before}→{_after}",
                     file=sys.stderr,
                 )
 
-        if search_requests and self.search_fn:
-            # ⚡ Phase28: Discourse-Informed 스마트 검색 생성
+        if _glued_alias_probe is not None:
+            # 의미 판정은 그대로 두고 복원한 출처 검색어만 검증한다.
+            query = _glued_alias_probe["query"]
+            print(f"[{_ts()}] {self.emoji} semantic seed demotion 뒤 약칭·인물 검색 1회: {query}", file=sys.stderr)
+            ctx.searched_queries.add(query)
+            self._emit_monitor("expert_phase", {"expert": "search", "status": "running"}, post_id=ctx.post_id)
+            try:
+                rows = self._execute_searches(
+                    [_glued_alias_probe], ctx.post_id, ctx=ctx, allow_request_expansion=False,
+                )
+                ctx.add_search_results(rows)
+            finally:
+                self._emit_monitor("expert_phase", {"expert": "search", "status": "done"}, post_id=ctx.post_id)
+        elif (
+            search_requests or reviewed_work is not None or _character_age_query
+            or self._body_led_work_question_search_anchor(ctx)
+        ) and self.search_fn:
+            # Phase28: Discourse-Informed 스마트 검색 생성
             # 기존 기계적 split을 Discourse의 이해를 기반으로 한 검색으로 대체
 
             discourse_output = ctx.get_expert_output(ExpertType.DISCOURSE)
@@ -13402,7 +13666,7 @@ class Orchestrator:
                             "priority": sugg.get("priority", 1),
                         })
                         existing_queries.add(q)
-                print(f"[{_ts()}] {self.emoji} 📌 Discourse 스마트 검색 {len(discourse_suggestions)}개 추가", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} Discourse 스마트 검색 {len(discourse_suggestions)}개 추가", file=sys.stderr)
 
             if self._has_title_body_official_search_probe(ctx, gatekeeper_result=gatekeeper_result):
                 gk_clues = gatekeeper_result.get("context_clues") or {}
@@ -13466,8 +13730,8 @@ class Orchestrator:
                                 )
                             )
                     if compact_anchor and compact_anchor != titleish_terms[0]:
-                        # Some official search indexes surface abbreviated title-body anchors better
-                        # with a compact two-syllable prefix than with the full noisy surface.
+                        # 일부 공식 검색 색인에서는 불필요한 표현이 섞인 원문보다 앞 두 음절로 검색할 때
+                        # 제목과 본문에 쓰인 약칭을 더 잘 찾는다.
                         sanitized_queries.insert(2, (f"{compact_anchor} 노벨피아", "title_anchor_official_probe"))
                     added_sanitized = 0
                     for q, purpose in sanitized_queries:
@@ -13481,7 +13745,7 @@ class Orchestrator:
                             added_sanitized += 1
                     if added_sanitized:
                         print(
-                            f"[{_ts()}] {self.emoji} 🧩 title-body sanitized 플랫폼 검색 추가: "
+                            f"[{_ts()}] {self.emoji} title-body sanitized 플랫폼 검색 추가: "
                             f"{added_sanitized}건, terms={base_terms}",
                             file=sys.stderr,
                         )
@@ -13494,7 +13758,7 @@ class Orchestrator:
             )
             if len(search_requests) < _before_trope_prune:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧪 장르/트로프 일반론 문맥으로 작품 탐색 검색 축소: "
+                    f"[{_ts()}] {self.emoji} 장르/트로프 일반론 문맥으로 작품 탐색 검색 축소: "
                     f"{_before_trope_prune}→{len(search_requests)}",
                     file=sys.stderr,
                 )
@@ -13517,12 +13781,12 @@ class Orchestrator:
             elif self._is_trope_generalization_context(ctx, gatekeeper_result=gatekeeper_result):
                 gk_key_terms_for_split = []
                 print(
-                    f"[{_ts()}] {self.emoji} 🧪 장르/트로프 일반론 문맥: key_terms 기반 작품 split 검색 비활성화",
+                    f"[{_ts()}] {self.emoji} 장르/트로프 일반론 문맥: key_terms 기반 작품 split 검색 비활성화",
                     file=sys.stderr,
                 )
 
             for term in gk_key_terms_for_split:
-                # ⚡ LLM이 리스트/숫자 등 비문자열을 반환할 수 있으므로 str만 처리
+                # LLM이 리스트/숫자 등 비문자열을 반환할 수 있으므로 str만 처리
                 if not isinstance(term, str):
                     continue
                 _term_raw = str(term).strip()
@@ -13530,18 +13794,18 @@ class Orchestrator:
                 if len(term_clean) < 5:
                     continue
 
-                # ⚡ Discourse 필터: novel_terms에 포함된 것만 split (아니면 스킵)
+                # Discourse 필터: novel_terms에 포함된 것만 split (아니면 스킵)
                 # Discourse가 없으면 모든 5글자+ 단어를 분리 (기존 방식)
                 if discourse_novel_terms:
                     # term이 novel_terms 중 하나에 포함되거나 겹치는지 확인
-                    # ⚡ LLM이 글자를 반환할 수 있으므로 str만 필터
+                    # LLM이 글자를 반환할 수 있으므로 str만 필터
                     is_novel_term = any(
                         nt in term or term in nt
                         for nt in discourse_novel_terms
                         if isinstance(nt, str)
                     )
                     if not is_novel_term:
-                        print(f"[{_ts()}] {self.emoji} ⚡ 합성어분리 스킵: '{term}' (Discourse novel_terms없음)", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 합성어분리 스킵: '{term}' (Discourse novel_terms없음)", file=sys.stderr)
                         continue
 
                 _full_phrase_queries_exist = any(
@@ -13593,7 +13857,7 @@ class Orchestrator:
                             })
                             existing_queries.add(q_split)
 
-                    # 🆕 붙여쓰기 제목(작품약칭+캐릭터) 복원 트랙
+                    # 붙여쓰기 제목(작품약칭+캐릭터) 복원 트랙
                     # 예: 즉사무림이유백 -> "즉사무림 이유백 웹소설"
                     # back이 짧은 한글 토큰(주로 인명)일 때만 제한적으로 추가한다.
                     _split_back_stop = {"정식", "제목", "리뷰", "후기", "작가", "시리즈", "웹소설", "웹툰"}
@@ -13613,12 +13877,12 @@ class Orchestrator:
                             existing_queries.add(q_combo)
 
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡ 합성어 분리 검색 추가: '{term}' ({len(term_clean)}글자)"
+                    f"[{_ts()}] {self.emoji} 합성어 분리 검색 추가: '{term}' ({len(term_clean)}글자)"
                     + (" [full-phrase preferred]" if _prefer_full_phrase else ""),
                     file=sys.stderr,
                 )
 
-            # 🆕 제목 원문 직접 분리 복구: key_terms 누락 시에도 붙여쓰기(작품약칭+캐릭터) 보정
+            # 제목 원문 직접 분리 복구: key_terms 누락 시에도 붙여쓰기(작품약칭+캐릭터) 보정
             # 예: "즉사무림이유백" -> "즉사무림 이유백 웹소설"
             _post_title_raw_for_comp = str((post_data or {}).get("title") or "")
             _disc_warn_search = str(getattr(ctx, "discourse_warning", "") or "").lower()
@@ -13650,7 +13914,7 @@ class Orchestrator:
                     })
                     existing_queries.add(_compact_pair)
                     print(
-                        f"[{_ts()}] {self.emoji} 🧩 제목 선두토큰 compact 검색 추가: "
+                        f"[{_ts()}] {self.emoji} 제목 선두토큰 compact 검색 추가: "
                         f"'{_first_clean}' + '{_second_clean}' -> '{_compact_pair}'",
                         file=sys.stderr,
                     )
@@ -13688,15 +13952,15 @@ class Orchestrator:
                         })
                         existing_queries.add(_q_title)
                     print(
-                        f"[{_ts()}] {self.emoji} 🧩 제목 결합어 직접 분리 복구: "
+                        f"[{_ts()}] {self.emoji} 제목 결합어 직접 분리 복구: "
                         f"compact='{_post_title_compact}' -> front='{_front}', char='{_char}'",
                         file=sys.stderr,
                     )
                     break
 
-            # ⚡ Fix C: key_terms 중 search_requests에 커버 안 된 것에 대해
+            # Fix C: key_terms 중 search_requests에 커버 안 된 것에 대해
             # "{term} 소설" 검색 자동 추가 (개돌 같은 게임단어 dead-end 방지)
-            # ⚠️ 캐릭터명/일반어는 제외 (주인공 빈도수, 아까움 등 불필요 검색 방지)
+            # 캐릭터명/일반어는 제외 (주인공 빈도수, 아까움 등 불필요 검색 방지)
             gk_all_key_terms = gatekeeper_result.get("key_terms") or []
             gk_entities = gatekeeper_result.get("detected_entities") or {}
             if _limit_non_novel_expansion:
@@ -13888,7 +14152,7 @@ class Orchestrator:
                         })
                         existing_queries.add(q_novel)
 
-            # ⚡ 추가: 약칭/통칭으로 보이는 키워드에 대해 플랫폼 중심 쿼리 보강
+            # 추가: 약칭/통칭으로 보이는 키워드에 대해 플랫폼 중심 쿼리 보강
             # - 커뮤니티 제목만 반복적으로 회수되는 경우를 줄이기 위해,
             #   초기에 "문피아/노벨피아/정식 제목" 쿼리를 함께 수행한다.
             _title_terms_for_platform = []
@@ -13964,12 +14228,12 @@ class Orchestrator:
                     break
             if _platform_expansion_count > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔍 플랫폼 보강 검색 추가: {_platform_expansion_count}건",
+                    f"[{_ts()}] {self.emoji} 플랫폼 보강 검색 추가: {_platform_expansion_count}건",
                     file=sys.stderr,
                 )
             elif _genre_general_expansion and (gk_entities.get("possible_titles") or []):
                 print(
-                    f"[{_ts()}] {self.emoji} ⏭️ 플랫폼 보강 검색 스킵: "
+                    f"[{_ts()}] {self.emoji} 플랫폼 보강 검색 스킵: "
                     f"genre/meta 문맥 + 저특이 제목 후보",
                     file=sys.stderr,
                 )
@@ -14011,12 +14275,12 @@ class Orchestrator:
                         break
             if _community_probe_count > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🌐 커뮤니티 site fallback 검색 추가: "
+                    f"[{_ts()}] {self.emoji} 커뮤니티 site fallback 검색 추가: "
                     f"{_community_probe_count}건",
                     file=sys.stderr,
                 )
 
-            # ⚡ 양면 토큰(작품명/장르밈 겸용) 이중 트랙 검색
+            # 양면 토큰(작품명/장르밈 겸용) 이중 트랙 검색
             # 일반 규칙:
             # - 제목 후보 중심으로 토큰을 선별
             # - 캐릭터/작가 토큰은 제외
@@ -14247,12 +14511,12 @@ class Orchestrator:
 
             if _dual_track_added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧭 양면 토큰 이중트랙 검색 추가: "
+                    f"[{_ts()}] {self.emoji} 양면 토큰 이중트랙 검색 추가: "
                     f"{_dual_track_added}건, terms={_ambiguous_terms[:3]}, max={_max_dual_add}",
                     file=sys.stderr,
                 )
 
-            # ⚡ 캐릭터+사건 역검색 트랙 (일반형):
+            # 캐릭터+사건 역검색 트랙 (일반형):
             # 제목/약칭만으로는 정식 제목이 잠기지 않는 케이스를 위해
             # [title_seed + character + event_noun] 축의 보조 검색을 추가한다.
             # - 하드코딩 사례명 없이 구조적 조건(제목앵커+캐릭터+사건명사)으로만 작동
@@ -14283,7 +14547,7 @@ class Orchestrator:
                 if len(_hh) >= 2:
                     _reverse_title_seeds.append(_hh)
 
-            # character seeds
+            # 캐릭터 검색 단서
             for _c in (gk_entities.get("possible_characters") or []):
                 if not isinstance(_c, str):
                     continue
@@ -14384,19 +14648,19 @@ class Orchestrator:
 
             if _reverse_limit > 0 and (not _allow_reverse_event_query):
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡ 역검색 이벤트 쿼리 생략: kiwipiepy 미설치(품질 보호)",
+                    f"[{_ts()}] {self.emoji} 역검색 이벤트 쿼리 생략: kiwipiepy 미설치(품질 보호)",
                     file=sys.stderr,
                 )
 
             if _reverse_added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔁 캐릭터+사건 역검색 추가: "
+                    f"[{_ts()}] {self.emoji} 캐릭터+사건 역검색 추가: "
                     f"{_reverse_added}건, title={_reverse_title_seeds[:2]}, "
                     f"chars={_reverse_chars[:2]}, events={_reverse_events[:2]}",
                     file=sys.stderr,
                 )
 
-            # ⚖️ 카운터-에비던스 트랙(일반형):
+            # 카운터-에비던스 트랙(일반형):
             # - 약칭/장르/고유명사가 혼재된 케이스에서 단일 작품 과확정을 줄이기 위해
             #   "작품명 축"과 "장르/개념 축"을 같이 탐색한다.
             # - 사례 하드코딩 없이, 애매 토큰/캐릭터 앵커 존재 시에만 제한적으로 추가.
@@ -14462,7 +14726,7 @@ class Orchestrator:
 
             if _counter_added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚖️ 카운터-에비던스 검색 추가: "
+                    f"[{_ts()}] {self.emoji} 카운터-에비던스 검색 추가: "
                     f"{_counter_added}건, seeds={(_ambiguous_terms or _title_terms_for_platform)[:2]}",
                     file=sys.stderr,
                 )
@@ -14514,7 +14778,7 @@ class Orchestrator:
                         break
             if _chain_added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 커뮤니티 체인 검색 추가: "
+                    f"[{_ts()}] {self.emoji} 커뮤니티 체인 검색 추가: "
                     f"{_chain_added}건, candidates={_chain_candidates[:3]}",
                     file=sys.stderr,
                 )
@@ -14565,7 +14829,7 @@ class Orchestrator:
                     break
             if _repeated_added > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔄 반복 음절 기본형 검색 추가: {_repeated_added}건",
+                    f"[{_ts()}] {self.emoji} 반복 음절 기본형 검색 추가: {_repeated_added}건",
                     file=sys.stderr,
                 )
 
@@ -14605,12 +14869,13 @@ class Orchestrator:
                 search_requests,
                 ctx.post_id,
                 initial_typed_title_only=True,
+                **({"reviewed_work": reviewed_work} if reviewed_work is not None else {}),
             )
             # 초기 검색도 add_search_results 경로로 통일하여 전역 evidence_id 부여/중복가드 적용
             _init_added = ctx.add_search_results(initial_results)
             if _init_added != len(initial_results):
                 print(
-                    f"[{_ts()}] {self.emoji} ℹ️ 초기 검색 dedup/self-ref 적용: "
+                    f"[{_ts()}] {self.emoji} 초기 검색 dedup/self-ref 적용: "
                     f"raw={len(initial_results)} -> added={_init_added}",
                     file=sys.stderr,
                 )
@@ -14641,7 +14906,7 @@ class Orchestrator:
                     relevance = self._assess_search_result_relevance(_term_results, _ekt_clean)
                     if relevance["is_off_topic"]:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ 검색 off-topic 감지: "
+                            f"[{_ts()}] {self.emoji} [WARN] 검색 off-topic 감지: "
                             f"'{_ekt_clean}' → 관련결과 {relevance['novel_relevant_count']}/{relevance['total']}",
                             file=sys.stderr,
                         )
@@ -14655,7 +14920,7 @@ class Orchestrator:
 
                 if _expansion_queries:
                     print(
-                        f"[{_ts()}] {self.emoji} 🔄 약칭 확장 폴백 검색: {_expansion_added}건 추가",
+                        f"[{_ts()}] {self.emoji} 약칭 확장 폴백 검색: {_expansion_added}건 추가",
                         file=sys.stderr,
                     )
                     for _eq in _expansion_queries:
@@ -14666,12 +14931,12 @@ class Orchestrator:
                     if _exp_results:
                         _exp_added = ctx.add_search_results(_exp_results)
                         print(
-                            f"[{_ts()}] {self.emoji} 🔄 약칭 확장 결과: {_exp_added}건 추가",
+                            f"[{_ts()}] {self.emoji} 약칭 확장 결과: {_exp_added}건 추가",
                             file=sys.stderr,
                         )
                         initial_results = ctx.search_results
 
-            # 🔬 Deep Search: snippet 분석 + URL 페치 + 추가 검색
+            # Deep Search: snippet 분석 + URL 페치 + 추가 검색
             if initial_results:
                 gk_key = gatekeeper_result.get("key_terms") or []
                 safe_key = [t for t in gk_key if isinstance(t, str)]
@@ -14689,12 +14954,12 @@ class Orchestrator:
                 _catalog = ctx.build_search_evidence_catalog(max_items=30)
                 if _catalog:
                     print(
-                        f"[{_ts()}] {self.emoji} 📚 검색 근거 카탈로그 (EID 순)\n{_catalog}",
+                        f"[{_ts()}] {self.emoji} 검색 근거 카탈로그 (EID 순)\n{_catalog}",
                         file=sys.stderr,
                     )
 
         # ── Phase 2.5: Adaptive Query Chain (검색 갭 분석 + 보충 검색) ──
-        if ctx.search_results and self.search_fn:
+        if ctx.search_results and self.search_fn and _glued_alias_probe is None:
             self._adaptive_query_chain(ctx, gatekeeper_result=gatekeeper_result)
 
         # ── Phase 2.6: 파생작/2차창작 검색 결과 감지 ──
@@ -14704,7 +14969,7 @@ class Orchestrator:
             )
             if _deriv_count:
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ 파생작(2차창작) 검색 결과 {_deriv_count}건 플래그 설정",
+                    f"[{_ts()}] {self.emoji} 파생작(2차창작) 검색 결과 {_deriv_count}건 플래그 설정",
                     file=sys.stderr,
                 )
 
@@ -14726,13 +14991,13 @@ class Orchestrator:
                 if not raw_expert or str(raw_expert).lower() == "null":
                     if ctx.get_expert_output(ExpertType.VERIFIER):
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ null expert + verifier already exists → finalize",
+                            f"[{_ts()}] {self.emoji} [WARN] null expert + verifier already exists → finalize",
                             file=sys.stderr,
                         )
                         next_action = {"action": "finalize"}
                         break
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ null expert 요청 감지 → Verifier로 대체 실행",
+                        f"[{_ts()}] {self.emoji} [WARN] null expert 요청 감지 → Verifier로 대체 실행",
                         file=sys.stderr,
                     )
                     expert_type = ExpertType.VERIFIER
@@ -14743,24 +15008,24 @@ class Orchestrator:
                     except Exception:
                         if ctx.get_expert_output(ExpertType.VERIFIER):
                             print(
-                                f"[{_ts()}] {self.emoji} ⚠️ invalid expert='{raw_expert}' + verifier already exists → finalize",
+                                f"[{_ts()}] {self.emoji} [WARN] invalid expert='{raw_expert}' + verifier already exists → finalize",
                                 file=sys.stderr,
                             )
                             next_action = {"action": "finalize"}
                             break
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ invalid expert='{raw_expert}' → Verifier로 대체 실행",
+                            f"[{_ts()}] {self.emoji} [WARN] invalid expert='{raw_expert}' → Verifier로 대체 실행",
                             file=sys.stderr,
                         )
                         expert_type = ExpertType.VERIFIER
                         is_collaboration = False
 
                 if is_collaboration:
-                    print(f"[{_ts()}] {self.emoji} 🔄 협력 실행: {expert_type.value}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} 협력 실행: {expert_type.value}", file=sys.stderr)
 
                 result = self._call_expert(expert_type, ctx, rules_config)
 
-                # ⚡ Fix: 협력 Gatekeeper 실행 후 key_terms 병합 + 미발견 단어 보충 검색
+                # Fix: 협력 Gatekeeper 실행 후 key_terms 병합 + 미발견 단어 보충 검색
                 # 2차 GK가 반환한 key_terms 중 search_requests에 없는 단어를 자동 검색
                 if is_collaboration and expert_type == ExpertType.GATEKEEPER and result and self.search_fn:
                     _suppress_search, _suppress_reason = self._get_search_suppression_state(
@@ -14768,14 +15033,14 @@ class Orchestrator:
                     )
                     if _suppress_search:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚡협력 보충 검색 스킵: {_suppress_reason}",
+                            f"[{_ts()}] {self.emoji} 협력 보충 검색 스킵: {_suppress_reason}",
                             file=sys.stderr,
                         )
                     else:
                         import re as _re_collab
                         collab_key_terms = result.get("key_terms") or []
                         collab_search_queries = {r.get("query", "") for r in (result.get("search_requests") or [])}
-                        print(f"[{_ts()}] {self.emoji} 🔍 보충 검색 진입: key_terms={collab_key_terms[:6]}, search_queries={list(collab_search_queries)[:4]}", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 보충 검색 진입: key_terms={collab_key_terms[:6]}, search_queries={list(collab_search_queries)[:4]}", file=sys.stderr)
                         supplementary_searches = []
                         supplementary_searches = self._inject_title_surface_anchor_search_requests(
                             ctx,
@@ -14807,7 +15072,7 @@ class Orchestrator:
                                 or self._is_generic_topic_gap_term(kt_clean)
                             ):
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🔍 보충 스킵(접두/평가어): '{kt_clean}'",
+                                    f"[{_ts()}] {self.emoji} 보충 스킵(접두/평가어): '{kt_clean}'",
                                     file=sys.stderr,
                                 )
                                 continue
@@ -14818,10 +15083,10 @@ class Orchestrator:
                             # 이미 이전 검색에서 커버된 단어인지 확인
                             already_searched = any(kt_clean in sq.replace(' ', '') for sq in ctx.searched_queries)
                             if already_searched:
-                                print(f"[{_ts()}] {self.emoji} 🔍 보충 스킵 (이미 검색됨): '{kt_clean}'", file=sys.stderr)
+                                print(f"[{_ts()}] {self.emoji} 보충 스킵 (이미 검색됨): '{kt_clean}'", file=sys.stderr)
                                 continue
                             # 아직 검색하지 않은 key_term의 보충 검색 생성
-                            print(f"[{_ts()}] {self.emoji} 🔍 보충 검색: '{kt}' (clean='{kt_clean}')", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} 보충 검색: '{kt}' (clean='{kt_clean}')", file=sys.stderr)
                             q_novel = f"{kt} 소설"
                             if q_novel not in ctx.searched_queries:
                                 supplementary_searches.append({"query": q_novel, "purpose": "key_term_supplement", "priority": 1})
@@ -14831,7 +15096,7 @@ class Orchestrator:
                                 supplementary_searches.append({"query": q_author, "purpose": "key_term_supplement", "priority": 2})
                                 ctx.searched_queries.add(q_author)
                         if supplementary_searches:
-                            print(f"[{_ts()}] {self.emoji} 🔍 key_terms 보충 검색 {len(supplementary_searches)}개 {[s['query'] for s in supplementary_searches[:4]]}", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} key_terms 보충 검색 {len(supplementary_searches)}개 {[s['query'] for s in supplementary_searches[:4]]}", file=sys.stderr)
                             for _sup_req in supplementary_searches:
                                 _sup_q = str((_sup_req or {}).get("query") or "").strip()
                                 if _sup_q:
@@ -14839,7 +15104,7 @@ class Orchestrator:
                             sup_results = self._execute_searches(supplementary_searches, ctx.post_id)
                             if sup_results:
                                 added = ctx.add_search_results(sup_results)
-                                print(f"[{_ts()}] {self.emoji} 🔍 보충 검색 결과 {added}개 추가", file=sys.stderr)
+                                print(f"[{_ts()}] {self.emoji} 보충 검색 결과 {added}개 추가", file=sys.stderr)
                                 # 결과에서 snippet_hints 재추출
                                 safe_kt = [t for t in collab_key_terms if isinstance(t, str)]
                                 new_hints = self._extract_hints_from_snippets(sup_results, safe_kt, ctx=ctx)
@@ -14851,9 +15116,9 @@ class Orchestrator:
                                         post_data=ctx.post_data,
                                     )
                         else:
-                            print(f"[{_ts()}] {self.emoji} 🔍 보충 검색 필요 없음 (모든 key_terms 이미 커버됨)", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} 보충 검색 필요 없음 (모든 key_terms 이미 커버됨)", file=sys.stderr)
 
-                # ⚡CRITICAL: 협력 실행이든 일반 실행이든, verification_search는 무조건 수행!
+                # CRITICAL: 협력 실행이든 일반 실행이든, verification_search는 무조건 수행!
                 # 추가 검색 요청 확인 (search_requests 또는 verification_search)
                 if result.get("search_requests") and self.search_fn:
                     _suppress_search, _suppress_reason = self._get_search_suppression_state(ctx)
@@ -14864,14 +15129,14 @@ class Orchestrator:
                         )
                         if _force:
                             print(
-                                f"[{_ts()}] {self.emoji} 🔓search_requests 스킵 해제: "
+                                f"[{_ts()}] {self.emoji} search_requests 스킵 해제: "
                                 f"{_suppress_reason} -> {_force_reason}",
                                 file=sys.stderr,
                             )
                             _search_requests = _candidate_reqs
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡search_requests 스킵: {_suppress_reason}",
+                                f"[{_ts()}] {self.emoji} search_requests 스킵: {_suppress_reason}",
                                 file=sys.stderr,
                             )
                             _search_requests = []
@@ -14909,9 +15174,9 @@ class Orchestrator:
                     new_results = self._execute_searches(_search_requests, ctx.post_id)
                     added = ctx.add_search_results(new_results)
                     if added < len(new_results):
-                        print(f"[{_ts()}] {self.emoji} 🔍 중복 {len(new_results) - added}개 제거", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 중복 {len(new_results) - added}개 제거", file=sys.stderr)
 
-                    # ⚡ Fix B: 협력 GK search_requests 수행 후 snippet_hints 재추출
+                    # Fix B: 협력 GK search_requests 수행 후 snippet_hints 재추출
                     # 새 검색 결과에서 prefix matching 형식을 다시 수행하여 개돌→개돌전쟁 같은 매핑 발견
                     if is_collaboration and expert_type == ExpertType.GATEKEEPER and new_results:
                         collab_kt = result.get("key_terms") or []
@@ -14927,7 +15192,7 @@ class Orchestrator:
                                 )
                             if sr_hints.get("title_hints") or sr_hints.get("author_hints") or sr_hints.get("abbreviation_hints"):
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🔍 협력 검색 후 snippet_hints 갱신: "
+                                    f"[{_ts()}] {self.emoji} 협력 검색 후 snippet_hints 갱신: "
                                     f"title={len(sr_hints.get('title_hints', []))}개 "
                                     f"author={len(sr_hints.get('author_hints', []))}개 "
                                     f"abbrev={len(sr_hints.get('abbreviation_hints', []))}",
@@ -14935,7 +15200,7 @@ class Orchestrator:
                                 )
 
                 # Decoder/Verifier의 verification_search 처리
-                # ⚡특별: 검색 후 해당 전문가를 다시 실행하여 새 결과로 다시 판단
+                # 특별: 검색 후 해당 전문가를 다시 실행하여 새 결과로 다시 판단
                 if result.get("verification_search") and self.search_fn:
                     _suppress_search, _suppress_reason = self._get_search_suppression_state(ctx)
                     if _suppress_search:
@@ -14949,14 +15214,14 @@ class Orchestrator:
                         )
                         if _force:
                             print(
-                                f"[{_ts()}] {self.emoji} 🔓verification_search 스킵 해제: "
+                                f"[{_ts()}] {self.emoji} verification_search 스킵 해제: "
                                 f"{_suppress_reason} -> {_force_reason}",
                                 file=sys.stderr,
                             )
                             verification_queries = _candidate_vs
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡verification_search 스킵: {_suppress_reason}",
+                                f"[{_ts()}] {self.emoji} verification_search 스킵: {_suppress_reason}",
                                 file=sys.stderr,
                             )
                             verification_queries = []
@@ -14974,9 +15239,9 @@ class Orchestrator:
                         new_queries = [q for q in verification_queries if q not in ctx.searched_queries]
                         skipped = len(verification_queries) - len(new_queries)
                         if skipped > 0:
-                            print(f"[{_ts()}] {self.emoji} 🔍 이미 검증한 쿼리 {skipped}개 스킵", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} 이미 검증한 쿼리 {skipped}개 스킵", file=sys.stderr)
                         if not new_queries:
-                            print(f"[{_ts()}] {self.emoji} 🔍 모든 verification_search 쿼리가 이미 검색됨 → 스킵", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} 모든 verification_search 쿼리가 이미 검색됨 → 스킵", file=sys.stderr)
 
                         verification_queries = self._sanitize_verification_queries(
                             ctx,
@@ -14986,13 +15251,13 @@ class Orchestrator:
                         )
                         if not verification_queries and new_queries:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡ verification_search 실행 생략: "
+                                f"[{_ts()}] {self.emoji} verification_search 실행 생략: "
                                 f"정합성 필터로 제거됨",
                                 file=sys.stderr,
                             )
 
                     if verification_queries:
-                        print(f"[{_ts()}] {self.emoji} 🔍 축약어 후보 재검증 {len(verification_queries)}개 {verification_queries[:2]}...", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 축약어 후보 재검증 {len(verification_queries)}개 {verification_queries[:2]}...", file=sys.stderr)
                         ctx.searched_queries.update(verification_queries)  # 검색 이력 기록
 
                         # 다중 쿼리를 검색 요청 형식으로 변환
@@ -15001,8 +15266,8 @@ class Orchestrator:
                             for q in verification_queries
                         ]
 
-                        # 🏷️ "확인된 작품 제목 + 캐릭터/단어" 조합 검색 자동 추가
-                        # ⚡KNOWN_ABBREVIATIONS를 최우선으로 확인 (가장 신뢰도 높음)
+                        # "확인된 작품 제목 + 캐릭터/단어" 조합 검색 자동 추가
+                        # KNOWN_ABBREVIATIONS를 최우선으로 확인 (가장 신뢰도 높음)
                         _identified_title = None
                         _gk_out_v = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
                         _gk_entities_v = (_gk_out_v.get("detected_entities") or {}) if isinstance(_gk_out_v, dict) else {}
@@ -15028,19 +15293,7 @@ class Orchestrator:
                             def _confidence_value(raw: Any) -> float:
                                 if isinstance(raw, (int, float)):
                                     return float(raw)
-                                text = str(raw or "").strip().lower()
-                                if text in {"max", "very_high", "very high"}:
-                                    return 0.95
-                                if text == "high":
-                                    return 0.85
-                                if text == "medium":
-                                    return 0.65
-                                if text == "low":
-                                    return 0.35
-                                try:
-                                    return float(text)
-                                except Exception:
-                                    return 0.0
+                                return confidence_labels.confidence_unit_score(raw)
 
                             for _st in ctx.suspected_titles:
                                 if isinstance(_st, dict) and _st.get("title") and _confidence_value(_st.get("confidence", 0)) >= 0.7:
@@ -15062,7 +15315,7 @@ class Orchestrator:
                                             "priority": 1,
                                         })
                                         ctx.searched_queries.add(combo_q)
-                                        print(f"[{_ts()}] {self.emoji} 🔑 조합 검색 추가: '{combo_q}'", file=sys.stderr)
+                                        print(f"[{_ts()}] {self.emoji} 조합 검색 추가: '{combo_q}'", file=sys.stderr)
 
                         search_requests = self._prune_meta_prefix_search_requests(
                             ctx,
@@ -15084,18 +15337,18 @@ class Orchestrator:
                         added = 0
                         if new_results:
                             added = ctx.add_search_results(new_results)
-                            print(f"[{_ts()}] {self.emoji} 🔗 새 검색 결과 {added}개 추가 (중복 {len(new_results) - added}개 제거)", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} 새 검색 결과 {added}개 추가 (중복 {len(new_results) - added}개 제거)", file=sys.stderr)
                             if added > 0:
-                                print(f"[{_ts()}] {self.emoji} 🔗 새 검색 결과로 전문가 리콜 시작", file=sys.stderr)
+                                print(f"[{_ts()}] {self.emoji} 새 검색 결과로 전문가 리콜 시작", file=sys.stderr)
                         if added <= 0:
                             print(
-                                f"[{_ts()}] {self.emoji} 🔗 리콜 스킵: 신규 검색 증거 없음 (added={added})",
+                                f"[{_ts()}] {self.emoji} 리콜 스킵: 신규 검색 증거 없음 (added={added})",
                                 file=sys.stderr,
                             )
 
-                        # ⚡축약어 재검증 후 Decoder 와 Verifier 리콜 사이클
+                        # 축약어 재검증 후 Decoder 와 Verifier 리콜 사이클
                         # 1. Decoder 리콜(새 검색 결과로 재해석)
-                        print(f"[{_ts()}] {self.emoji} 🔗 1단계: Decoder 리콜(새 검색 결과)", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 1단계: Decoder 리콜(새 검색 결과)", file=sys.stderr)
                         gatekeeper_out = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
                         decoder_expert = self.experts.get(ExpertType.DECODER) if added > 0 else None
                         if decoder_expert:
@@ -15137,7 +15390,7 @@ class Orchestrator:
                                 ctx.token_usage["completion_tokens"] += completion_tok
                                 ctx.token_usage["total_tokens"] += total_tok
 
-                            # ⚡2차 Decoder의 verification_search에 추가 검색
+                            # 2차 Decoder의 verification_search에 추가 검색
                             _trope_generalization_recall = self._is_trope_generalization_context(
                                 ctx,
                                 gatekeeper_result=gatekeeper_out,
@@ -15159,14 +15412,14 @@ class Orchestrator:
                                     recall_vs,
                                 )
                             if recall_vs:
-                                print(f"[{_ts()}] {self.emoji} 🔍 리콜 Decoder 추가 검색 {len(recall_vs)}개 {recall_vs[:2]}...", file=sys.stderr)
+                                print(f"[{_ts()}] {self.emoji} 리콜 Decoder 추가 검색 {len(recall_vs)}개 {recall_vs[:2]}...", file=sys.stderr)
                                 ctx.searched_queries.update(recall_vs)  # 검색 이력 기록
                                 recall_reqs = [
                                     {"query": q, "purpose": "decoder_recall_verification", "priority": 1}
                                     for q in recall_vs
                                 ]
 
-                                # 🏷️ 2차 리콜에서도 조합 검색 추가
+                                # 2차 리콜에서도 조합 검색 추가
                                 # (1차에서 빠졌거나 새로 확인한 제목+캐릭터 조합)
                                 _id_title_r = None
                                 # KNOWN_ABBREVIATIONS 우선
@@ -15182,19 +15435,7 @@ class Orchestrator:
                                     def _confidence_value_r(raw: Any) -> float:
                                         if isinstance(raw, (int, float)):
                                             return float(raw)
-                                        text = str(raw or "").strip().lower()
-                                        if text in {"max", "very_high", "very high"}:
-                                            return 0.95
-                                        if text == "high":
-                                            return 0.85
-                                        if text == "medium":
-                                            return 0.65
-                                        if text == "low":
-                                            return 0.35
-                                        try:
-                                            return float(text)
-                                        except Exception:
-                                            return 0.0
+                                        return confidence_labels.confidence_unit_score(raw)
 
                                     for _st_r in ctx.suspected_titles:
                                         if isinstance(_st_r, dict) and _st_r.get("title") and _confidence_value_r(_st_r.get("confidence", 0)) >= 0.7:
@@ -15212,20 +15453,20 @@ class Orchestrator:
                                                     "priority": 1,
                                                 })
                                                 ctx.searched_queries.add(combo_q_r)
-                                                print(f"[{_ts()}] {self.emoji} 🔑 조합 검색 추가 (2차): '{combo_q_r}'", file=sys.stderr)
+                                                print(f"[{_ts()}] {self.emoji} 조합 검색 추가 (2차): '{combo_q_r}'", file=sys.stderr)
 
                                 recall_new = self._execute_searches(recall_reqs, ctx.post_id)
                                 if recall_new:
                                     added_r = ctx.add_search_results(recall_new)
-                                    print(f"[{_ts()}] {self.emoji} 🔗 추가 검색 결과 {added_r}개 추가 (중복 {len(recall_new) - added_r}개 제거)", file=sys.stderr)
+                                    print(f"[{_ts()}] {self.emoji} 추가 검색 결과 {added_r}개 추가 (중복 {len(recall_new) - added_r}개 제거)", file=sys.stderr)
                             elif recall_vs and _trope_generalization_recall:
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🛡️ Decoder 리콜 추가 검색 스킵: "
+                                    f"[{_ts()}] {self.emoji} Decoder 리콜 추가 검색 스킵: "
                                     f"trope_generalization",
                                     file=sys.stderr,
                                 )
 
-                            # ⚡2차 Decoder에서 정식 제목 미발견 시 플랫폼특정 검색 자동 추가
+                            # 2차 Decoder에서 정식 제목 미발견 시 플랫폼특정 검색 자동 추가
                             # 커뮤니티 줄임말만 나오고 공식 플랫폼URL이 없을 때 보완
                             decoder_2_conf = str(decoder_result.get("overall_confidence", "")).lower()
                             if (
@@ -15246,7 +15487,7 @@ class Orchestrator:
                                         if 2 <= len(t_clean) <= 6:  # 2~6음절 축약
                                             abbrev_candidates.append(t_clean)
 
-                                # 🏷️ Decoder best_match/suspected_titles 제목을 플랫폼검색 대상에 포함
+                                # Decoder best_match/suspected_titles 제목을 플랫폼검색 대상에 포함
                                 for dt in (decoder_result.get("decoded_terms") or []):
                                     if not isinstance(dt, dict):
                                         continue
@@ -15293,14 +15534,14 @@ class Orchestrator:
                                                 })
                                                 ctx.searched_queries.add(q)
                                     if platform_searches:
-                                        print(f"[{_ts()}] {self.emoji} 🔍 정식 제목 플랫폼검색 {len(platform_searches)}개 {[s['query'] for s in platform_searches[:3]]}", file=sys.stderr)
+                                        print(f"[{_ts()}] {self.emoji} 정식 제목 플랫폼검색 {len(platform_searches)}개 {[s['query'] for s in platform_searches[:3]]}", file=sys.stderr)
                                         plat_results = self._execute_searches(platform_searches, ctx.post_id)
                                         if plat_results:
                                             added_p = ctx.add_search_results(plat_results)
-                                            print(f"[{_ts()}] {self.emoji} 🔗 플랫폼검색 결과 {added_p}개 추가", file=sys.stderr)
+                                            print(f"[{_ts()}] {self.emoji} 플랫폼검색 결과 {added_p}개 추가", file=sys.stderr)
                                 elif _trope_generalization_recall:
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⚡플랫폼검색 스킵: trope_generalization_recall",
+                                        f"[{_ts()}] {self.emoji} 플랫폼검색 스킵: trope_generalization_recall",
                                         file=sys.stderr,
                                     )
 
@@ -15308,10 +15549,10 @@ class Orchestrator:
                             # (recall 검색 또는 플랫폼검색에서 새 결과가 추가되었으면 리콜)
                             total_sr_count = len(ctx.search_results)
 
-                            # ⚡2차 Decoder 추가 검색 결과 포함하여 3차 Decoder 리콜
+                            # 2차 Decoder 추가 검색 결과 포함하여 3차 Decoder 리콜
                             # (새 검색 결과에 정식 제목이 있을 수 있음)
                             if decoder_expert:
-                                # ⚡2차 Decoder 결과 기록 (급조 매칭 감지용)
+                                # 2차 Decoder 결과 기록 (급조 매칭 감지용)
                                 prev_decoder_conf = str(decoder_result.get("overall_confidence", "")).lower()
                                 prev_decoder_title = None
                                 for dt in (decoder_result.get("decoded_terms") or []):
@@ -15324,33 +15565,33 @@ class Orchestrator:
                                         prev_decoder_title = bm["title"]
                                         break
 
-                                # ⚡연상기호이면 3차 Decoder 실행 차단 (토큰 낭비 방지)
+                                # 연상기호이면 3차 Decoder 실행 차단 (토큰 낭비 방지)
                                 # is_association_post=true이면 1~2차에서 이미 충분한 정보를 가졌음
                                 # 제목과 본문이 무관한 글에서 3차까지 급조 매칭 시도는 자원 낭비
                                 _skip_3rd = getattr(ctx, 'is_association_post', False)
-                                # 🆕 예외: 2차까지 매칭 실패(title=None)이면 3차 기회를 준다
+                                # 예외: 2차까지 매칭 실패(title=None)이면 3차 기회를 준다
                                 # Null→Rescue 매칭이 3차에서 마지막 기회를 얻기 때문
                                 if _skip_3rd and prev_decoder_title is None:
                                     _skip_3rd = False
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⚡연상기호이지만 "
+                                        f"[{_ts()}] {self.emoji} 연상기호이지만 "
                                         f"2차 매칭 실패 → 3차 Decoder 허용 (rescue 기회 부여)",
                                         file=sys.stderr,
                                     )
                                 if _skip_3rd:
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⚡연상기호 → Decoder 3차 실행 스킵 "
+                                        f"[{_ts()}] {self.emoji} 연상기호 → Decoder 3차 실행 스킵 "
                                         f"(작품매칭 강박 방지, 토큰 압축)",
                                         file=sys.stderr,
                                     )
 
-                                # 🆕 2차 Decoder가 이미 medium/high 결과를 냈으면 3차 스킵
+                                # 2차 Decoder가 이미 medium/high 결과를 냈으면 3차 스킵
                                 # 3차 LLM 호출은 일관성이 떨어져 2차의 정답을 퇴행시키는 경향이 있음
                                 # 예: '즉사무림' → 2차에서 '즉사기 들고 무림에 떨어지다'(high)를
                                 #     3차에서 '즉사무림 사실상 이번편까지가 프롤로그군'(커뮤니티 글)로 교체
                                 if not _skip_3rd and prev_decoder_conf in ("medium", "high") and prev_decoder_title:
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⚡Decoder 2차 이미 {prev_decoder_conf} 결과 → "
+                                        f"[{_ts()}] {self.emoji} Decoder 2차 이미 {prev_decoder_conf} 결과 → "
                                         f"3차 실행 스킵 (퇴행 방지, title='{prev_decoder_title}')",
                                         file=sys.stderr,
                                     )
@@ -15361,15 +15602,15 @@ class Orchestrator:
                                     and prev_decoder_title is None
                                 ):
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⚡장르 일반론/저특이 리콜 → Decoder 3차 스킵",
+                                        f"[{_ts()}] {self.emoji} 장르 일반론/저특이 리콜 → Decoder 3차 스킵",
                                         file=sys.stderr,
                                     )
                                     _skip_3rd = True
 
                                 if not _skip_3rd:
-                                    print(f"[{_ts()}] {self.emoji} 🔗 1.5단계: Decoder 3차 실행 (추가 검색 결과 포함)", file=sys.stderr)
+                                    print(f"[{_ts()}] {self.emoji} 1.5단계: Decoder 3차 실행 (추가 검색 결과 포함)", file=sys.stderr)
 
-                                    # 🏷️ 3차 실행 시 context overflow 방지: search_results 축소
+                                    # 3차 실행 시 context overflow 방지: search_results 축소
                                     _sr_for_3rd = ctx.non_diagnostic_search_results()
                                     _sr_chars = sum(
                                         len(str(sr.get("title", ""))) + len(str(sr.get("content", "")))
@@ -15382,7 +15623,7 @@ class Orchestrator:
 
                                     if _total_chars > _MAX_TOTAL_CHARS:
                                         print(
-                                            f"[{_ts()}] {self.emoji} ⚠️ 3차 실행 context 축소: "
+                                            f"[{_ts()}] {self.emoji} [WARN] 3차 실행 context 축소: "
                                             f"총 추정 {_total_chars:,}자 > {_MAX_TOTAL_CHARS:,}자 제한 "
                                             f"(SR={_sr_chars:,}, GK={_gk_json_chars:,}, 고정=30K)",
                                             file=sys.stderr,
@@ -15452,7 +15693,7 @@ class Orchestrator:
                                         ctx=ctx,
                                     )
 
-                                    # ⚡Decoder 급조 매칭 방지: 1차 2차에서 null이었는데
+                                    # Decoder 급조 매칭 방지: 1차 2차에서 null이었는데
                                     # 3차에서 갑자기 매칭하면 discourse_warning 강화
                                     # 단, 2차까지 파싱 에러(빈 결과)인 경우는 "시도된 null"이 아니므로 제외
                                     _prev_has_decoded = bool(decoder_result.get("decoded_terms"))
@@ -15469,7 +15710,7 @@ class Orchestrator:
                                                     break
                                             if forced_match:
                                                 print(
-                                                    f"[{_ts()}] {self.emoji} ⚡Decoder 급조 매칭 감지: "
+                                                    f"[{_ts()}] {self.emoji} Decoder 급조 매칭 감지: "
                                                     f"1차 2차 null → 3차{new_conf} → discourse_warning 강화",
                                                     file=sys.stderr
                                                 )
@@ -15501,7 +15742,7 @@ class Orchestrator:
                                     # 3차에서는 추가 검색 없음 (무한 루프 방지)
 
                         # 2. Verifier 리콜(새 Decoder 결과로 재검증)
-                        print(f"[{_ts()}] {self.emoji} 🔗 2단계: Verifier 리콜(새 Decoder 결과)", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} 2단계: Verifier 리콜(새 Decoder 결과)", file=sys.stderr)
                         verifier_expert = self.experts.get(ExpertType.VERIFIER)
                         if verifier_expert:
                             self._emit_monitor(
@@ -15547,7 +15788,7 @@ class Orchestrator:
 
                         print(f"[{_ts()}] {self.emoji} → 전문가 리콜 완료", file=sys.stderr)
 
-                # ⚡Decoder unresolved_terms 처리 (미해결 단어 자동 재검색)
+                # Decoder unresolved_terms 처리 (미해결 단어 자동 재검색)
                 if expert_type == ExpertType.DECODER and self.search_fn:
                     _suppress_aggressive, _suppress_reason = self._get_search_suppression_state(ctx)
                     if _suppress_aggressive:
@@ -15561,14 +15802,14 @@ class Orchestrator:
                         )
                         if _force:
                             print(
-                                f"[{_ts()}] {self.emoji} 🔓unresolved_terms 자동검색 스킵 해제: "
+                                f"[{_ts()}] {self.emoji} unresolved_terms 자동검색 스킵 해제: "
                                 f"{_suppress_reason} -> {_force_reason}",
                                 file=sys.stderr,
                             )
                             unresolved = _candidate_unresolved
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡unresolved_terms 자동검색 스킵: {_suppress_reason}",
+                                f"[{_ts()}] {self.emoji} unresolved_terms 자동검색 스킵: {_suppress_reason}",
                                 file=sys.stderr,
                             )
                             unresolved = []
@@ -15654,14 +15895,14 @@ class Orchestrator:
                                 new_results = self._execute_searches(unresolved_searches, ctx.post_id)
                                 if new_results:
                                     added = ctx.add_search_results(new_results)
-                                    print(f"[{_ts()}] {self.emoji} 🔍 미해결 단어 검색 {added}개 추가", file=sys.stderr)
+                                    print(f"[{_ts()}] {self.emoji} 미해결 단어 검색 {added}개 추가", file=sys.stderr)
 
                                     # 미해결 단어 정보를 컨텍스트에 저장(Verifier에서 활용)
                                     if not hasattr(ctx, 'unresolved_terms_info'):
                                         ctx.unresolved_terms_info = []
                                     ctx.unresolved_terms_info.extend(terms_to_search[:3])
 
-                # ⚡Decoder confidence가 낮으면 자동으로 핵심 단어 추가 검색
+                # Decoder confidence가 낮으면 자동으로 핵심 단어 추가 검색
                 if expert_type == ExpertType.DECODER and self.search_fn:
                     _suppress_aggressive, _suppress_reason = self._get_search_suppression_state(ctx)
                     gk_for_auto_global = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
@@ -15686,7 +15927,7 @@ class Orchestrator:
                         )
                         if _force:
                             print(
-                                f"[{_ts()}] {self.emoji} 🔓Decoder 저신뢰 자동검색 스킵 해제: "
+                                f"[{_ts()}] {self.emoji} Decoder 저신뢰 자동검색 스킵 해제: "
                                 f"{_suppress_reason} -> {_force_reason}",
                                 file=sys.stderr,
                             )
@@ -15694,7 +15935,7 @@ class Orchestrator:
                             has_verification = _has_verification_tmp
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡Decoder 저신뢰 자동검색 스킵: {_suppress_reason}",
+                                f"[{_ts()}] {self.emoji} Decoder 저신뢰 자동검색 스킵: {_suppress_reason}",
                                 file=sys.stderr,
                             )
                             overall_conf = "skip"
@@ -15708,7 +15949,7 @@ class Orchestrator:
                         _force_skip_block = False
                         if _force_skip_auto_non_novel:
                             print(
-                                f"[{_ts()}] {self.emoji} ⚡Decoder 저신뢰 자동검색 스킵: "
+                                f"[{_ts()}] {self.emoji} Decoder 저신뢰 자동검색 스킵: "
                                 f"non_novel_high+weak_anchor (warning='{_dw_global}')",
                                 file=sys.stderr,
                             )
@@ -15738,7 +15979,7 @@ class Orchestrator:
                             )
                             if (_non_novel_high_auto and not _strong_anchor_auto) or _meta_issue_auto:
                                 print(
-                                    f"[{_ts()}] {self.emoji} ⚡Decoder 저신뢰 자동검색 스킵: "
+                                    f"[{_ts()}] {self.emoji} Decoder 저신뢰 자동검색 스킵: "
                                     f"non_novel_high/meta_platform+weak_anchor (warning='{_dw_auto}')",
                                     file=sys.stderr,
                                 )
@@ -15795,7 +16036,7 @@ class Orchestrator:
                         if _skip_auto_due_non_novel:
                             pass
                         elif key_terms:
-                            print(f"[{_ts()}] {self.emoji} 🔍 Decoder confidence={overall_conf} → 자동 추가 검색(단어: {key_terms[:3]})", file=sys.stderr)
+                            print(f"[{_ts()}] {self.emoji} Decoder confidence={overall_conf} → 자동 추가 검색(단어: {key_terms[:3]})", file=sys.stderr)
                             auto_searches = []
                             for term in key_terms[:3]:  # 최대 3개 단어
                                 term = self._normalize_search_term(term)
@@ -15806,7 +16047,7 @@ class Orchestrator:
                                     discourse_warning=_dw_auto,
                                 ):
                                     print(
-                                        f"[{_ts()}] {self.emoji} ⏭️ Decoder 자동검색 스킵(저특이 토큰): "
+                                        f"[{_ts()}] {self.emoji} Decoder 자동검색 스킵(저특이 토큰): "
                                         f"'{term}', warning='{_dw_auto or '(none)'}'",
                                         file=sys.stderr,
                                     )
@@ -15832,14 +16073,14 @@ class Orchestrator:
                             new_results = self._execute_searches(auto_searches, ctx.post_id)
                             if new_results:
                                 added = ctx.add_search_results(new_results)
-                                print(f"[{_ts()}] {self.emoji} 🔍 자동 검색 {added}개 추가", file=sys.stderr)
+                                print(f"[{_ts()}] {self.emoji} 자동 검색 {added}개 추가", file=sys.stderr)
                                 # 새 검색 결과가 실제로 추가된 경우에만 Decoder 리콜
                                 if added > 0:
                                     print(f"[{_ts()}] {self.emoji} additional results -> decoder recall", file=sys.stderr)
                                     result = self._call_expert(expert_type, ctx, rules_config)
                                 else:
                                     print(
-                                        f"[{_ts()}] {self.emoji} 🔍 decoder recall 스킵: "
+                                        f"[{_ts()}] {self.emoji} decoder recall 스킵: "
                                         f"신규 증거 없음(added=0)",
                                         file=sys.stderr,
                                     )
@@ -15852,7 +16093,7 @@ class Orchestrator:
                         result["request_reason"] = None
                         result["request_context"] = None
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ memory-query settled rejection → "
+                        f"[{_ts()}] {self.emoji} memory-query settled rejection → "
                         "추가 협력 요청 종료",
                         file=sys.stderr,
                     )
@@ -15866,7 +16107,7 @@ class Orchestrator:
                         to_expert = ExpertType(requested)
                     except ValueError:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ 존재하지 않는 전문가 유형 무시: '{requested}'",
+                            f"[{_ts()}] {self.emoji} [WARN] 존재하지 않는 전문가 유형 무시: '{requested}'",
                             file=sys.stderr,
                         )
                         to_expert = None
@@ -15878,7 +16119,7 @@ class Orchestrator:
                             message_type="request",
                             content={"reason": reason, "context": result.get("request_context", {})},
                         ))
-                        print(f"[{_ts()}] {self.emoji} ➡️ {expert_type.value} 의 {requested} 협력 요청", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} {expert_type.value} 의 {requested} 협력 요청", file=sys.stderr)
                         print(f"[{_ts()}] {self.emoji}    └ 이유: {reason}", file=sys.stderr)
                         if question:
                             print(f"[{_ts()}] {self.emoji}    └ 질문: {question[:100]}", file=sys.stderr)
@@ -15909,7 +16150,7 @@ class Orchestrator:
             if self._is_memory_query_settled_rejection(ctx):
                 _skip_synth = True
                 print(
-                    f"[{_ts()}] {self.emoji} 🔬 Synthesizer 스킵: "
+                    f"[{_ts()}] {self.emoji} Synthesizer 스킵: "
                     "memory-query settled rejection",
                     file=sys.stderr,
                 )
@@ -15917,27 +16158,27 @@ class Orchestrator:
             # Gatekeeper noise + Decoder 미실행 → 명백한 noise, 재해석 불필요
             if _gk_out.get("is_noise") and not _dc_out:
                 _skip_synth = True
-                print(f"[{_ts()}] {self.emoji} 🔬 Synthesizer 스킵: Gatekeeper noise + Decoder 미실행", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} Synthesizer 스킵: Gatekeeper noise + Decoder 미실행", file=sys.stderr)
 
             # Decoder confidence=None + Verifier is_relevant=False → 작품 미식별, 재해석 불필요
             if not _skip_synth:
                 _dc_conf = str(_dc_out.get("overall_confidence", "")).lower()
                 if _dc_conf in ("none", "") and _vf_result.get("is_relevant") is False:
                     _skip_synth = True
-                    print(f"[{_ts()}] {self.emoji} 🔬 Synthesizer 스킵: Decoder none + Verifier irrelevant", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} Synthesizer 스킵: Decoder none + Verifier irrelevant", file=sys.stderr)
 
             if not _skip_synth:
-                print(f"[{_ts()}] {self.emoji} 🔬 Synthesizer: 증거 기반 재해석 시작", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} Synthesizer: 증거 기반 재해석 시작", file=sys.stderr)
                 self._call_expert(ExpertType.SYNTHESIZER, ctx, rules_config)
             else:
-                print(f"[{_ts()}] {self.emoji} 🔬 Synthesizer 스킵됨", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} Synthesizer 스킵됨", file=sys.stderr)
                 self._emit_monitor("expert_phase", {"expert": "synthesizer", "status": "done", "skipped": True}, post_id=ctx.post_id)
 
         # Phase 3.6: Synthesizer 합의-이탈 검증
         # Decoder/Verifier가 합의한 작품을 Synthesizer가 다른 작품으로 바꿨는지 감지
         self._guard_synthesizer_override(ctx)
 
-        # Phase 4: Final Arbiter + Multi-Expert Deliberation (A+B+C)
+        # 4단계 · Arbiter 최종 판정과 전문가 합동 심의(A+B+C)
         if ExpertType.ARBITER in self.experts:
             _use_deliberation = os.getenv("DELIBERATION_ENABLED", "1") == "1"
             if _use_deliberation:
@@ -15958,7 +16199,7 @@ class Orchestrator:
         """Call an expert and persist result into the shared context."""
         expert = self.experts.get(expert_type)
         if not expert:
-            print(f"[{_ts()}] {self.emoji} ⚠️ {expert_type.value} 전문가 없음", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} [WARN] {expert_type.value} 전문가 없음", file=sys.stderr)
             return {}
 
         # 모니터 이벤트: 전문가 단계 시작
@@ -16021,7 +16262,7 @@ class Orchestrator:
                     rules_config.get("slang_dictionary", {}),
                     conversation_context=conv_summary,
                     session_knowledge=decoder_session_knowledge,
-                    ctx=ctx,  # suspected_titles initialization/update context
+                    ctx=ctx,  # suspected_titles 초기화 및 갱신 맥락
                     **community_kwargs,
                 )
             elif expert_type == ExpertType.VERIFIER:
@@ -16088,7 +16329,7 @@ class Orchestrator:
                         _added_platform += 1
                 if _added_platform > 0:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔗 Verifier에 플랫폼 증거 {_added_platform}건 강제 포함",
+                        f"[{_ts()}][{self.emoji}] Verifier에 플랫폼 증거 {_added_platform}건 강제 포함",
                         file=sys.stderr,
                     )
 
@@ -16135,7 +16376,7 @@ class Orchestrator:
                 ctx.token_usage["completion_tokens"] += completion_tok
                 ctx.token_usage["total_tokens"] += total_tok
 
-            # ⚡ Fix: 협력 Gatekeeper 리콜 시 key_terms/detected_entities 병합
+            # Fix: 협력 Gatekeeper 리콜 시 key_terms/detected_entities 병합
             # 2차 GK 결과가 1차보다 빈약하거나 누락되면 1차의 key_terms/entities가 유실됨
             if expert_type == ExpertType.GATEKEEPER:
                 prev_gk = ctx.get_expert_output(ExpertType.GATEKEEPER)
@@ -16163,7 +16404,7 @@ class Orchestrator:
                 try:
                     self._probe_verified_candidate_official_detail(ctx, result)
                 except Exception as exc:
-                    print(f"[{_ts()}] {self.emoji} ⚠️ candidate official probe 실패: {exc}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} [WARN] candidate official probe 실패: {exc}", file=sys.stderr)
             ctx.add_message(ExpertMessage(
                 from_expert=expert_type,
                 to_expert=None,
@@ -16178,8 +16419,8 @@ class Orchestrator:
 
         except Exception as e:
             import traceback
-            print(f"[{_ts()}] {self.emoji} ⚠️ {expert_type.value} 에러: {e}", file=sys.stderr)
-            print(f"[{_ts()}] {self.emoji} 📋 Traceback:", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} [WARN] {expert_type.value} 에러: {e}", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} Traceback:", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
             error_result = {"error": str(e)}
             # 에러 결과도 저장하여 다른 전문가가 상황 파악하도록
@@ -16212,12 +16453,12 @@ class Orchestrator:
 
             arbiter_expert = self.experts.get(ExpertType.ARBITER)
             if not arbiter_expert:
-                print(f"[{_ts()}] {self.emoji} ⚠️ Arbiter 전문가 없음 → 심의 불가", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} [WARN] Arbiter 전문가 없음 → 심의 불가", file=sys.stderr)
                 return
 
             llm_client = getattr(arbiter_expert, 'llm', None)
             if not llm_client:
-                print(f"[{_ts()}] {self.emoji} ⚠️ LLM 클라이언트 없음 → 기본 Arbiter로 폴백", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} [WARN] LLM 클라이언트 없음 → 기본 Arbiter로 폴백", file=sys.stderr)
                 self._call_expert(ExpertType.ARBITER, ctx, rules_config)
                 return
 
@@ -16228,7 +16469,7 @@ class Orchestrator:
             result = delib.run(ctx)
 
             if not result or "final_decision" not in result:
-                print(f"[{_ts()}] {self.emoji} ⚠️ Deliberation 실패 → 기본 Arbiter로 폴백", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} [WARN] Deliberation 실패 → 기본 Arbiter로 폴백", file=sys.stderr)
                 self._call_expert(ExpertType.ARBITER, ctx, rules_config)
                 return
 
@@ -16266,7 +16507,7 @@ class Orchestrator:
             _elapsed = _delib_meta.get("elapsed", 0)
             _ev_score = (_delib_meta.get("evidence_score") or {}).get("total_score", "?")
             print(
-                f"[{_ts()}] {self.emoji} ⚖️ Deliberation 완료: "
+                f"[{_ts()}] {self.emoji} Deliberation 완료: "
                 f"method={_method}, conflict={_conflict}, "
                 f"evidence_score={_ev_score}, elapsed={_elapsed}s",
                 file=sys.stderr,
@@ -16276,10 +16517,10 @@ class Orchestrator:
 
         except Exception as e:
             import traceback
-            print(f"[{_ts()}] {self.emoji} ⚠️ Deliberation 오류: {e}", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} [WARN] Deliberation 오류: {e}", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
             # 폴백: 기본 Arbiter 호출
-            print(f"[{_ts()}] {self.emoji} 🔄 기본 Arbiter로 폴백", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} 기본 Arbiter로 폴백", file=sys.stderr)
             self._call_expert(ExpertType.ARBITER, ctx, rules_config)
 
     def _decide_next_action(
@@ -16314,7 +16555,7 @@ class Orchestrator:
         if self._is_memory_query_settled_rejection(ctx):
             self._clear_memory_query_collaboration_requests(ctx)
             print(
-                f"[{_ts()}] {self.emoji} 🛡️ memory-query settled rejection → finalize",
+                f"[{_ts()}] {self.emoji} memory-query settled rejection → finalize",
                 file=sys.stderr,
             )
             return {"action": "finalize"}
@@ -16328,7 +16569,7 @@ class Orchestrator:
                 request_context = output.get("request_context") or {}
                 question = request_context.get("question", "")
 
-                # ⚡협력 요청 필드 즉시 클리어(무한 루프 방지)
+                # 협력 요청 필드 즉시 클리어(무한 루프 방지)
                 output["request_expert"] = None
                 output["request_reason"] = None
                 output["request_context"] = None
@@ -16337,17 +16578,17 @@ class Orchestrator:
                 request_key = f"{expert_type.value}::{requested}"
                 processed_requests = getattr(ctx, '_processed_requests', set())
 
-                # ⚡전체 협력 횟수 초과 시 무시
+                # 전체 협력 횟수 초과 시 무시
                 if total_collaborations >= MAX_TOTAL_COLLABORATIONS:
-                    print(f"[{_ts()}] {self.emoji} 🚫 협력 요청 무시 (전체 {total_collaborations}회 도달): {request_key}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} 협력 요청 무시 (전체 {total_collaborations}회 도달): {request_key}", file=sys.stderr)
                     continue
 
-                # ⚡같은 유형의 협력은 1번만
+                # 같은 유형의 협력은 1번만
                 if request_key in processed_requests:
                     print(f"[{_ts()}] {self.emoji} collaboration request ignored (already processed): {request_key}", file=sys.stderr)
                     continue
 
-                print(f"[{_ts()}] {self.emoji} 🔄 협력 요청 ({total_collaborations+1}/{MAX_TOTAL_COLLABORATIONS}): {request_key}", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} 협력 요청 ({total_collaborations+1}/{MAX_TOTAL_COLLABORATIONS}): {request_key}", file=sys.stderr)
                 print(f"[{_ts()}] {self.emoji}    이유: {reason}", file=sys.stderr)
                 if question:
                     print(f"[{_ts()}] {self.emoji}    질문: {question[:100]}", file=sys.stderr)
@@ -16358,7 +16599,7 @@ class Orchestrator:
                 if expert_type == ExpertType.VERIFIER and str(requested).lower() == ExpertType.DECODER.value:
                     ctx._pending_verifier_recheck = True
                     print(
-                        f"[{_ts()}] {self.emoji} 🔁 verifier->decoder 협력 감지: "
+                        f"[{_ts()}] {self.emoji} verifier->decoder 협력 감지: "
                         f"decoder 실행 후 verifier 재검증 예약",
                         file=sys.stderr,
                     )
@@ -16374,14 +16615,14 @@ class Orchestrator:
         if getattr(ctx, "_pending_verifier_recheck", False) and gk and dc:
             ctx._pending_verifier_recheck = False
             print(
-                f"[{_ts()}] {self.emoji} 🔁 예약된 verifier 재검증 실행",
+                f"[{_ts()}] {self.emoji} 예약된 verifier 재검증 실행",
                 file=sys.stderr,
             )
             return {"action": "call_expert", "expert": "verifier", "collaboration": True}
 
         # [Phase28] Critic은 Arbiter에 통합됨 — 별도 LLM 호출 불필요
         # Critic의 역할(메타데이터 추출, suspected_titles 정리)은 Arbiter.analyze()에서 코드레벨로 처리
-        # if vf and not cr:  # DEPRECATED
+        # 이전 조건인 if vf and not cr은 더 이상 사용하지 않는다.
 
         # === 3. Gatekeeper 다음 Decoder 실행 ===
         if not dc and gk:
@@ -16446,7 +16687,7 @@ class Orchestrator:
                         hit = sum(1 for bg in t_bigrams if bg in blob)
                         ratio = hit / len(t_bigrams)
                         if ratio >= 0.6:
-                            cnt += 0.5  # partial match → half credit
+                            cnt += 0.5  # 부분 일치는 절반만 반영한다.
             return int(cnt) if cnt == int(cnt) else cnt
 
         def _is_root_like(url: str) -> bool:
@@ -16528,7 +16769,7 @@ class Orchestrator:
                 _top_section = _top_section + _promote
                 import sys as _sys
                 print(
-                    f"[rerank] ♻️ Phase32 공식 플랫폼 URL 승격: "
+                    f"[rerank] Phase32 공식 플랫폼 URL 승격: "
                     f"{len(_promote)}건 (top {_TOP_N} 내 공식={len(_official_in_top)}→{len(_official_in_top)+len(_promote)})",
                     file=_sys.stderr,
                 )
@@ -16666,13 +16907,13 @@ class Orchestrator:
             sanitized.append(new_req)
         if dropped:
             print(
-                f"[{_ts()}] {self.emoji} ☠️ query poison drop({phase}): "
+                f"[{_ts()}] {self.emoji} query poison drop({phase}): "
                 f"{len(dropped)}건 {dropped[:4]}",
                 file=sys.stderr,
             )
         if rewritten:
             print(
-                f"[{_ts()}] {self.emoji} 🧼 query poison rewrite({phase}): "
+                f"[{_ts()}] {self.emoji} query poison rewrite({phase}): "
                 f"{len(rewritten)}건 {rewritten[:3]}",
                 file=sys.stderr,
             )
@@ -16789,7 +17030,7 @@ class Orchestrator:
         return False
 
     # ========================================================================
-    # 🔬 Deep Search: snippet 분석 + URL 페치 + 은어/작가 추가 검색
+    # Deep Search: snippet 분석 + URL 페치 + 은어/작가 추가 검색
     # ========================================================================
 
     # snippet에서 제목/작가/약칭 후보를 미리 추출해 LLM 기반 분석을 보강
@@ -16870,7 +17111,7 @@ class Orchestrator:
             ),
             re.UNICODE,
         ),
-        # NOTE:
+        # 주의
         # "X 총 N화" 패턴은 '들을', '모든', '무료' 같은 일반어를 작가명으로
         # 오인하는 비율이 높아 제거한다. 작가 추출은 "작가/저자" 명시 패턴에 한정.
     ]
@@ -16891,7 +17132,7 @@ class Orchestrator:
         gatekeeper_result: Dict[str, Any],
         ctx: Optional[ConversationContext] = None,
     ) -> Optional[Dict[str, Any]]:
-        """📌 검색 결과 snippet들을 LLM에 보내고, 게시글과 관련된 정보를 판별한다.
+        """검색 결과 snippet들을 LLM에 보내고, 게시글과 관련된 정보를 판별한다.
 
         기계적 정규식(`_extract_hints_from_snippets`)은 문맥을 모르기 때문에
         '즉사기하고 게임 형식으로' 작가(갸올)와 '즉사기하고 무림에 떨어졌다' 작가를
@@ -16931,7 +17172,7 @@ class Orchestrator:
         ]
         if len(_abbr_score_terms) > len(key_terms or []):
             print(
-                f"[{_ts()}] {self.emoji} 🔬 약칭 스코어 term 확장: "
+                f"[{_ts()}] {self.emoji} 약칭 스코어 term 확장: "
                 f"{len(key_terms or [])}→{len(_abbr_score_terms)}",
                 file=sys.stderr,
             )
@@ -17133,7 +17374,7 @@ class Orchestrator:
                     _dedup.append(_s)
                 selected_snippets = _dedup[:_SNIPPET_MAX_SLOTS]
                 print(
-                    f"[snippet_analyzer] ♻️ Phase32 공식 플랫폼 snippet 보충: "
+                    f"[snippet_analyzer] Phase32 공식 플랫폼 snippet 보충: "
                     f"+{len(_to_add)}건 (기존 {len(_official_in_sel)}→{len(_official_in_sel)+len(_to_add)})",
                     file=sys.stderr,
                 )
@@ -17401,7 +17642,7 @@ class Orchestrator:
                 penalty += 2.0
             return penalty
 
-        # ── 🔬 증거 정합성 사전 분석 (Evidence Alignment Pre-Analysis) ──
+        # ── 증거 정합성 사전 분석 (Evidence Alignment Pre-Analysis) ──
         # key_term별로:
         #   1. 약칭이 등장하는 snippet 수 집계
         #   2. 해당 snippet들에서 추출 가능한 후보 정식 제목과 약칭 score 계산
@@ -17482,13 +17723,13 @@ class Orchestrator:
 
         if _evidence_alignment_text:
             print(
-                f"[{_ts()}] {self.emoji} 🔬 증거 정합성 분석: "
+                f"[{_ts()}] {self.emoji} 증거 정합성 분석: "
                 f"{len(_evidence_alignment_lines)}줄 생성",
                 file=sys.stderr,
             )
 
         print(
-            f"[{_ts()}] {self.emoji} 🔬 snippet_analyzer 입력 정제: "
+            f"[{_ts()}] {self.emoji} snippet_analyzer 입력 정제: "
             f"raw={len(search_results[:40])}, selected={len(selected_snippets)}, "
             f"official_selected={sum(1 for x in selected_snippets if x.get('official_platform'))}, "
             f"wiki_selected={sum(1 for x in selected_snippets if x.get('official_wiki'))}, "
@@ -17787,14 +18028,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 abbr_clean = _re_post.sub(r'[^\uac00-\ud7a3A-Za-z0-9]', '', abbr)
                 if _re_post.search(r"(?:해|하다|한다|했다|된다|됐다|같다|죽는다|불쌍해|재밌다|재밌네)$", abbr_clean):
                     print(
-                        f"[{_ts()}] {self.emoji} 📌 서술형 줄임 제거: '{abbr}' → '{full}'",
+                        f"[{_ts()}] {self.emoji} 서술형 줄임 제거: '{abbr}' → '{full}'",
                         file=sys.stderr,
                     )
                     continue
                 # 일반명사는 줄임 매핑 키로 사용 불가
                 if abbr_clean in _SNIPPET_GENERIC_WORDS:
                     print(
-                        f"[{_ts()}] {self.emoji} 📌 일반명사 줄임 제거: '{abbr}' → '{full}'",
+                        f"[{_ts()}] {self.emoji} 일반명사 줄임 제거: '{abbr}' → '{full}'",
                         file=sys.stderr,
                     )
                     continue
@@ -17811,7 +18052,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 )
                 if abbr_clean not in _kt_set and not _has_role_bridge and not _matches_lead:
                     print(
-                        f"[{_ts()}] {self.emoji} 📌 위험 줄임 제거: '{abbr}' → '{full}' "
+                        f"[{_ts()}] {self.emoji} 위험 줄임 제거: '{abbr}' → '{full}' "
                         f"(key_terms없음)",
                         file=sys.stderr,
                     )
@@ -17821,7 +18062,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     continue
                 if is_snippet_artifact_title_expansion(abbr, full):
                     print(
-                        f"[{_ts()}] {self.emoji} 📌 표지/fanart 줄임 제거: '{abbr}' → '{full}'",
+                        f"[{_ts()}] {self.emoji} 표지/fanart 줄임 제거: '{abbr}' → '{full}'",
                         file=sys.stderr,
                     )
                     continue
@@ -17923,7 +18164,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     if _abbr_norm and _abbr_norm in _author_alias_term_norms:
                         _removed_author_alias_abbrevs += 1
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 author_alias 충돌 줄임 제거: "
+                            f"[{_ts()}] {self.emoji} author_alias 충돌 줄임 제거: "
                             f"'{_am.get('abbrev', '')}' → '{_am.get('full', '')}'",
                             file=sys.stderr,
                         )
@@ -17959,7 +18200,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         # 추가 검증: 작가 패턴 접미사 확인
                         if not any(_ia.strip().endswith(s) for s in ("작가", "작", "님")):
                             print(
-                                f"[{_ts()}] {self.emoji} 📌 irrelevant_authors에서 작품명 의심 제거: '{_ia}'",
+                                f"[{_ts()}] {self.emoji} irrelevant_authors에서 작품명 의심 제거: '{_ia}'",
                                 file=sys.stderr,
                             )
                             continue
@@ -17976,7 +18217,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 and not _title_grounded_in_post_main_context(_snippet_title_raw, valid_abbrevs)
             ):
                 print(
-                    f"[{_ts()}] {self.emoji} 🧹 snippet 제목 무효화(author_new_work): "
+                    f"[{_ts()}] {self.emoji} snippet 제목 무효화(author_new_work): "
                     f"'{_snippet_title_raw}' (제목은 '[작가약칭] 신작' 문맥이나 본문 직접 언급 없음)",
                     file=sys.stderr,
                 )
@@ -18129,7 +18370,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _id_title_norm = self._normalize_hint_text(_reverse_match_title)
                     _cand = candidate_map.get(_id_title_norm)
                     print(
-                        f"[{_ts()}] {self.emoji} ✅ Phase37 snippet canonical 승격: "
+                        f"[{_ts()}] {self.emoji} [OK] Phase37 snippet canonical 승격: "
                         f"'{_old_id}' → '{_reverse_match_title}' "
                         f"(reverse_abbr_score={_reverse_match_score:.2f})",
                         file=sys.stderr,
@@ -18215,13 +18456,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _cand = candidate_map[_id_title_norm]
                             _fuzzy_accepted = True
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ snippet alias-bridge 수용: "
+                                f"[{_ts()}] {self.emoji} [OK] snippet alias-bridge 수용: "
                                 f"'{_id_title_raw}' (official_evidence={_official_evidence}, safe_shape={_safe_shape})",
                                 file=sys.stderr,
                             )
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} ⏭️ snippet alias-bridge 보류: "
+                                f"[{_ts()}] {self.emoji} snippet alias-bridge 보류: "
                                 f"'{_id_title_raw}' (official_evidence={_official_evidence}, safe_shape={_safe_shape})",
                                 file=sys.stderr,
                             )
@@ -18265,14 +18506,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             }
                             _cand = candidate_map[_id_title_norm]
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ Phase32 snippet 제목 fuzzy 수용: "
+                                f"[{_ts()}] {self.emoji} [OK] Phase32 snippet 제목 fuzzy 수용: "
                                 f"'{_id_title_raw}' (abbr={_best_abbr_score:.2f}, "
                                 f"official_evidence={_official_evidence})",
                                 file=sys.stderr,
                             )
 
                     if not _fuzzy_accepted:
-                        # 🆕 Phase37 Fix: identified_title 자체가 검색 결과 내 정식 제목의 약칭인지 확인
+                        # Phase37 Fix: identified_title 자체가 검색 결과 내 정식 제목의 약칭인지 확인
                         # 예: identified_title="괴담텔기" → candidate_map에 "괴담 호텔 탈출기" 존재
                         # → abbreviation_match_score("괴담텔기", "괴담 호텔 탈출기") >= 0.70
                         # 이 경우 identified_title을 정식 제목으로 교체
@@ -18295,14 +18536,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             # candidate_map에 이미 존재하므로 _cand 설정
                             _cand = candidate_map.get(_rev_norm)
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ Phase37 snippet 역약칭 매칭: "
+                                f"[{_ts()}] {self.emoji} [OK] Phase37 snippet 역약칭 매칭: "
                                 f"'{_old_id}' → '{_reverse_match_title}' "
                                 f"(reverse_abbr_score={_reverse_match_score:.2f})",
                                 file=sys.stderr,
                             )
 
                     if not _fuzzy_accepted:
-                        # 🆕 Phase42a: 밈 합성 약어 분해 (Phase42 구출 전에 실행)
+                        # Phase42a: 밈 합성 약어 분해 (Phase42 구출 전에 실행)
                         # identified_title이 "모리엘루깐" 같은 밈 합성어이고
                         # key_term("엘루깐")이 합성어의 부분인 경우 → key_term을 개별 작품 약칭으로 사용
                         _meme_decomposed = False
@@ -18338,7 +18579,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                         _fuzzy_accepted = True
                                         _meme_decomposed = True
                                         print(
-                                            f"[{_ts()}] {self.emoji} 🏷️ Phase42a 밈 합성 약어 분해: "
+                                            f"[{_ts()}] {self.emoji} Phase42a 밈 합성 약어 분해: "
                                             f"'{_old_meme_title}' → key_term '{_kt_m}' "
                                             f"(개별 작품 약칭으로 사용, 밈 증거 확인됨)",
                                             file=sys.stderr,
@@ -18347,7 +18588,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                     if not _fuzzy_accepted:
                         # 검색 후보군에 없는 제목은 snippet 환각일 가능성이 높음
-                        # 🆕 Phase42: 무효화된 identified_title 대신 증거 정합성 기반 최적 후보 구출
+                        # Phase42: 무효화된 identified_title 대신 증거 정합성 기반 최적 후보 구출
                         _rescued_title = None
                         _rescued_score = 0.0
                         _rescued_reason = ""
@@ -18475,7 +18716,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 result["abbreviation_mappings"] = []
                             _cand = candidate_map.get(_rescued_norm)
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ Phase42 증거 기반 구출: "
+                                f"[{_ts()}] {self.emoji} [OK] Phase42 증거 기반 구출: "
                                 f"'{_id_title_raw}' → '{_rescued_title}' "
                                 f"({_rescued_reason})",
                                 file=sys.stderr,
@@ -18484,7 +18725,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             result["identified_title"] = None
                             result["abbreviation_mappings"] = []
                             print(
-                                f"[{_ts()}] {self.emoji} 🧹 snippet 제목 무효화: "
+                                f"[{_ts()}] {self.emoji} snippet 제목 무효화: "
                                 f"'{_id_title_raw}' (candidate_map 미존재, fuzzy 미통과, 구출 실패)",
                                 file=sys.stderr,
                             )
@@ -18524,7 +18765,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         result["identified_title"] = None
                         result["abbreviation_mappings"] = []
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 snippet 제목 무효화(wiki_only_weak): "
+                            f"[{_ts()}] {self.emoji} snippet 제목 무효화(wiki_only_weak): "
                             f"'{_id_title_raw}' (abbr={_abbr_best:.2f}, "
                             f"wiki_off={_wiki_off}, nonwiki_off={_nonwiki_off}, "
                             f"char_hits={_char_hits})",
@@ -18534,7 +18775,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         result["identified_title"] = None
                         result["abbreviation_mappings"] = []
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 snippet 제목 무효화(anchor_mismatch_wiki_only): "
+                            f"[{_ts()}] {self.emoji} snippet 제목 무효화(anchor_mismatch_wiki_only): "
                             f"'{_id_title_raw}' (max_anchor_abbr={_max_anchor_abbr:.2f}, "
                             f"wiki_off={_wiki_off}, nonwiki_off={_nonwiki_off})",
                             file=sys.stderr,
@@ -18565,13 +18806,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             result["identified_title"] = None
                             result["abbreviation_mappings"] = []
                             print(
-                                f"[{_ts()}] {self.emoji} 🧹 snippet 제목 무효화(author_like): "
+                                f"[{_ts()}] {self.emoji} snippet 제목 무효화(author_like): "
                                 f"'{_id_title_raw}' (author_ctx={_author_ctx}/{_cand_count}, "
                                 f"abbr={_abbr_best:.2f}, directive_post=True)",
                                 file=sys.stderr,
                             )
 
-                    # 🆕 Phase42: 형태소 교차검증 — LLM이 선택한 제목에 약칭의 핵심 서브토큰이 없고,
+                    # Phase42: 형태소 교차검증 — LLM이 선택한 제목에 약칭의 핵심 서브토큰이 없고,
                     # candidate_map에 더 높은 형태소 정합을 가진 대안이 있으면 교체.
                     # 예: "사펑 드래곤" → "사이버펑크 속 분탕용이 되었다" (드래곤 없음!)
                     #      candidate_map에 "사이버펑크 속 드래곤이 되었다" (드래곤 있음!) → 교체
@@ -18630,14 +18871,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                             {"abbrev": _abbr_key, "full": _better_cand}
                                         ]
                                     print(
-                                        f"[{_ts()}] {self.emoji} 🔄 Phase42 형태소 교차검증: "
+                                        f"[{_ts()}] {self.emoji} Phase42 형태소 교차검증: "
                                         f"'{_old_title}' (sub_hits={_current_hits}/{_total_subs}) → "
                                         f"'{_better_cand}' (sub_hits={_better_hits}/{_total_subs}, "
                                         f"abbr={_better_abbr:.2f})",
                                         file=sys.stderr,
                                     )
 
-                    # 🆕 Phase43: 유사 제목 Disambiguation — 같은 핵심 토큰을 공유하는
+                    # Phase43: 유사 제목 Disambiguation — 같은 핵심 토큰을 공유하는
                     # 유사 제목 2개 이상이 candidate_map에 존재할 때, 증거 점수가 더 높은
                     # 경쟁 후보로 교체한다.
                     # (예: "사이버펑크에서 드래곤을 주워버렸다" vs "사이버펑크 속 드래곤이 되었다")
@@ -18733,12 +18974,12 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                     if isinstance(_ea, dict) and _ea.get("full"):
                                         _ea["full"] = _rival_title
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🔄 Phase43 유사제목 disambiguation: "
+                                    f"[{_ts()}] {self.emoji} Phase43 유사제목 disambiguation: "
                                     f"'{_old_d}' → '{_rival_title}' ({_rival_reason})",
                                     file=sys.stderr,
                                 )
 
-            # Final guard covers fuzzy rescue and later rewrites, not just candidate_map insertion.
+            # candidate_map에 추가할 때뿐 아니라 유사도 기반 복구와 후속 수정에도 최종 검사를 적용한다.
             diagnostic_titles = []
             raw_ocr_snippet = {
                 key: result.get(key) for key in (
@@ -18795,7 +19036,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
             if category in NON_NOVEL_CATEGORIES:
                 print(
-                    f"[{_ts()}] {self.emoji} 📌 비소설 매체 감지: category={category}"
+                    f"[{_ts()}] {self.emoji} 비소설 매체 감지: category={category}"
                     f" -> identified_title/author invalidated",
                     file=sys.stderr,
                 )
@@ -18874,13 +19115,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             if self._normalize_hint_text(a) != _id_author_norm
                         ]
                     print(
-                        f"[{_ts()}] {self.emoji} 🧹 identified_author 근거 부족 제거: "
+                        f"[{_ts()}] {self.emoji} identified_author 근거 부족 제거: "
                         f"'{_id_author}' (title_linked_evidence 없음)",
                         file=sys.stderr,
                     )
 
             print(
-                f"[{_ts()}] {self.emoji} 📌 LLM snippet 분석 완료: "
+                f"[{_ts()}] {self.emoji} LLM snippet 분석 완료: "
                 f"title={result.get('identified_title')}, "
                 f"author={result.get('identified_author')}, "
                 f"category={category}, "
@@ -18889,11 +19130,11 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             )
             return result
         except Exception as e:
-            print(f"[{_ts()}] {self.emoji} ⚠️ LLM snippet 분석 실패 (fallback→기계적): {e}", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} [WARN] LLM snippet 분석 실패 (fallback→기계적): {e}", file=sys.stderr)
             return None
 
     # ────────────────────────────────────────────────────────────────
-    # 📄  LLM 기반 크롤링 페이지 분석
+    # LLM 기반 크롤링 페이지 분석
     # ────────────────────────────────────────────────────────────────
     def _page_analyzer_cache_key(
         self,
@@ -19210,7 +19451,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 if not isinstance(raw_result, dict):
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ page_analyzer[{page_idx+1}] 결과가 dict가 아님: "
+                        f"[{_ts()}] {self.emoji} [WARN] page_analyzer[{page_idx+1}] 결과가 dict가 아님: "
                         f"{type(raw_result)} ({url[:60]})",
                         file=sys.stderr,
                     )
@@ -19248,7 +19489,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
             except Exception as e:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚠️ page_analyzer[{page_idx+1}] 실패: {e} ({url[:60]})",
+                    f"[{_ts()}] {self.emoji} [WARN] page_analyzer[{page_idx+1}] 실패: {e} ({url[:60]})",
                     file=sys.stderr,
                 )
                 results.append(None)
@@ -19256,7 +19497,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         # 전체 결과 로그
         if results:
             print(
-                f"[{_ts()}] {self.emoji} 🤖 LLM 페이지 분석 완료 ({len(fetched_pages)}건 개별 호출): "
+                f"[{_ts()}] {self.emoji} LLM 페이지 분석 완료 ({len(fetched_pages)}건 개별 호출): "
                 + ", ".join(
                     f"[{i+1}] {r.get('page_type','?')}|title={r.get('novel_title','∅')}"
                     if r else f"[{i+1}] ∅"
@@ -19482,7 +19723,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 # ── 일반명사는 줄임 매핑 키로 사용 불가 ──
                 if kt_clean in _GENERIC_WORDS:
                     continue
-                # 🛡️ 짧은 key_term 가드: 2자 이하 key_term→제목 매핑은
+                # 짧은 key_term 가드: 2자 이하 key_term→제목 매핑은
                 # 일반명사→작품 우연 매칭 확률이 높으므로 KNOWN_ABBREVIATIONS에
                 # 등록된 경우만 허용한다.
                 # (예: '초식' → '5000살 먹은 초식 드래곤' 방지)
@@ -19661,7 +19902,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _removed_abbrevs = _before_abbrevs - len(abbreviation_hints)
             if _removed_titles or _removed_abbrevs:
                 print(
-                    f"[_extract_hints] ⚠️ 표지/fanart 산출물 힌트 제거: "
+                    f"[_extract_hints] [WARN] 표지/fanart 산출물 힌트 제거: "
                     f"title={_removed_titles}, abbrev={_removed_abbrevs}",
                     file=sys.stderr,
                 )
@@ -19692,7 +19933,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _removed = _before_authors - len(author_hints)
             if _removed > 0:
                 print(
-                    f"[_extract_hints] ⚠️ 작품명과 중복된 작가명 제거: {_removed}건",
+                    f"[_extract_hints] [WARN] 작품명과 중복된 작가명 제거: {_removed}건",
                     file=sys.stderr,
                 )
 
@@ -20360,7 +20601,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         "bridge_query": bridge_query,
                     })
                     print(
-                        f"[_extract_hints] 🌉 작가 브릿지 발견: "
+                        f"[_extract_hints] 작가 브릿지 발견: "
                         f"'{x_raw}' 작가 = '{author_z}' "
                         f"(경유: '{y_raw}')",
                         file=sys.stderr,
@@ -21104,10 +21345,9 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     seen_bridge_norms.add(work_norm)
                     bridge_works.append(work_raw)
 
-        # Official-detail search hits can guide a source-relation query. Their
-        # titles are search seeds only; a hit never establishes an alias or a
-        # publishable title/URL pair by itself. Deduping the display base also
-        # keeps edition variants from spending both alias-search slots.
+        # 공식 상세 페이지 검색 결과의 제목은 관계를 확인할 검색어로만 쓴다.
+        # 이 결과만으로 약칭이나 공개할 제목과 URL을 확정하지 않는다.
+        # 판본 차이로 검색 기회 두 번을 모두 쓰지 않도록 기본 표기 기준으로 중복을 제거한다.
         for sr in (search_results or [])[:25]:
             if not isinstance(sr, dict):
                 continue
@@ -21132,10 +21372,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if len(bridge_works) >= 2:
                 break
 
-        # A previously seen Munpia fanart result is a reason to look for a
-        # source page carrying the alias and the same work card. The old hit
-        # itself is not an alias assertion and cannot provide publication
-        # authority.
+        # 앞서 찾은 문피아 팬아트는 같은 작품 카드와 약칭을 담은 원문을 찾아볼 단서다.
+        # 기존 검색 결과만으로 약칭을 확정하거나 공개하지 않는다.
         fanart_work_norms: set[str] = set()
         private_fanart_rows = (
             getattr(ctx, "_candidate_only_fanart_search_rows", None) or []
@@ -21155,9 +21393,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 work_norm = self._normalize_search_term(work)
                 if work_norm and work_norm in title_norm:
                     fanart_work_norms.add(work_norm)
-        # The current Munpia article title can contain only the alias. It is
-        # still worth searching for the alias plus an independent official
-        # title, but that search seed grants no relation or title authority.
+        # 문피아 글 제목에 약칭만 있으면 별도로 확인한 공식 제목과 함께 검색해 본다.
+        # 검색어 자체는 관계나 제목을 확정하는 근거가 되지 않는다.
         for sr in private_fanart_rows[:8]:
             if not isinstance(sr, dict):
                 continue
@@ -21176,11 +21413,9 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if work_norm:
                     fanart_work_norms.add(work_norm)
 
-        # The first 25 general search rows can precede resolved-title results.
-        # Observe a bounded later window only for a paired, exact Munpia
-        # original-detail hit and Munpia fanart hit matching an existing alias
-        # mapping. These titles schedule a source-page lookup; they never
-        # establish the alias relation or become publication evidence.
+        # 정식 제목 검색 결과가 일반 검색 25건 뒤에 올 수 있다. 이후 일부 구간에서 기존 약칭에
+        # 정확히 부합하는 문피아 원작 상세 페이지와 팬아트가 함께 있는지만 확인한다.
+        # 두 제목은 원문 조회에만 쓰며 약칭 확정이나 공개 근거로 쓰지 않는다.
         late_fanart_source_works: Dict[str, str] = {}
         late_rows = [
             row for row in (search_results or [])[25:80]
@@ -21226,12 +21461,9 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     late_fanart_source_works[abbr_norm] = full
                     break
 
-        # A resolved-title batch may arrive after the bounded early rows
-        # without an abbreviation hint carrying its full title. A unique
-        # original Munpia detail plus a same-title Munpia fanart hit can still
-        # schedule a source-page lookup for a post-surface alias. The search
-        # pair is only a query seed; the fetched fanart card and original
-        # detail must establish the relation before any title is promoted.
+        # 앞쪽 결과에 정식 제목을 담은 약칭 단서가 없어도 뒤늦게 정식 제목 검색 결과가 올 수 있다.
+        # 문피아 원작 상세 페이지가 하나이고 같은 제목의 팬아트가 있으면 게시글 약칭으로 원문을 조회한다.
+        # 제목을 채택하려면 직접 읽은 팬아트 카드와 원작 상세 페이지에서 관계를 확인해야 한다.
         if not late_fanart_source_works and late_rows:
             source_work_pairs: Dict[str, str] = {}
             for row in late_rows:
@@ -21510,7 +21742,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if not title_norm:
                 continue
 
-            # Low-signal snippet-only title hints are noisy unless tied to current post terms.
+            # 게시글 용어와 연결되지 않은 검색 요약만으로는 제목을 신뢰하기 어렵다.
             tied_to_post = bool(
                 title_norm in post_text_norm
                 or any(kt and (kt in title_norm or title_norm in kt) for kt in key_terms_norm)
@@ -21600,7 +21832,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if (not existing) or (source_score > source_priority.get(str(existing.get("source", "")), 0)):
                 sanitized_authors[author_norm] = ah
 
-        # 🆕 Poison filter: 약칭 매핑에서 오염된 항목 제거
+        # Poison filter: 약칭 매핑에서 오염된 항목 제거
         # 1) abbrev가 장르 태그/일반 용어인 경우 (스포, 추천 등)
         # 2) full이 커뮤니티/갤러리 이름인 경우 (장르소설 마이너 갤러리 등)
         _POISON_ABBREV_TERMS = {
@@ -21656,7 +21888,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _known_match = bool(known_norm_map.get(abbrev_norm) == full_norm)
             _official_source = source_score >= 4
 
-            # 🆕 Poison filter 적용
+            # Poison filter 적용
             _is_poison = False
             # 1) abbrev가 장르 태그/일반 용어
             if abbrev_norm in _POISON_ABBREV_TERMS:
@@ -21684,7 +21916,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
             if _is_poison:
                 print(
-                    f"[_sanitize] 🧹 약칭 매핑 poison 제거: "
+                    f"[_sanitize] 약칭 매핑 poison 제거: "
                     f"'{ab.get('abbrev', '')}' → '{ab.get('full', '')}'",
                     file=sys.stderr,
                 )
@@ -21840,7 +22072,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 if _removed_titles or _removed_abbrev:
                     print(
-                        f"[{_ts()}] {self.emoji} 🧹 canonical hint 정리: "
+                        f"[{_ts()}] {self.emoji} canonical hint 정리: "
                         f"title_hints -{_removed_titles}, abbreviation_hints -{_removed_abbrev} "
                         f"(canonical='{canonical_clean}')",
                         file=sys.stderr,
@@ -21944,7 +22176,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 })
                 existing_suspect_norms.add(title_norm)
             print(
-                f"[{_ts()}] {self.emoji} 🔗 캐릭터 괄호형 작품 브리지 등록: "
+                f"[{_ts()}] {self.emoji} 캐릭터 괄호형 작품 브리지 등록: "
                 f"'{char}' → '{title}'",
                 file=sys.stderr,
             )
@@ -21974,10 +22206,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             post_text_parts.extend([c for c in ctx.comments if isinstance(c, str)])
         post_text_norm = self._normalize_hint_text(" ".join(post_text_parts))
 
-        # Some high-value character wiki hits can be filtered out of the hint
-        # packet by query-specific token filters. Re-scan the accumulated search
-        # results here, while still requiring the character anchor to appear in
-        # the actual post/comment text before registration.
+        # 검색어별 토큰 필터가 유용한 캐릭터 위키 결과를 누락할 수 있어 누적 결과를 다시 살핀다.
+        # 캐릭터 단서가 실제 게시글이나 댓글에 있을 때만 등록한다.
         extra_character_hints: List[Dict[str, Any]] = []
         seen_extra_character_hints = {
             (
@@ -22037,7 +22267,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 "abbreviation_hints": [],
             }
 
-        # Keep rejected raw hints outside the authoritative hint lists.
+        # 기각한 원본 단서는 검증된 단서 목록에 넣지 않는다.
         for key in ("ocr_diagnostic_title_hints", "ocr_diagnostic_alias_hints"):
             records = list(ctx.snippet_hints.get(key) or [])
             for record in hints.get(key) or []:
@@ -22390,8 +22620,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if not post_norm:
             return None
 
-        # Comments are intentionally excluded.  They may support later
-        # discourse analysis, but cannot open this missing-author probe.
+        # 댓글은 이후 담화 분석에서만 참고한다. 댓글만으로 누락된 작가를 조회하지 않는다.
         post_tokens = re.findall(r"[가-힣A-Za-z0-9]{2,32}", post_raw)
         post_token_norms = {
             self._normalize_hint_text(token)
@@ -22446,9 +22675,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 # otherwise be reparsed as the shorter author ``만화``.
                 if any(start >= left and end <= right for left, right in forward_spans):
                     continue
-                # The last title token in ``title 작가 : author`` can also
-                # match this reverse form.  The following colon/name proves
-                # that the same role label belongs to the forward label.
+                # ‘제목 작가 : 이름’의 마지막 제목 토큰도 역순 패턴에 걸릴 수 있다.
+                # 뒤에 콜론과 이름이 이어지면 정순 표기의 역할명으로 본다.
                 if re.match(rf"\s*(?:작가|글)\s*[:：]\s*{token}(?![가-힣A-Za-z0-9])", blob[end:]):
                     continue
                 found.append((match.group("name"), start, end))
@@ -22530,17 +22758,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             blob = _blob(item)
             blob_norm = self._normalize_hint_text(blob)
             if title_norm not in blob_norm:
-                # These rows cannot be the same target pair.  Their explicit
-                # title surfaces are still useful for the multi-work guard.
+                # 같은 대상 쌍이 될 수 없는 행이라도 명시된 제목은 여러 작품이 섞였는지 확인할 때 쓴다.
                 all_source_titles.update(_source_title_norms(item))
                 continue
             all_source_titles.update(_source_title_norms(item))
             labels = _labelled(blob)
             authors: Dict[str, Dict[str, Any]] = {}
             for raw, start, end in labels:
-                # This is an explicit labelled raw surface.  Preserve a
-                # meaningful name suffix such as ``만화작가`` locally; the
-                # global normalizer remains unchanged for every other path.
+                # 원문에 직접 표시된 ‘만화작가’ 같은 이름 접미사는 여기서만 보존한다. 공통 정규화 규칙은 유지한다.
                 author = raw.strip() if str(raw).endswith("작가") else self._normalize_author_candidate(raw)
                 author_norm = self._normalize_hint_text(author)
                 if not (2 <= len(author_norm) <= 16) or author_norm in title_norm:
@@ -22554,9 +22779,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 "authors": authors,
             })
 
-        # A source row must explicitly bind a post alias to the canonical
-        # title.  This deliberately does not consult possible_titles or any
-        # other model-generated candidate list.
+        # 출처 행이 게시글 약칭과 정식 제목을 직접 연결해야 한다.
+        # possible_titles 등 모델이 만든 후보 목록은 참고하지 않는다.
         if not canonical_surface:
             try:
                 from .verifier import VerifierExpert
@@ -22586,14 +22810,11 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if not alias_norms:
                 return None
 
-        # A post with an explicit comparison/list surface must not turn an
-        # author mention into a single-work probe.  The final check is made
-        # after the source author is selected so a title or author literally
-        # containing '비교' can also be masked.
+        # 비교나 목록임이 분명한 게시글에서는 작가 언급만으로 한 작품을 조회하지 않는다.
+        # 제목이나 작가명 자체에 포함된 ‘비교’를 가릴 수 있도록 출처의 작가를 선택한 뒤 최종 확인한다.
         target_surfaces = [title_norm, *alias_norms]
 
-        # If two saved work titles are independently present, keep the
-        # ambiguous post closed.  The target title itself is excluded.
+        # 대상 제목을 제외하고도 저장된 작품명이 두 개 이상 독립적으로 나타나면 조회하지 않는다.
         present_other_titles = {
             value for value in all_source_titles
             if value != title_norm and len(value) >= 4 and _has_post_surface(value)
@@ -22601,8 +22822,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if present_other_titles:
             return None
 
-        # Collect every labelled author on the target rows before filtering by
-        # post presence.  This blocks both cross-EID and same-EID collisions.
+        # 게시글 등장 여부를 따지기 전에 대상 행에 표시된 작가를 모두 모아 같은 EID 안팎의 충돌을 방지한다.
         all_authors: Dict[str, Dict[str, Any]] = {}
         for row in rows:
             for author_norm, info in row["authors"].items():
@@ -22635,14 +22855,12 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             media = " ".join(str(row["item"].get(key) or "") for key in (
                 "media_type", "content_type", "category", "page_type",
             )).lower()
-            # A media conflict is relevant only when it belongs to this row's
-            # title-author pair; unrelated body/caption text is not enough.
+            # 해당 행의 제목과 작가에 연결된 매체 충돌만 반영한다. 무관한 본문과 설명문은 제외한다.
             masked_pair_region = _masked_relation(core, [title_norm, author_norm])
             if any(marker in media or marker in masked_pair_region for marker in media_bad):
                 continue
-            # A marker directly attached to the target title or author belongs
-            # to this pair even when it sits outside the masked core.  Keep
-            # this local to the boundary; unrelated captions remain eligible.
+            # 가린 영역 밖에서도 제목이나 작가에 바로 붙은 표지는 이 쌍에 속한다.
+            # 무관한 설명문은 허용하도록 경계에만 적용한다.
             before_title = row["blob_norm"][:title_at]
             after_author = row["blob_norm"][author_at + len(author_norm):]
             if any(before_title.endswith(marker) for marker in media_bad):
@@ -22656,8 +22874,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if not pair_rows:
             return None
 
-        # An explicit post media marker cannot be overridden by a generic
-        # source-row novel label; this missing-author fallback stays closed.
+        # 게시글이 매체를 명시하면 출처 행의 일반 소설 표기로 뒤집지 않는다. 누락 작가 조회도 허용하지 않는다.
         post_media_text = _masked_relation(post_norm, [*target_surfaces, author_norm])
         post_has_bad_media = any(marker in post_media_text for marker in media_bad)
         if post_has_bad_media:
@@ -22723,7 +22940,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         post = getattr(ctx, "post_data", None) or {}
         if not isinstance(post, dict):
             return
-        # Use original text blocks, not enriched content or image/OCR fields.
+        # 보강한 내용이나 이미지, OCR 필드 대신 원본 텍스트 블록을 쓴다.
         blocks = post.get("content_blocks")
         plain = []
         for block in blocks if isinstance(blocks, list) else []:
@@ -22767,10 +22984,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if not aliases:
                 return []
 
-            # Mirror the closed assertion grammar of
-            # grounding.anticipation_search_probe without its stronger wiki,
-            # novel-document and author requirements.  This grants a single
-            # verification fetch, never work or publication authority.
+            # grounding.anticipation_search_probe의 명시적 진술 규칙을 따르되 위키, 소설 문서, 작가 요건은 제외한다.
+            # 검증용 조회 한 번만 허용하며 작품을 확정하거나 공개할 수는 없다.
             marker = r"(?:약칭|줄임말|통칭|별칭|약어)"
             subject = (
                 rf"(?:(?:이|본|해당)\s*(?:작품|소설)(?:의)?\s*|"
@@ -22819,8 +23034,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
             evidence_ids = []
             for row in rows:
-                # A search snippet that merely mentions the title (including
-                # recommendation lists and crossover prose) is not its page.
+                # 추천 목록이나 크로스오버 글처럼 제목만 언급한 검색 결과는 해당 작품의 페이지로 보지 않는다.
                 source_title = " ".join(ConversationContext._strip_search_title_chrome(
                     row.get("title")
                 ).split())
@@ -22873,7 +23087,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             ]
             if not independent or len({item["_evidence_id"] for item in independent}) != len(independent):
                 continue
-            # Recheck the original collector/fallback anchor without changing ctx.
+            # ctx를 바꾸지 않고 원래 수집 경로나 대체 경로의 단서를 재검사한다.
             anchor_view = copy(ctx)
             anchor_view.post_data = original_post
             anchor_view._filtered_official_recovery_batches = []
@@ -22906,8 +23120,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         or not self._is_novel_platform_url(url) or not self._is_novel_detail_url(url)):
                     continue
                 title = " ".join(ConversationContext._strip_search_title_chrome(preview.get("title")).split())
-                # A verifier title can select a same-call detail for a fetch,
-                # but cannot create the alias relation or publication evidence.
+                # Verifier의 제목으로 같은 호출의 상세 페이지를 골라 읽을 수 있다. 약칭 관계나 공개 근거는 별도로 확인한다.
                 if verifier_title and title != verifier_title:
                     continue
                 if (len(self._normalize_hint_text(title)) < 4
@@ -22918,22 +23131,19 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 alias_ids = [] if pair else _alias_source_ids(title, query, independent)
                 if not pair and not alias_ids:
                     continue
-                # Keep every source-supported raw detail in the ambiguity set,
-                # even if the legacy recovery deduplicator later suppresses it.
+                # 기존 복구 과정에서 중복으로 제거하더라도 출처가 뒷받침하는 원본 상세 페이지는 모두 모호성 판단에 포함한다.
                 author = pair["author"] if pair else ""
                 evidence_ids = pair["evidence_ids"] if pair else alias_ids
                 raw_key = (title, url, author)
                 choices.setdefault(raw_key, {"title": title, "item": None,
                                              "alias_fetch_only": not bool(pair)})
-                # Keep returned URLs tied to this strictly checked raw preview.
-                # Other same-normalized URLs in the batch are not interchangeable.
+                # 엄격히 확인한 원본 미리보기의 URL만 반환한다. 정규화 결과가 같아도 다른 URL로 바꾸지 않는다.
                 recovery_view._filtered_official_recovery_batches = [{**batch, "preview": [preview]}]
                 recovered = self._recover_filtered_official_previews(recovery_view, title, evidence_ids)
                 for item in recovered:
                     if item.get("url") != url:
                         continue
-                    # Distinct raw detail URLs may contain different query work IDs.
-                    # A generic URL deduplicator must not erase that ambiguity.
+                    # 원본 상세 URL마다 쿼리의 작품 ID가 다를 수 있으므로 일반 중복 제거로 이 차이를 지우지 않는다.
                     key = (title, item["url"], author)
                     choices[key] = {"title": title, "item": item,
                                     "alias_fetch_only": not bool(pair)}
@@ -22977,8 +23187,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     or not re.search(r"(?<![가-힣A-Za-z0-9])" + re.escape(official_author)
                                      + r"(?![가-힣A-Za-z0-9])", post_text)):
                 return
-            # These two sources remain distinct.  This row is a verified
-            # search candidate, never a same-EID title-author assertion.
+            # 두 출처를 구분한다. 이 행은 검증한 검색 후보이며 한 EID에서 제목과 작가를 함께 명시한 근거로는 쓰지 않는다.
             recovered["_filtered_recovery_alias_evidence"] = list(
                 recovered.pop("_filtered_recovery_pair_evidence", [])
             )
@@ -22987,7 +23196,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if isinstance(info, dict):
             if not hasattr(ctx, "fetched_page_info"):
                 ctx.fetched_page_info = []
-            ctx.fetched_page_info.append(info)
+            # 주 경로처럼 저자 근거를 다시 확인하고 요약한 복사본을 넣는다(원문 HTML 제외).
+            ctx.fetched_page_info.append(self._model_facing_fetch_result(url, info))
 
     def _probe_verified_candidate_official_detail(
         self,
@@ -23010,9 +23220,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if not title:
             self._probe_source_pair_filtered_detail(ctx, result)
             return
-        # A title-only verifier claim must still be able to consume a saved,
-        # source-bound alias row and its filtered official detail. The helper
-        # fetches and validates the page before adding a candidate.
+        # Verifier가 제목만 제시해도 출처가 연결된 약칭 행과 필터링한 공식 상세 결과를 활용할 수 있다.
+        # 후보를 추가하기 전에 페이지를 직접 읽고 검증한다.
         if not str(author_info.get("detected_author") or "").strip():
             self._probe_source_pair_filtered_detail(ctx, result)
         author = " ".join(str(author_info.get("detected_author") or "").split())
@@ -23075,7 +23284,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         attempted.add(pair_key)
         ctx._candidate_official_probe_pairs = attempted
         print(
-            f"[{_ts()}] {self.emoji} 🔗 structured candidate official probe: "
+            f"[{_ts()}] {self.emoji} structured candidate official probe: "
             f"title='{title}', pair_evidence={pair_evidence[:3]}",
             file=sys.stderr,
         )
@@ -23088,7 +23297,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             recovered = self._recover_filtered_official_previews(ctx, title, pair_evidence)
             if recovered:
                 print(
-                    f"[{_ts()}] {self.emoji} ♻️ structured filtered official recovery: "
+                    f"[{_ts()}] {self.emoji} structured filtered official recovery: "
                     f"title='{title}', recovered={len(recovered)}, "
                     f"pair_evidence={pair_evidence[:3]}", file=sys.stderr,
                 )
@@ -23121,7 +23330,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if isinstance(info, dict):
                 if not hasattr(ctx, "fetched_page_info"):
                     ctx.fetched_page_info = []
-                ctx.fetched_page_info.append(info)
+                # 주 경로처럼 저자 근거를 다시 확인하고 요약한 복사본을 넣는다(원문 HTML 제외).
+                ctx.fetched_page_info.append(self._model_facing_fetch_result(url, info))
 
     def _adaptive_query_chain(
         self,
@@ -23150,7 +23360,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         )
         if _limit_non_novel and not self._has_official_like_title_hints(snippet_hints):
             print(
-                f"[{_ts()}] {self.emoji} ⚡AdaptiveChain 스킵: {_limit_reason}",
+                f"[{_ts()}] {self.emoji} AdaptiveChain 스킵: {_limit_reason}",
                 file=sys.stderr,
             )
             return
@@ -23164,7 +23374,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             )
         ):
             print(
-                f"[{_ts()}] {self.emoji} ⚡AdaptiveChain 스킵: trope_generalization(no_official_hint)",
+                f"[{_ts()}] {self.emoji} AdaptiveChain 스킵: trope_generalization(no_official_hint)",
                 file=sys.stderr,
             )
             return
@@ -23174,7 +23384,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             exact_probe = self._source_bound_alias_official_detail_request(ctx, snippet_hints)
             if not gaps and not exact_probe:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 AdaptiveChain: 갭 없음 (round {round_idx})",
+                    f"[{_ts()}] {self.emoji} AdaptiveChain: 갭 없음 (round {round_idx})",
                     file=sys.stderr,
                 )
                 break
@@ -23190,7 +23400,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 if gap_type in {"no_official_url", "no_author"} and self._is_generic_topic_gap_term(gap_term):
                     print(
-                        f"[{_ts()}] {self.emoji} 🧯 AdaptiveChain generic gap_term 스킵: "
+                        f"[{_ts()}] {self.emoji} AdaptiveChain generic gap_term 스킵: "
                         f"type={gap_type}, term='{str(gap_term)[:80]}'",
                         file=sys.stderr,
                     )
@@ -23201,7 +23411,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     and not self._has_work_alias_character_context_for_seed(ctx, gap_term)
                 ):
                     print(
-                        f"[{_ts()}] {self.emoji} 🧯 AdaptiveChain low-specific 약칭 스킵: "
+                        f"[{_ts()}] {self.emoji} AdaptiveChain low-specific 약칭 스킵: "
                         f"term='{str(gap_term)[:80]}'",
                         file=sys.stderr,
                     )
@@ -23266,7 +23476,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 break
 
             print(
-                f"[{_ts()}] {self.emoji} 🔗 AdaptiveChain round {round_idx + 1}: "
+                f"[{_ts()}] {self.emoji} AdaptiveChain round {round_idx + 1}: "
                 f"{len(target_queries)} 보충 쿼리 ({', '.join(g['type'] for g in gaps[:3])})",
                 file=sys.stderr,
             )
@@ -23277,7 +23487,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if new_results:
                 added = ctx.add_search_results(new_results)
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 AdaptiveChain 결과 {added}건 추가",
+                    f"[{_ts()}] {self.emoji} AdaptiveChain 결과 {added}건 추가",
                     file=sys.stderr,
                 )
                 # 새 결과에서 힌트 재추출
@@ -23326,16 +23536,17 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             if fi and isinstance(fi, dict):
                                 if not hasattr(ctx, 'fetched_page_info'):
                                     ctx.fetched_page_info = []
-                                ctx.fetched_page_info.append(fi)
+                                # 주 경로처럼 저자 근거를 다시 확인하고 요약한 복사본을 넣는다(원문 HTML 제외).
+                                ctx.fetched_page_info.append(self._model_facing_fetch_result(fu, fi))
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🔗 AdaptiveChain fetch: {fu[:60]}",
+                                    f"[{_ts()}] {self.emoji} AdaptiveChain fetch: {fu[:60]}",
                                     file=sys.stderr,
                                 )
                         except Exception:
                             pass
             else:
-                # A clean zero-result site probe still permits the second
-                # source-bound title round. Other empty searches stop here.
+                # 사이트 검색이 정상적으로 끝나고 결과가 0건이면 출처에 연결된 제목으로 한 번 더 검색한다.
+                # 다른 이유로 결과가 비었으면 여기서 중단한다.
                 if (
                     exact_probe
                     and exact_probe.get("purpose") == "source_bound_exact_official_detail"
@@ -23508,7 +23719,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 _reject(item, "duplicate_final_url")
                 continue
             seen_final.add(final_url)
-            verified_info = dict(info)
+            # 채택 판정은 위에서 원본 응답으로 끝냈다. ctx에는 주 경로처럼 저자 근거를 요약한 복사본을 넣는다.
+            verified_info = self._model_facing_fetch_result(url, info)
             verified_info["url"] = final_url
             verified_info["source_url_original"] = url
             verified_info["_source_bound_direct_redirect_verified"] = bool(final_url != url)
@@ -23730,7 +23942,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         titles = {title for _, title in source_relations}
         if len(titles) != 1:
             return ""
-        # Conflicting explicit source relations leave the existing hypothesis alone.
+        # 명시된 출처 관계가 충돌하면 기존 가설을 유지한다.
         title = next(iter(titles))
         for alias_norm, _ in source_relations:
             alias_values = [
@@ -23884,8 +24096,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             and isinstance(receipt, dict)
             and receipt.get("run_id") == run_id
             and receipt.get("canonical_title") == clean_title
-            # search_budget_limit is a per-batch cap; cumulative post budget
-            # is enforced by _execute_searches, not by this producer.
+            # search_budget_limit은 묶음별 한도다. 게시글별 누적 한도는 _execute_searches에서 적용한다.
             and budget_limit > 0
         ):
             return {
@@ -24392,7 +24603,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             return
 
         print(
-            f"[{_ts()}] {self.emoji} 🔗 커뮤니티 체인 페치 시도: {len(_chain_urls)}건",
+            f"[{_ts()}] {self.emoji} 커뮤니티 체인 페치 시도: {len(_chain_urls)}건",
             file=sys.stderr,
         )
 
@@ -24443,13 +24654,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         _extracted_urls.append(_purl)
 
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 커뮤니티 체인 페치 완료: {_url[:60]}... "
+                    f"[{_ts()}] {self.emoji} 커뮤니티 체인 페치 완료: {_url[:60]}... "
                     f"→ titles={_extracted_titles[:3]}, urls={len(_extracted_urls)}",
                     file=sys.stderr,
                 )
             except Exception as e:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚠️ 커뮤니티 체인 페치 실패: {_url[:50]}... → {e}",
+                    f"[{_ts()}] {self.emoji} [WARN] 커뮤니티 체인 페치 실패: {_url[:50]}... → {e}",
                     file=sys.stderr,
                 )
 
@@ -24481,7 +24692,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if _followup_results:
                 _added = ctx.add_search_results(_followup_results)
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 커뮤니티 체인 후속 검색 결과: "
+                    f"[{_ts()}] {self.emoji} 커뮤니티 체인 후속 검색 결과: "
                     f"{_added}건 추가, 쿼리={[r['query'] for r in _followup_requests[:3]]}",
                     file=sys.stderr,
                 )
@@ -24515,7 +24726,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _prior_chars = _prior.get("character_hints") or []
             if _prior_abbrs or _prior_authors or _prior_chars:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧠 BatchMem 주입: "
+                    f"[{_ts()}] {self.emoji} BatchMem 주입: "
                     f"abbrevs={len(_prior_abbrs)}, authors={len(_prior_authors)}, chars={len(_prior_chars)}",
                     file=sys.stderr,
                 )
@@ -24549,7 +24760,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         }
         if len(_abbr_guard_terms) > len(key_terms or []):
             print(
-                f"[{_ts()}] {self.emoji} 🔀 key_terms 확장(guard): "
+                f"[{_ts()}] {self.emoji} key_terms 확장(guard): "
                 f"{len(key_terms or [])}→{len(_abbr_guard_terms)}",
                 file=sys.stderr,
             )
@@ -24643,7 +24854,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if _limit_non_novel_expansion_ds and not _has_official_platform_evidence(search_results):
             _allow_llm_snippet = False
             print(
-                f"[{_ts()}] {self.emoji} ⚡snippet_analyzer 스킵: "
+                f"[{_ts()}] {self.emoji} snippet_analyzer 스킵: "
                 f"non_novel_limit({_limit_non_novel_reason_ds}) + official_platform 증거 없음",
                 file=sys.stderr,
             )
@@ -25174,7 +25385,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             # 실질적 official_hit은 "공식 플랫폼(비-wiki)"만 허용한다.
             _official_title_hit = _official_platform_title_hit
 
-            # 🛡️ snippet identified_title 약칭 정합성 가드:
+            # snippet identified_title 약칭 정합성 가드:
             # LLM이 키워드와 정합성 낮은 제목(예: 즉사무림 → 실무림)을 고정하는 것을 차단한다.
             _title_literal_in_post = bool(_llm_title_norm and _llm_title_norm in _post_text_norm)
             _title_abbr_best = 0.0
@@ -25261,7 +25472,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _llm_pair_match = True
                     if (not _dict_pair_known) and _sc_pair < 0.55 and _official_wiki_title_hit:
                         print(
-                            f"[{_ts()}] {self.emoji} ℹ️ snippet 위키 약칭쌍 허용: "
+                            f"[{_ts()}] {self.emoji} snippet 위키 약칭쌍 허용: "
                             f"'{_ab_raw}' → '{_full_raw}' "
                             f"(score={_sc_pair:.2f}, official_wiki_hit=True)",
                             file=sys.stderr,
@@ -25286,7 +25497,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 ):
                     _strong_canonical_support = True
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ snippet canonical title support 유지: "
+                        f"[{_ts()}] {self.emoji} snippet canonical title support 유지: "
                         f"'{_llm_title_raw}' "
                         f"(platform_matches={_official_platform_match_count}, "
                         f"wiki_matches={_official_wiki_match_count}, "
@@ -25336,13 +25547,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 _llm_title_norm = self._normalize_hint_text(_llm_title_raw)
                 _title_abbr_best = max(_title_abbr_best, 0.55 if _canonical_rescue_abbrev else _title_abbr_best)
                 print(
-                    f"[{_ts()}] {self.emoji} ✅ snippet canonical override(derivative): "
+                    f"[{_ts()}] {self.emoji} [OK] snippet canonical override(derivative): "
                     f"'{_prev_llm_title}' → '{_canonical_rescue_title}' "
                     f"({_canonical_rescue_reason})",
                     file=sys.stderr,
                 )
 
-            # 🆕 밈 합성 약어 빠짐 감지:
+            # 밈 합성 약어 빠짐 감지:
             # snippet_analyzer가 "모리엘루깐" 같은 합성 밈 약어를 identified_title로 반환했지만,
             # key_term("엘루깐")이 합성어의 부분인 경우 → 개별 작품 약칭으로 인정
             _meme_compound_bypass = False
@@ -25382,14 +25593,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _llm_title_norm = _kt_norm
                             _title_abbr_best = 1.0  # key_term 자체가 title과 동일
                             print(
-                                f"[{_ts()}] {self.emoji} 🏷️ 밈 합성 약어 분해: "
+                                f"[{_ts()}] {self.emoji} 밈 합성 약어 분해: "
                                 f"'{llm_snippet_result.get('identified_title')}' "
                                 f"← 합성어에서 key_term '{_kt}' 추출 (밈 증거 확인됨)",
                                 file=sys.stderr,
                             )
                             break
 
-            # NOTE:
+            # 주의
             # official_hit(플랫폼/위키 결과 존재)만으로는 제목 확정을 허용하지 않는다.
             # "즉사무림 -> 실무림"처럼 표면 키워드 겹침으로 인한 오인 매칭을 막기 위해
             # 약칭 정합성(score)을 우선 적용한다.
@@ -25407,7 +25618,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _reason = "hard_mismatch" if _hard_mismatch else "weak_no_official"
                     if _preserve_current_identified_title:
                         print(
-                            f"[{_ts()}] {self.emoji} 🛡️ snippet current title 유지({_reason}): "
+                            f"[{_ts()}] {self.emoji} snippet current title 유지({_reason}): "
                             f"'{_llm_title_raw}' "
                             f"(platform_matches={_official_platform_match_count}, "
                             f"search_matches={_search_title_match_count})",
@@ -25421,7 +25632,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             else []
                         )
                         print(
-                            f"[{_ts()}] {self.emoji} ✅ snippet canonical rescue({_reason}): "
+                            f"[{_ts()}] {self.emoji} [OK] snippet canonical rescue({_reason}): "
                             f"'{_llm_title_raw}' → '{_canonical_rescue_title}' "
                             f"({_canonical_rescue_reason})",
                             file=sys.stderr,
@@ -25430,7 +25641,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         llm_snippet_result["identified_title"] = None
                         llm_snippet_result["abbreviation_mappings"] = []
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 snippet title 정합성 차단({_reason}): "
+                            f"[{_ts()}] {self.emoji} snippet title 정합성 차단({_reason}): "
                             f"'{_llm_title_raw}' (best_abbr={_title_abbr_best:.2f}, "
                             f"term='{_title_abbr_term or '-'}', official_hit={_official_title_hit}, "
                             f"official_wiki_hit={_official_wiki_title_hit}, "
@@ -25440,7 +25651,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 elif _not_seen_in_search:
                     if _preserve_current_identified_title:
                         print(
-                            f"[{_ts()}] {self.emoji} 🛡️ snippet current title 유지(not_seen): "
+                            f"[{_ts()}] {self.emoji} snippet current title 유지(not_seen): "
                             f"'{_llm_title_raw}' "
                             f"(platform_matches={_official_platform_match_count}, "
                             f"search_matches={_search_title_match_count})",
@@ -25454,7 +25665,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             else []
                         )
                         print(
-                            f"[{_ts()}] {self.emoji} ✅ snippet canonical rescue(not_seen): "
+                            f"[{_ts()}] {self.emoji} [OK] snippet canonical rescue(not_seen): "
                             f"'{_llm_title_raw}' → '{_canonical_rescue_title}' "
                             f"({_canonical_rescue_reason})",
                             file=sys.stderr,
@@ -25463,7 +25674,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         llm_snippet_result["identified_title"] = None
                         llm_snippet_result["abbreviation_mappings"] = []
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 snippet title 정합성 차단(not_seen): "
+                            f"[{_ts()}] {self.emoji} snippet title 정합성 차단(not_seen): "
                             f"'{_llm_title_raw}' (search_title_hit={_search_title_hit}, "
                             f"official_hit={_official_title_hit}, "
                             f"official_wiki_hit={_official_wiki_title_hit}, "
@@ -25475,7 +25686,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 llm_snippet_result["identified_title"] = None
                 llm_snippet_result["abbreviation_mappings"] = []
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ snippet identified_title 보수화: "
+                    f"[{_ts()}] {self.emoji} snippet identified_title 보수화: "
                     f"community-only + weak_anchor(title_only) -> '{_llm_title_raw}' 비확정 처리",
                     file=sys.stderr,
                 )
@@ -25506,7 +25717,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _pair_full_norm = self._normalize_hint_text(_pair_full)
                     if _pair_abbr_norm and _pair_abbr_norm in _author_alias_term_norms:
                         print(
-                            f"[{_ts()}] {self.emoji} 🧹 author_alias 우선: "
+                            f"[{_ts()}] {self.emoji} author_alias 우선: "
                             f"줄임 매핑 차단 '{pair[0]}' → '{pair[1]}'",
                             file=sys.stderr,
                         )
@@ -25536,14 +25747,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         )
                     ):
                         print(
-                            f"[{_ts()}] {self.emoji} 📌 장르 일반론 줄임 제거: "
+                            f"[{_ts()}] {self.emoji} 장르 일반론 줄임 제거: "
                             f"'{pair[0]}' → '{pair[1]}'",
                             file=sys.stderr,
                         )
                         continue
                     if _pair_risky_seed and (not _pair_full_in_post) and (not _pair_known):
                         print(
-                            f"[{_ts()}] {self.emoji} 📌 generic alias 줄임 제거: "
+                            f"[{_ts()}] {self.emoji} generic alias 줄임 제거: "
                             f"'{pair[0]}' → '{pair[1]}'",
                             file=sys.stderr,
                         )
@@ -25555,7 +25766,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             "source": "llm_snippet",
                         })
                         print(
-                            f"[{_ts()}] {self.emoji} 📌 LLM 줄임 매핑 추가: "
+                            f"[{_ts()}] {self.emoji} LLM 줄임 매핑 추가: "
                             f"'{pair[0]}' → '{pair[1]}'",
                             file=sys.stderr,
                         )
@@ -25578,13 +25789,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     })
                     existing_abbrevs.add(_pair_key)
                     print(
-                        f"[{_ts()}] {self.emoji} 🧩 term-role 작품 줄임 추가: "
+                        f"[{_ts()}] {self.emoji} term-role 작품 줄임 추가: "
                         f"'{_abbr}' → '{_full}'",
                         file=sys.stderr,
                     )
 
             # LLM 근거 작가로 author_hints 보강
-            # 🛡️ 작품명이 작가명으로 오인된 경우 차단
+            # 작품명이 작가명으로 오인된 경우 차단
             # 예: "정령의 경제학"은 작품명이지 작가명이 아님
             llm_author = llm_snippet_result.get("identified_author")
             if llm_author:
@@ -25627,7 +25838,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         if _la_norm and len(_la_norm) >= 4 and _la_norm in _th_norm:
                             _is_valid_author = False
                             print(
-                                f"[{_ts()}] {self.emoji} 🛡️ identified_author 차단: "
+                                f"[{_ts()}] {self.emoji} identified_author 차단: "
                                 f"'{llm_author}' (title_hint 부분문자열, 작가 패턴 미약)",
                                 file=sys.stderr,
                             )
@@ -25638,7 +25849,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     if not _confirmed_as_author:
                         _is_valid_author = False
                         print(
-                            f"[{_ts()}] {self.emoji} 🛡️ identified_author 차단: "
+                            f"[{_ts()}] {self.emoji} identified_author 차단: "
                             f"'{llm_author}' (5음절+, 작가 패턴 미확인 → 작품명 의심)",
                             file=sys.stderr,
                         )
@@ -25651,7 +25862,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if _is_valid_author and (not _author_in_post) and (not _confirmed_as_author):
                     _is_valid_author = False
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ identified_author 차단: "
+                        f"[{_ts()}] {self.emoji} identified_author 차단: "
                         f"'{llm_author}' (본문 앵커/작가 패턴 부재)",
                         file=sys.stderr,
                     )
@@ -25665,7 +25876,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         })
                 else:
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ identified_author 거부: "
+                        f"[{_ts()}] {self.emoji} identified_author 거부: "
                         f"'{llm_author}' (작품명으로 판단)",
                         file=sys.stderr,
                     )
@@ -25701,7 +25912,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     hints["author_hints"].append(_entry)
                     existing_author_norms.add(_author_norm)
                     print(
-                        f"[{_ts()}] {self.emoji} 🧩 term-role 작가 힌트 추가: "
+                        f"[{_ts()}] {self.emoji} term-role 작가 힌트 추가: "
                         f"'{_alias_term or _author_name}' → '{_author_name}'",
                         file=sys.stderr,
                     )
@@ -25718,15 +25929,15 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         })
                         existing_title_norms.add(_related_title_norm)
                         print(
-                            f"[{_ts()}] {self.emoji} 🧩 term-role 관련 작품 힌트 추가: "
+                            f"[{_ts()}] {self.emoji} term-role 관련 작품 힌트 추가: "
                             f"'{_alias_term or _author_name}' → '{_related_title}'",
                             file=sys.stderr,
                         )
 
-            # ⚡ 핵심: LLM이 무관하다고 판단한 작가를 기계적 힌트에서 제거
+            # 핵심: LLM이 무관하다고 판단한 작가를 기계적 힌트에서 제거
             irrelevant_authors = set(llm_snippet_result.get("irrelevant_authors") or [])
             if irrelevant_authors:
-                # 🔧 Fix G: Gatekeeper가 work_discussion + 캐릭터 3명 이상이면
+                # Fix G: Gatekeeper가 work_discussion + 캐릭터 3명 이상이면
                 # snippet_analyzer의 irrelevant_authors 판단을 무시
                 # (snippet_analyzer가 검색 결과만 보고 작가를 무관하다고 판단하는 오류 방지)
                 _gk_result_snip = getattr(ctx, 'gatekeeper_result', None) or {}
@@ -25736,7 +25947,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 if _gk_post_type_snip == "work_discussion" and len(_gk_chars_snip) >= 3:
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ irrelevant_authors 무시: "
+                        f"[{_ts()}] {self.emoji} irrelevant_authors 무시: "
                         f"GK=work_discussion + 캐릭터 {len(_gk_chars_snip)}명 → "
                         f"snippet의 무관 작가 판단 차단 ({irrelevant_authors})",
                         file=sys.stderr,
@@ -25752,7 +25963,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     removed = before_count - len(hints["author_hints"])
                     if removed > 0:
                         print(
-                            f"[{_ts()}] {self.emoji} 📌 LLM 무관 작가 제거: "
+                            f"[{_ts()}] {self.emoji} LLM 무관 작가 제거: "
                             f"{irrelevant_authors} ({removed}개)",
                             file=sys.stderr,
                         )
@@ -25760,7 +25971,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             # LLM 결과를 ctx에 저장 (Decoder가 활용)
             ctx.llm_snippet_analysis = llm_snippet_result
 
-            # ⚡snippet_analyzer가 비소설 매체 또는 장르 일반론으로 판단한 경우
+            # snippet_analyzer가 비소설 매체 또는 장르 일반론으로 판단한 경우
             _NON_NOVEL_CATS = {
                 "vocaloid_song",
                 "anime",
@@ -25773,7 +25984,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 "non_novel",
             }
 
-            # 🏷️ 장르 일반론 감지: snippet_analyzer가 게시글 의도를 genre_discussion으로 판단
+            # 장르 일반론 감지: snippet_analyzer가 게시글 의도를 genre_discussion으로 판단
             _hard_genre_generalization = False
             _skip_fetch_chain_for_genre_generalization = False
             _hard_non_novel_media = False
@@ -25791,7 +26002,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         f"snippet_analyzer: 게시글 의도=장르 일반론({_intent_reason[:80]}) → 특정 작품 매칭 주의"
                     )
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ snippet_analyzer 장르 일반론 감지: "
+                        f"[{_ts()}] {self.emoji} [WARN] snippet_analyzer 장르 일반론 감지: "
                         f"post_intent=genre_discussion → Decoder/Arbiter에 경고 전달 "
                         f"(reason: {_intent_reason[:60]})",
                         file=sys.stderr,
@@ -25802,7 +26013,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         "snippet_analyzer: 장르 일반론 신호가 있었지만 강한 작품 앵커가 있어 soft-warning으로 처리"
                     )
                     print(
-                        f"[{_ts()}] {self.emoji} ℹ️ snippet_analyzer 장르 경고 약화: "
+                        f"[{_ts()}] {self.emoji} snippet_analyzer 장르 경고 약화: "
                         f"strong_work_anchor 존재 → discourse_warning 미적용",
                         file=sys.stderr,
                     )
@@ -25812,7 +26023,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if not ctx.is_association_post:
                     ctx.is_association_post = True
                     print(
-                        f"[{_ts()}] {self.emoji} ❗snippet_analyzer 비소설 매체({_snippet_category}) "
+                        f"[{_ts()}] {self.emoji} [WARN] snippet_analyzer 비소설 매체({_snippet_category}) "
                         f"→ is_association_post=true 설정",
                         file=sys.stderr,
                     )
@@ -25844,7 +26055,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             }
             search_results = ctx.search_results
             print(
-                f"[{_ts()}] {self.emoji} 🔎 OCR 작가 교정 제한 검색: "
+                f"[{_ts()}] {self.emoji} OCR 작가 교정 제한 검색: "
                 f"query='{_retry_query}', added={_retry_added}, "
                 f"exact_detail={len(ctx._verified_image_author_correction_urls)}",
                 file=sys.stderr,
@@ -25873,7 +26084,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if _lock_author_candidate and _lock_author_supported:
                     setattr(ctx, "canonical_author_lock", _lock_author_candidate)
                 print(
-                    f"[{_ts()}] {self.emoji} 🔒 canonical lock 설정: "
+                    f"[{_ts()}] {self.emoji} canonical lock 설정: "
                     f"title='{_lock_title_candidate}'"
                     f"{f', author={_lock_author_candidate}' if (_lock_author_candidate and _lock_author_supported) else ''}",
                     file=sys.stderr,
@@ -25908,7 +26119,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             ]
             _removed_abbr = _before_abbr - len(hints["abbreviation_hints"])
             if _removed_abbr > 0:
-                print(f"[{_ts()}] {self.emoji} ⚡작가명→줄임 매핑 제거: {_known_authors} ({_removed_abbr}개)", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} 작가명→줄임 매핑 제거: {_known_authors} ({_removed_abbr}개)", file=sys.stderr)
 
         # 2) title_hints에서 나무위키 리비전 번호 정리
         for th in hints.get("title_hints", []):
@@ -25937,7 +26148,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _suppress_indirect_title_reinforcement = True
             _skip_fetch_chain_for_genre_generalization = True
             print(
-                f"[{_ts()}] {self.emoji} 🛡️ 비소설 매체 간접 보강 차단: "
+                f"[{_ts()}] {self.emoji} 비소설 매체 간접 보강 차단: "
                 f"category={_snippet_category}, "
                 f"title_hints -{_before_title_hint_cnt}, "
                 f"abbreviation_hints -{_before_abbr_hint_cnt}, "
@@ -26001,7 +26212,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _removed_abbr_hints = _before_abbr_hint_cnt - len(_genre_filtered_abbr_hints)
             if _removed_title_hints or _removed_abbr_hints:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧹 장르 일반론 hint 정리: "
+                    f"[{_ts()}] {self.emoji} 장르 일반론 hint 정리: "
                     f"title_hints -{_removed_title_hints}, abbreviation_hints -{_removed_abbr_hints}",
                     file=sys.stderr,
                 )
@@ -26011,7 +26222,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             ):
                 _suppress_indirect_title_reinforcement = True
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ 장르 일반론 간접 제목 보강 차단: "
+                    f"[{_ts()}] {self.emoji} 장르 일반론 간접 제목 보강 차단: "
                     f"title_hints={len(_genre_filtered_title_hints)}, "
                     f"abbreviation_hints={len(_genre_filtered_abbr_hints)}",
                     file=sys.stderr,
@@ -26023,7 +26234,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if _short_alias_bridge_fetch_lane:
                     if hints.get("fetchable_urls"):
                         print(
-                            f"[{_ts()}] {self.emoji} 🌉 short_alias_bridge: "
+                            f"[{_ts()}] {self.emoji} short_alias_bridge: "
                             f"장르 일반론 경고에도 커뮤니티 fetch 후보 {len(hints.get('fetchable_urls') or [])}건 보존",
                             file=sys.stderr,
                         )
@@ -26031,7 +26242,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 else:
                     if hints.get("fetchable_urls"):
                         print(
-                            f"[{_ts()}] {self.emoji} 🧪 장르 일반론 강신호: fetchable_urls {len(hints.get('fetchable_urls') or [])}건 제거",
+                            f"[{_ts()}] {self.emoji} 장르 일반론 강신호: fetchable_urls {len(hints.get('fetchable_urls') or [])}건 제거",
                             file=sys.stderr,
                         )
                     hints["title_hints"] = []
@@ -26068,14 +26279,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _removed_abbreviation_hints = _before_abbreviation_hints - len(_grounded_abbreviation_hints)
             if _removed_title_hints or _removed_abbreviation_hints:
                 print(
-                    f"[{_ts()}] {self.emoji} 🧹 author_new_work 제목 미상 보호: "
+                    f"[{_ts()}] {self.emoji} author_new_work 제목 미상 보호: "
                     f"title_hints -{_removed_title_hints}, abbreviation_hints -{_removed_abbreviation_hints}",
                     file=sys.stderr,
                 )
             if not _grounded_title_hints:
                 _suppress_indirect_title_reinforcement = True
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ author_new_work 간접 제목 보강 차단: "
+                    f"[{_ts()}] {self.emoji} author_new_work 간접 제목 보강 차단: "
                     f"제목 미상 문맥 → resolved/alias/fetch title reinforcement 억제",
                     file=sys.stderr,
                 )
@@ -26083,13 +26294,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         # 결과 로깅
         if hints["title_hints"]:
             titles_str = ", ".join(h["title"] for h in hints["title_hints"][:5])
-            print(f"[{_ts()}] {self.emoji} 🔬 snippet 제목 힌트: [{titles_str}]", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} snippet 제목 힌트: [{titles_str}]", file=sys.stderr)
         if hints["author_hints"]:
             authors_str = ", ".join(h["name"] for h in hints["author_hints"][:3])
-            print(f"[{_ts()}] {self.emoji} 🔬 snippet 작가 힌트: [{authors_str}]", file=sys.stderr)
+            print(f"[{_ts()}] {self.emoji} snippet 작가 힌트: [{authors_str}]", file=sys.stderr)
         if hints["abbreviation_hints"]:
             for ah in hints["abbreviation_hints"][:3]:
-                print(f"[{_ts()}] {self.emoji} 🔬 줄임 매핑: '{ah.get('abbrev')}' → '{ah.get('full')}'", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} 줄임 매핑: '{ah.get('abbrev')}' → '{ah.get('full')}'", file=sys.stderr)
 
         _cheap_adjacent_lane_ds = str(getattr(ctx, "search_budget_profile", "") or "") == "adjacent_meta_cheap"
 
@@ -26110,7 +26321,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         ):
             _resolved_preview = [req.get("query", "") for req in _resolved_title_requests[:4]]
             print(
-                f"[{_ts()}] {self.emoji} 🎯 resolved title 검증 검색 추가: "
+                f"[{_ts()}] {self.emoji} resolved title 검증 검색 추가: "
                 f"{len(_resolved_title_requests)}건, queries={_resolved_preview}",
                 file=sys.stderr,
             )
@@ -26123,7 +26334,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 _added_resolved = ctx.add_search_results(_resolved_title_results)
                 search_results = ctx.search_results
                 print(
-                    f"[{_ts()}] {self.emoji} 🎯 resolved title 결과 추가: "
+                    f"[{_ts()}] {self.emoji} resolved title 결과 추가: "
                     f"raw={len(_resolved_title_results)} -> added={_added_resolved}",
                     file=sys.stderr,
                 )
@@ -26143,7 +26354,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     ))
                 if self._has_official_like_title_hints(_ctx_hints_after_resolved):
                     print(
-                        f"[{_ts()}] {self.emoji} 🎯 resolved title 후 공식 힌트 확보",
+                        f"[{_ts()}] {self.emoji} resolved title 후 공식 힌트 확보",
                         file=sys.stderr,
                     )
 
@@ -26169,7 +26380,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         ):
             _bridge_preview = [req.get("query", "") for req in _alias_bridge_requests[:4]]
             print(
-                f"[{_ts()}] {self.emoji} 🌉 alias bridge 검색 추가: "
+                f"[{_ts()}] {self.emoji} alias bridge 검색 추가: "
                 f"{len(_alias_bridge_requests)}건, queries={_bridge_preview}",
                 file=sys.stderr,
             )
@@ -26186,15 +26397,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 )
                 if len(_filtered_alias_bridge_results) != len(_alias_bridge_results):
                     print(
-                        f"[{_ts()}] {self.emoji} 🌉 alias bridge 정합성 필터: "
+                        f"[{_ts()}] {self.emoji} alias bridge 정합성 필터: "
                         f"{len(_alias_bridge_results)} -> {len(_filtered_alias_bridge_results)}",
                         file=sys.stderr,
                     )
                 _alias_bridge_results = _filtered_alias_bridge_results
-            # A search hit can point to a different character's fanart. Use
-            # one native listing as an independent URL inventory even when a
-            # search hit exists, then pick one article URL before Phase32.
-            # Neither listing nor search titles establish an alias relation.
+            # 다른 캐릭터의 팬아트가 검색될 수 있어 사이트 목록을 한 번 조회해 URL을 별도로 수집한다.
+            # Phase32 전에 글 URL 하나를 고른다. 목록과 검색 결과 제목만으로 약칭을 확정하지 않는다.
             for _source_request in _alias_bridge_requests:
                 _source_query_text = str(_source_request.get("query") or "")
                 _native_query = re.fullmatch(
@@ -26231,7 +26440,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         )
                     except Exception as _native_exc:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚠️ Munpia 팬아트 목록 후보 탐색 실패: "
+                            f"[{_ts()}] {self.emoji} [WARN] Munpia 팬아트 목록 후보 탐색 실패: "
                             f"{type(_native_exc).__name__}", file=sys.stderr,
                         )
                 for _native_candidate in _native_candidates[:5]:
@@ -26278,7 +26487,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             dict(_selected_listing)
                         ]
                     print(
-                        f"[{_ts()}] {self.emoji} 📎 Munpia 팬아트 URL 후보: "
+                        f"[{_ts()}] {self.emoji} Munpia 팬아트 URL 후보: "
                         f"{_fanart_search_url}", file=sys.stderr,
                     )
                 break
@@ -26293,7 +26502,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if _added_alias_bridge:
                     ctx.alias_bridge_pending = True
                 print(
-                    f"[{_ts()}] {self.emoji} 🌉 alias bridge 결과 추가: "
+                    f"[{_ts()}] {self.emoji} alias bridge 결과 추가: "
                     f"raw={len(_alias_bridge_results)} -> added={_added_alias_bridge}",
                     file=sys.stderr,
                 )
@@ -26319,7 +26528,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if self._has_official_like_title_hints(_ctx_hints_after_bridge):
                     ctx.alias_bridge_pending = False
                     print(
-                        f"[{_ts()}] {self.emoji} 🌉 alias bridge 후 공식 힌트 확보 → pending 해제",
+                        f"[{_ts()}] {self.emoji} alias bridge 후 공식 힌트 확보 → pending 해제",
                         file=sys.stderr,
                     )
         elif (
@@ -26328,7 +26537,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             and (not self._has_official_like_title_hints(hints))
         ):
             print(
-                f"[{_ts()}] {self.emoji} 🌉 alias bridge 스킵: "
+                f"[{_ts()}] {self.emoji} alias bridge 스킵: "
                 f"queries=0, aliases={list((gatekeeper_result or {}).get('detected_entities', {}).get('possible_titles') or [])[:2]}, "
                 f"chars={list((gatekeeper_result or {}).get('detected_entities', {}).get('possible_characters') or [])[:2]}",
                 file=sys.stderr,
@@ -26370,7 +26579,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     continue
                 ctx.searched_queries.add(_namu_q)
                 print(
-                    f"[{_ts()}] {self.emoji} 🌿 namu.wiki 자동 검색: '{_namu_q}'",
+                    f"[{_ts()}] {self.emoji} namu.wiki 자동 검색: '{_namu_q}'",
                     file=sys.stderr,
                 )
                 try:
@@ -26385,7 +26594,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             hints.setdefault("fetchable_urls", []).insert(0, _nr_url)
                             _namu_found = True
                             print(
-                                f"[{_ts()}] {self.emoji} 🌿 namu.wiki URL 발견: {_nr_url[:80]}",
+                                f"[{_ts()}] {self.emoji} namu.wiki URL 발견: {_nr_url[:80]}",
                                 file=sys.stderr,
                             )
                             break
@@ -26396,13 +26605,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             search_results = ctx.search_results
                             if _n_added:
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🌿 namu 검색 결과 {_n_added}건 추가",
+                                    f"[{_ts()}] {self.emoji} namu 검색 결과 {_n_added}건 추가",
                                     file=sys.stderr,
                                 )
                         break
                 except Exception as e:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ namu.wiki 자동 검색 실패: {e}",
+                        f"[{_ts()}] {self.emoji} [WARN] namu.wiki 자동 검색 실패: {e}",
                         file=sys.stderr,
                     )
 
@@ -26412,7 +26621,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         _ordered_fetch_results = []
         _fallback_fetch_results: Dict[str, Dict[str, Any]] = {}
 
-        # 🔬 검색 결과 URL 인덱스 맵(content 보강용)
+        # 검색 결과 URL 인덱스 맵(content 보강용)
         url_to_idx: Dict[str, int] = {}
         for i, sr in enumerate(search_results):
             u = sr.get("url", "")
@@ -26511,7 +26720,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         ctx.comment_resolution_signal = bool(_self_resolution_platform_urls)
         if _comment_platform_urls:
             print(
-                f"[{_ts()}] {self.emoji} 🔗 본문·댓글 플랫폼 URL 발견: "
+                f"[{_ts()}] {self.emoji} 본문·댓글 플랫폼 URL 발견: "
                 f"{len(_comment_platform_urls)}건 → fetch 최우선 주입",
                 file=sys.stderr,
             )
@@ -26521,16 +26730,16 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _cpd = (_urlparse(_cpu).hostname or "")[:30]
                 except Exception:
                     _cpd = _cpu[:40]
-                print(f"[{_ts()}] {self.emoji}   📌 {_cpd}: {_cpu[:80]}", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} {_cpd}: {_cpu[:80]}", file=sys.stderr)
         if _self_comment_platform_urls:
             print(
-                f"[{_ts()}] {self.emoji} 🧷 작성자 댓글 플랫폼 URL 감지: "
+                f"[{_ts()}] {self.emoji} 작성자 댓글 플랫폼 URL 감지: "
                 f"{len(_self_comment_platform_urls)}건",
                 file=sys.stderr,
             )
         if _self_resolution_platform_urls:
             print(
-                f"[{_ts()}] {self.emoji} 🧩 댓글 해설형 self-supply 감지: "
+                f"[{_ts()}] {self.emoji} 댓글 해설형 self-supply 감지: "
                 f"{len(_self_resolution_platform_urls)}건",
                 file=sys.stderr,
             )
@@ -26543,27 +26752,27 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if _skip_fetch_chain_for_genre_generalization and not _comment_platform_urls:
             _fetch_candidates = []
             print(
-                f"[{_ts()}] {self.emoji} 🧪 장르 일반론 강신호: URL fetch/page_analyzer 스킵",
+                f"[{_ts()}] {self.emoji} 장르 일반론 강신호: URL fetch/page_analyzer 스킵",
                 file=sys.stderr,
             )
         if _suppress_indirect_title_reinforcement and not _short_alias_bridge_fetch_lane:
             if _comment_platform_urls:
                 _fetch_candidates = list(dict.fromkeys(_comment_platform_urls[:3]))
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ author_new_work fetch 제한: "
+                    f"[{_ts()}] {self.emoji} author_new_work fetch 제한: "
                     f"간접 후보 제거, 댓글/본문 직접 URL {len(_fetch_candidates)}건만 유지",
                     file=sys.stderr,
                 )
             else:
                 _fetch_candidates = []
                 print(
-                    f"[{_ts()}] {self.emoji} 🛡️ author_new_work fetch 스킵: "
+                    f"[{_ts()}] {self.emoji} author_new_work fetch 스킵: "
                     f"제목 미상 + 직접 플랫폼 URL 없음",
                     file=sys.stderr,
                 )
         elif _suppress_indirect_title_reinforcement and _short_alias_bridge_fetch_lane:
             print(
-                f"[{_ts()}] {self.emoji} 🌉 short_alias_bridge: "
+                f"[{_ts()}] {self.emoji} short_alias_bridge: "
                 f"간접 제목 보강은 차단하되 커뮤니티 fetch 후보는 유지",
                 file=sys.stderr,
             )
@@ -26571,7 +26780,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         if _cheap_adjacent_lane and not (_comment_platform_urls or _self_comment_platform_urls or _self_resolution_platform_urls):
             _fetch_candidates = []
             print(
-                f"[{_ts()}] {self.emoji} ⚡ adjacent_meta cheap lane: "
+                f"[{_ts()}] {self.emoji} adjacent_meta cheap lane: "
                 f"direct URL 없음 → fetch/page_analyzer 스킵",
                 file=sys.stderr,
             )
@@ -26625,7 +26834,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _fetch_candidates = list(dict.fromkeys(_fetch_candidates))[:5]
             if _fetch_candidates:
                 print(
-                    f"[{_ts()}] {self.emoji} 🔗 URL 페치 후보 폴백: "
+                    f"[{_ts()}] {self.emoji} URL 페치 후보 폴백: "
                     f"hints=0 -> search_results 기반 {len(_fetch_candidates)}건",
                     file=sys.stderr,
                 )
@@ -26672,7 +26881,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _fetch_candidates = _official_additions + _fetch_candidates
                     _fetch_candidates = list(dict.fromkeys(_fetch_candidates))
                     print(
-                        f"[{_ts()}] {self.emoji} ♻️ Phase32 page_analyzer 공식 플랫폼 URL 보충: "
+                        f"[{_ts()}] {self.emoji} Phase32 page_analyzer 공식 플랫폼 URL 보충: "
                         f"+{len(_official_additions)}건 (기존 공식={len(_existing_official_fetch)})",
                         file=sys.stderr,
                     )
@@ -26690,18 +26899,18 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
         if not fetch_fn:
             print(
-                f"[{_ts()}] {self.emoji} ℹ️ URL 페치 스킵: fetch_fn 미주입",
+                f"[{_ts()}] {self.emoji} URL 페치 스킵: fetch_fn 미주입",
                 file=sys.stderr,
             )
         elif not _fetch_candidates:
             print(
-                f"[{_ts()}] {self.emoji} ℹ️ URL 페치 스킵: fetchable URL 없음 "
+                f"[{_ts()}] {self.emoji} URL 페치 스킵: fetchable URL 없음 "
                 f"(search_results={len(search_results)})",
                 file=sys.stderr,
             )
         else:
             _fetch_success = 0
-            # 🏷️ URL 관련성 필터링: 줄임 매핑에서 근거한 작품과 관련된 URL 우선
+            # URL 관련성 필터링: 줄임 매핑에서 근거한 작품과 관련된 URL 우선
             _fetch_urls = list(_fetch_candidates)
 
             # 신뢰 가능한 제목 앵커 수집
@@ -26790,7 +26999,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 if _scored_urls:
                     _top_scores = [(u.split("/")[-1][:30], f"{s:.1f}") for u, s in _scored_urls[:6]]
-                    print(f"[{_ts()}] {self.emoji} 🎯 URL 관련성 필터링: {_top_scores}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} URL 관련성 필터링: {_top_scores}", file=sys.stderr)
             else:
                 _scored_urls = [(u, _query_overlap_score(u)) for u in _fetch_urls]
                 _scored_urls.sort(key=lambda x: x[1], reverse=True)
@@ -26800,8 +27009,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _fetch_urls = [u for u, _ in _scored_urls[:4]]
 
             if _fanart_search_url in _fetch_candidates:
-                # The linked official card may require one independent fetch.
-                # Reserve that last slot within the existing six-fetch budget.
+                # 연결된 공식 카드를 따로 읽어야 할 수 있어 기존 조회 한도 6회 중 마지막 한 번을 남겨 둔다.
                 _fetch_urls = _reserve_fanart_card_check_slot(
                     _fetch_urls, _fanart_search_url,
                 )
@@ -26819,13 +27027,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _original_fetch_count = len(_fetch_urls)
                     _fetch_urls = list(dict.fromkeys(_quarantine_priority))[:1]
                     print(
-                        f"[{_ts()}] {self.emoji} ✂️ quarantine fetch trim: "
+                        f"[{_ts()}] {self.emoji} quarantine fetch trim: "
                         f"{_original_fetch_count}→{len(_fetch_urls)}",
                         file=sys.stderr,
                     )
                 else:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚡ quarantine fetch/page_analyzer skip: "
+                        f"[{_ts()}] {self.emoji} quarantine fetch/page_analyzer skip: "
                         f"official/comment direct URL 없음",
                         file=sys.stderr,
                     )
@@ -26867,7 +27075,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 try:
                     if _trim_workers > 1 and len(_trim_payloads) >= 2:
                         print(
-                            f"[{_ts()}] {self.emoji} ⚙️ Phase32 BM25 트리밍 병렬 실행: "
+                            f"[{_ts()}] {self.emoji} Phase32 BM25 트리밍 병렬 실행: "
                             f"{len(_trim_payloads)}건 (workers={_trim_workers}, total_chars={_total_trim_chars:,})",
                             file=sys.stderr,
                         )
@@ -26892,7 +27100,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _trimmed_preview_by_index[_trim_idx] = _trimmed
                 except Exception as _trim_exc:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ Phase32 BM25 병렬 트리밍 실패 → 순차 fallback: {_trim_exc}",
+                        f"[{_ts()}] {self.emoji} [WARN] Phase32 BM25 병렬 트리밍 실패 → 순차 fallback: {_trim_exc}",
                         file=sys.stderr,
                     )
                     for _payload in _trim_payloads:
@@ -26912,9 +27120,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         raise fetch_error
                     if result and isinstance(result, dict):
                         if fetch_url == _fanart_search_url:
-                            # The source page is a private candidate receipt only.
-                            # Its generic platform metadata and page text must not
-                            # become model-facing title hints or fetched_page_info.
+                            # 출처 페이지는 내부 후보의 증빙으로만 쓴다. 플랫폼 메타데이터와 본문은
+                            # 모델에 전달하는 제목 단서나 fetched_page_info에 넣지 않는다.
                             continue
                         from ..grounding.munpia_author_byline import (
                             compact_byline, model_facing_author_metadata, qualify_munpia_fetch,
@@ -26935,7 +27142,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         _orig_len = _trim_input_lens.get(fetch_index, len(result.get("text") or ""))
                         if _orig_len > _MAX_TEXT_PREVIEW:
                             print(
-                                f"[{_ts()}] {self.emoji} ✂️ BM25 트리밍: "
+                                f"[{_ts()}] {self.emoji} BM25 트리밍: "
                                 f"{_orig_len:,}자→{len(text_preview):,}자 (query='{_query_for_trim[:40]}')",
                                 file=sys.stderr,
                             )
@@ -26948,8 +27155,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             fetched_entry["structured_info"] = model_facing_author_metadata(structured)
                             untrusted_fetch = fetched_entry["_candidate_preservation_untrusted_fetch"]
                             fetched_info.append(fetched_entry)
-                            # Keep the source-native lead outside fetched_page_info: that
-                            # preview is also used by model-facing context construction.
+                            # fetched_page_info는 모델 입력에도 쓰이므로 원문 첫머리는 따로 보관한다.
                             raw_text = result.get("text")
                             if isinstance(raw_text, str) and raw_text and not untrusted_fetch:
                                 receipts = getattr(ctx, "_candidate_preservation_raw_detail_receipts", None)
@@ -26972,7 +27178,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                         re.sub(r'\s+', '', _dead_title.lower())
                                     )
                                 print(
-                                    f"[{_ts()}] {self.emoji} ❌ Phase34 삭제/미존재 작품 감지: "
+                                    f"[{_ts()}] {self.emoji} [ERR] Phase34 삭제/미존재 작품 감지: "
                                     f"content_status={_cs}, title='{_dead_title}' ← {fetch_url[:60]}",
                                     file=sys.stderr,
                                 )
@@ -27026,7 +27232,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                         })
                             else:
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🚫 Phase34: 삭제 콘텐츠 → "
+                                    f"[{_ts()}] {self.emoji} Phase34: 삭제 콘텐츠 → "
                                     f"title_hints 추가 스킵 ({fetch_url[:60]})",
                                     file=sys.stderr,
                                 )
@@ -27050,7 +27256,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                         "url": fetch_url,
                                     })
                                     print(
-                                        f"[{_ts()}] {self.emoji} 📌 커뮤니티 글에서 소설 제목 채굴: "
+                                        f"[{_ts()}] {self.emoji} 커뮤니티 글에서 소설 제목 채굴: "
                                         f"'{_mined_title}' ← {fetch_url[:60]}",
                                         file=sys.stderr,
                                     )
@@ -27067,7 +27273,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                             domain = result.get("domain", "")
 
-                            # 🔬 핵심: fetch 본문으로 search_results의 content 보강
+                            # 핵심: fetch 본문으로 search_results의 content 보강
                             # ── 보강 시 크기 제한: 8K 이내로 (토큰 오버플로 방지) ──
                             _MAX_ENRICHED_CONTENT = 8000
                             if fetch_url in url_to_idx and text_preview:
@@ -27086,17 +27292,17 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                         enriched += f"[본문] {text_preview[:500]}"
                                     search_results[idx]["content"] = enriched
                                     print(
-                                        f"[{_ts()}] {self.emoji} 📝 content 보강: "
+                                        f"[{_ts()}] {self.emoji} content 보강: "
                                         f"{len(old_content)}자→{len(search_results[idx]['content'])}자({domain})",
                                         file=sys.stderr
                                     )
 
                             _fm = structured.get('fetch_method', 'httpx')
-                            _fm_icon = '🤖' if _fm == 'crawl4ai' else '📡'
+                            _fm_icon = 'browser' if _fm == 'crawl4ai' else 'HTTP'
                             _src_label = 'SearXNG fallback' if result.get('fallback') else _fm
                             _pt_label = structured.get('page_type', '?')
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ URL 페치 완료: {domain} "
+                                f"[{_ts()}] {self.emoji} [OK] URL 페치 완료: {domain} "
                                 f"[{_fm_icon} {_src_label}] "
                                 f"(제목={structured.get('page_title') or structured.get('title', '?')}, "
                                 f"작가={structured.get('author', '?')}, "
@@ -27106,7 +27312,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _fetch_success += 1
                             _fetch_tried_urls.add(fetch_url)
                 except Exception as e:
-                    print(f"[{_ts()}] {self.emoji} ⚠️ URL 페치 실패: {fetch_url} → {e}", file=sys.stderr)
+                    print(f"[{_ts()}] {self.emoji} [WARN] URL 페치 실패: {fetch_url} → {e}", file=sys.stderr)
 
             # ── Fallback: novel_page 결과가 없으면 추가 후보 시도 ──
             _has_novel_page = any(
@@ -27121,7 +27327,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 ][:2]
                 if _fallback_urls:
                     print(
-                        f"[{_ts()}] {self.emoji} 🔄 novel_page 미발견 → "
+                        f"[{_ts()}] {self.emoji} novel_page 미발견 → "
                         f"fallback {len(_fallback_urls)}건 추가 시도",
                         file=sys.stderr,
                     )
@@ -27143,34 +27349,32 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 ))
                                 domain = result.get("domain", "")
                                 _fm = structured.get('fetch_method', 'httpx')
-                                _fm_icon = '🤖' if _fm == 'crawl4ai' else '📡'
+                                _fm_icon = 'browser' if _fm == 'crawl4ai' else 'HTTP'
                                 print(
-                                    f"[{_ts()}] {self.emoji} ✅ Fallback 페치: {domain} "
+                                    f"[{_ts()}] {self.emoji} [OK] Fallback 페치: {domain} "
                                     f"[{_fm_icon}] (title={structured.get('title', '?')}, "
                                     f"page_type={structured.get('page_type', '?')})",
                                     file=sys.stderr,
                                 )
                                 _fetch_success += 1
                     except Exception as e:
-                        print(f"[{_ts()}] {self.emoji} ⚠️ Fallback 페치 실패: {fb_url} → {e}", file=sys.stderr)
+                        print(f"[{_ts()}] {self.emoji} [WARN] Fallback 페치 실패: {fb_url} → {e}", file=sys.stderr)
 
             if _fetch_success == 0:
                 print(
-                    f"[{_ts()}] {self.emoji} ℹ️ URL 페치 결과: 성공 0건 "
+                    f"[{_ts()}] {self.emoji} URL 페치 결과: 성공 0건 "
                     f"(후보={min(len(_fetch_urls), 4)}건 시도)",
                     file=sys.stderr,
                 )
 
-        # The fanart relation stays in a private candidate receipt. Search
-        # snippets and trimmed page text never substitute for the original HTML.
+        # 팬아트 관계는 내부 후보 증빙에만 남긴다. 검색 요약이나 잘라낸 본문으로 원본 HTML을 대체하지 않는다.
         if _fanart_search_url and fetch_fn:
             _fanart_fetch_results = {
                 url: result for _, url, result, error in _ordered_fetch_results
                 if error is None and isinstance(result, dict)
             }
-            # A card fetched in the Phase32 fallback is still this run's
-            # response. Re-fetching it here turns its cache metadata into a
-            # replay and would discard an otherwise verified private pair.
+            # Phase32 대체 경로에서 읽은 카드도 이번 실행의 응답이다. 다시 조회하면 캐시 재생으로 기록돼
+            # 이미 검증한 내부 후보 쌍이 폐기될 수 있다.
             for _fallback_url, _fallback_result in _fallback_fetch_results.items():
                 _fanart_fetch_results.setdefault(_fallback_url, _fallback_result)
             def _private_fetch_meta(_url: str, _result: Any) -> Dict[str, Any]:
@@ -27243,7 +27447,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if _cheap_adjacent_lane and not _comment_platform_urls:
                 _need_llm_analysis = []
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡ adjacent_meta cheap lane: "
+                    f"[{_ts()}] {self.emoji} adjacent_meta cheap lane: "
                     f"page_analyzer 스킵",
                     file=sys.stderr,
                 )
@@ -27268,10 +27472,9 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             si["page_type"] = llm_page_type
                             si["page_type_source"] = _analysis_source
                             if old_pt != llm_page_type:
-                                _tag = "⚡" if _is_fast_path else "🤖"
                                 _source_label = "fast-path" if _is_fast_path else "LLM"
                                 print(
-                                    f"[{_ts()}] {self.emoji} {_tag} {_source_label} page_type 재판정: "
+                                    f"[{_ts()}] {self.emoji} {_source_label} page_type 재판정: "
                                     f"{old_pt}→{llm_page_type} ({_fi_url[:50]})",
                                     file=sys.stderr,
                                 )
@@ -27293,7 +27496,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                     re.sub(r'\s+', '', _dead_t.lower())
                                 )
                             print(
-                                f"[{_ts()}] {self.emoji} ❌ Phase34 LLM 삭제 판정: "
+                                f"[{_ts()}] {self.emoji} [ERR] Phase34 LLM 삭제 판정: "
                                 f"content_status={llm_content_status} "
                                 f"(기존={old_cs}), title='{_dead_t}' ← {_fi_url[:50]}",
                                 file=sys.stderr,
@@ -27301,7 +27504,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         elif llm_content_status == "active" and si.get("content_status") in ("deleted", "unavailable"):
                             # 패턴 감지는 delete라 했지만 LLM이 active라 하면 → LLM 우선
                             print(
-                                f"[{_ts()}] {self.emoji} ✅ Phase34 LLM이 active 재판정: "
+                                f"[{_ts()}] {self.emoji} [OK] Phase34 LLM이 active 재판정: "
                                 f"기존 content_status={si.get('content_status')} → active ({_fi_url[:50]})",
                                 file=sys.stderr,
                             )
@@ -27328,19 +27531,19 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                     "url": _fi_url,
                                 })
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🤖 LLM 페이지 분석 제목: "
+                                    f"[{_ts()}] {self.emoji} LLM 페이지 분석 제목: "
                                     f"'{llm_novel_title}' ← {_fi_url[:50]}",
                                     file=sys.stderr,
                                 )
                             elif not _is_llm_dead and _is_fast_path:
                                 print(
-                                    f"[{_ts()}] {self.emoji} ⚡ fast-path 페이지 분석 제목 유지: "
+                                    f"[{_ts()}] {self.emoji} fast-path 페이지 분석 제목 유지: "
                                     f"'{llm_novel_title}' ← {_fi_url[:50]}",
                                     file=sys.stderr,
                                 )
                             else:
                                 print(
-                                    f"[{_ts()}] {self.emoji} 🚫 Phase34: 삭제 콘텐츠 LLM 제목 "
+                                    f"[{_ts()}] {self.emoji} Phase34: 삭제 콘텐츠 LLM 제목 "
                                     f"'{llm_novel_title}' → title_hints 추가 차단 ({_fi_url[:50]})",
                                     file=sys.stderr,
                                 )
@@ -27393,7 +27596,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             _removed_ah = _before_ah - len(hints["abbreviation_hints"])
             if _removed_th > 0 or _removed_ah > 0:
                 print(
-                    f"[{_ts()}] {self.emoji} 🚫 Phase34 삭제 콘텐츠 hints 정리: "
+                    f"[{_ts()}] {self.emoji} Phase34 삭제 콘텐츠 hints 정리: "
                     f"title_hints -{_removed_th}, abbreviation_hints -{_removed_ah}, "
                     f"dead_titles={_dead_titles}",
                     file=sys.stderr,
@@ -27442,7 +27645,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 "url": _fi_url,
                             })
                             print(
-                                f"[{_ts()}] {self.emoji} 🔬 post-fetch 약칭 발견: "
+                                f"[{_ts()}] {self.emoji} post-fetch 약칭 발견: "
                                 f"'{abbr_cand}' ← {_fi_url[:60]}",
                                 file=sys.stderr,
                             )
@@ -27482,7 +27685,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     continue
                 ctx.searched_queries.add(bq)
                 print(
-                    f"[{_ts()}] {self.emoji} 🌉 작가 브릿지 검색: '{bq}' "
+                    f"[{_ts()}] {self.emoji} 작가 브릿지 검색: '{bq}' "
                     f"('{bk}' 작가 = '{ba}', 경유: '{bridge.get('bridge_work', '')}')",
                     file=sys.stderr,
                 )
@@ -27496,7 +27699,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         _added_bridge = ctx.add_search_results(bridge_results)
                         search_results = ctx.search_results
                         print(
-                            f"[{_ts()}] {self.emoji} 🌉 작가 브릿지 결과 추가: "
+                            f"[{_ts()}] {self.emoji} 작가 브릿지 결과 추가: "
                             f"raw={len(bridge_results)} -> added={_added_bridge}",
                             file=sys.stderr,
                         )
@@ -27569,24 +27772,24 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 }],
                             }, key_terms, post_data=post_data)
                             print(
-                                f"[{_ts()}] {self.emoji} 🌉 브릿지 정식 제목 발견: "
+                                f"[{_ts()}] {self.emoji} 브릿지 정식 제목 발견: "
                                 f"'{bk}' → '{_bridge_title_found}' (작가: {ba})",
                                 file=sys.stderr,
                             )
                         else:
                             print(
-                                f"[{_ts()}] {self.emoji} 🌉 브릿지 검색 완료 (정식 제목 미확인, "
+                                f"[{_ts()}] {self.emoji} 브릿지 검색 완료 (정식 제목 미확인, "
                                 f"결과 {len(bridge_results)}건 추가)",
                                 file=sys.stderr,
                             )
                 except Exception as e:
                     print(
-                        f"[{_ts()}] {self.emoji} ⚠️ 브릿지 검색 실패: {bq} → {e}",
+                        f"[{_ts()}] {self.emoji} [WARN] 브릿지 검색 실패: {bq} → {e}",
                         file=sys.stderr,
                     )
 
         # ── 3단계: 작가명으로 2차 검색 수행 ──
-        # ⚠️ 줄임 매핑의 정식 제목과 같은 snippet에서 발견된 작가만 검색(무관 작가 방지)
+        # 줄임 매핑의 정식 제목과 같은 snippet에서 발견된 작가만 검색(무관 작가 방지)
         # 예: "즉사무림" → "즉사기하고 무림에 떨어졌다" 매핑 등
         #     "즉사기하고 게임 형식으로" 작가(갸올)는 무관하므로 제외
         additional_searches = []
@@ -27621,13 +27824,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if _force:
                 _suppress_aggressive = False
                 print(
-                    f"[{_ts()}] {self.emoji} 🔓Deep Search 확장 스킵 해제: "
+                    f"[{_ts()}] {self.emoji} Deep Search 확장 스킵 해제: "
                     f"{_suppress_reason} -> {_force_reason}",
                     file=sys.stderr,
                 )
             else:
                 print(
-                    f"[{_ts()}] {self.emoji} ⚡Deep Search 확장 스킵: {_suppress_reason}",
+                    f"[{_ts()}] {self.emoji} Deep Search 확장 스킵: {_suppress_reason}",
                     file=sys.stderr,
                 )
 
@@ -27666,7 +27869,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 # 본문 직접 앵커가 없으면 작가 확장 검색을 금지한다.
                 if author_source == "llm_snippet" and not author_in_post:
                     print(
-                        f"[{_ts()}] {self.emoji} 🔬 작가 힌트 스킵: '{author_name}' "
+                        f"[{_ts()}] {self.emoji} 작가 힌트 스킵: '{author_name}' "
                         f"(llm_snippet 단독/본문 앵커 없음)",
                         file=sys.stderr,
                     )
@@ -27677,7 +27880,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 elif author_name in _fetched_authors_medium:
                     if not author_in_post and not _mapped_titles:
                         print(
-                            f"[{_ts()}] {self.emoji} 🔬 작가 힌트 스킵: '{author_name}' "
+                            f"[{_ts()}] {self.emoji} 작가 힌트 스킵: '{author_name}' "
                             f"(본문 앵커/신뢰 매핑 없음, source={author_source})",
                             file=sys.stderr,
                         )
@@ -27697,7 +27900,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             break
                     if not is_relevant_author and not author_in_post:
                         print(
-                            f"[{_ts()}] {self.emoji} 🔬 작가 힌트 스킵: '{author_name}' "
+                            f"[{_ts()}] {self.emoji} 작가 힌트 스킵: '{author_name}' "
                             f"(작품 앵커 동시출현 없음)",
                             file=sys.stderr,
                         )
@@ -27716,8 +27919,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     ctx.searched_queries.add(q)
         # ── 4단계: 은어 활용 쿼리 ──
         # key_terms 중 해석되지 않은 은어에 대해 "뜻" "정식명칭" 검색
-        # ⚠️ 일반 동사·형용사·명사는 은어가 아니므로 스킵
-        # ⚠️ 캐릭터명은 은어가 아니므로 스킵 (Gatekeeper possible_characters 활용)
+        # 일반 동사·형용사·명사는 은어가 아니므로 스킵
+        # 캐릭터명은 은어가 아니므로 스킵 (Gatekeeper possible_characters 활용)
         _COMMON_WORDS_NOT_ABBREV = {
             "죽이고", "죽임", "죽인", "죽었", "이런", "저런", "그런", "하는", "되는",
             "소개", "결말", "스포", "일상", "작가", "캐릭터", "주인공", "내용",
@@ -27762,20 +27965,20 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 # 이미 정식 제목처럼 긴 단어는 스킵
                 if len(term_clean) > 6:
                     continue
-                # ⚠️ 일반 어휘는 은어가 아니므로 스킵
+                # 일반 어휘는 은어가 아니므로 스킵
                 if term_clean in _COMMON_WORDS_NOT_ABBREV:
                     continue
                 if term_clean in _gk_prefix_terms_for_abbrev:
                     print(
-                        f"[{_ts()}] {self.emoji} 🔬 은어 검색 스킵: '{term_clean}' "
+                        f"[{_ts()}] {self.emoji} 은어 검색 스킵: '{term_clean}' "
                         f"(제목 접두/평가어)",
                         file=sys.stderr,
                     )
                     continue
-                # ⚡ 캐릭터명은 은어가 아니므로 스킵 (주인공 빈도수 등)
+                # 캐릭터명은 은어가 아니므로 스킵 (주인공 빈도수 등)
                 if term_clean in _gk_characters_for_abbrev:
                     print(
-                        f"[{_ts()}] {self.emoji} 🔬 은어 검색 스킵: '{term_clean}' "
+                        f"[{_ts()}] {self.emoji} 은어 검색 스킵: '{term_clean}' "
                         f"(캐릭터명)",
                         file=sys.stderr,
                     )
@@ -27786,7 +27989,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     continue
                 if self._is_low_specificity_search_seed(term_clean):
                     print(
-                        f"[{_ts()}] {self.emoji} 🔬 은어 검색 스킵: '{term_clean}' "
+                        f"[{_ts()}] {self.emoji} 은어 검색 스킵: '{term_clean}' "
                         f"(low-specific seed)",
                         file=sys.stderr,
                     )
@@ -27832,14 +28035,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         # 추가 검색 수행
         if additional_searches:
             print(
-                f"[{_ts()}] {self.emoji} 🔬 Deep Search 추가 검색 {len(additional_searches)}개 수행",
+                f"[{_ts()}] {self.emoji} Deep Search 추가 검색 {len(additional_searches)}개 수행",
                 file=sys.stderr
             )
             new_results = self._execute_searches(additional_searches, ctx.post_id)
             if new_results:
                 added = ctx.add_search_results(new_results)
                 print(
-                    f"[{_ts()}] {self.emoji} 🔬 Deep Search 결과 {added}개 추가",
+                    f"[{_ts()}] {self.emoji} Deep Search 결과 {added}개 추가",
                     file=sys.stderr
                 )
 
@@ -27922,6 +28125,66 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         }
         return title_present and len(chars_present) >= 2
 
+    def _character_age_search_query(self, ctx: ConversationContext) -> Optional[str]:
+        """Build one character lookup from an age attributed in the author's own words."""
+        gatekeeper = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
+        discourse_output = ctx.get_expert_output(ExpertType.DISCOURSE) or {}
+        discourse = discourse_output.get("discourse_analysis") or {}
+        # Discourse에서 잡음 판정을 해제해도 표시용 image_post 분류는 남을 수 있다.
+        if (
+            gatekeeper.get("is_noise") is not False
+            or gatekeeper.get("post_type") not in {"work_discussion", "spoiler_discussion", "character_talk", "image_post"}
+            or discourse.get("primary_domain") != "novel_literature"
+            or not confidence_labels.confidence_is(discourse.get("domain_confidence"), "high", "medium")
+            or discourse.get("target_kind") not in {"character", "work"}
+            or discourse.get("intent") not in {"express_opinion", "discuss_work", "ask_question", "ask_identify", "make_joke"}
+            or discourse.get("is_coherent") is not True
+            or discourse.get("is_association_not_discussion") is not False
+        ):
+            return None
+        entities = gatekeeper.get("detected_entities") or {}
+        characters = entities.get("possible_characters") or []
+        names = {
+            name.strip() for name in characters
+            if isinstance(name, str) and re.fullmatch(r"[가-힣]{2,8}", name.strip())
+            and not self._is_generic_topic_gap_term(name)
+        }
+        if len(names) != 1:
+            return None
+        name = names.pop()
+        spans = author_text_spans(ctx.post_data)
+        source = ClaimScopeSource(
+            post_title=next((span["text"] for span in spans if span["source"] == "author_title"), ""),
+            body_lines=tuple(
+                line for span in spans if span["source"] == "author_body" for line in span["text"].splitlines()
+            ),
+        )
+        age_pattern = re.compile(r"(?<![0-9A-Za-z가-힣])([1-9][0-9]{0,2})\s*(?:살|세)(?!기|대|부터|이상|이하|쯤)")
+        age_matches = [(clause, match) for clause in _author_clauses(source) for match in age_pattern.finditer(clause)]
+        if len(age_matches) != 1:
+            return None
+        clause, age = age_matches[0]
+        if discourse.get("title_body_consistency") is False and (
+            len(" ".join(source.body_lines).strip()) > 24
+            or clause not in _author_clauses(ClaimScopeSource(post_title=source.post_title))
+        ):
+            return None
+        subject = re.search(
+            rf"(?<![가-힣A-Za-z0-9]){re.escape(name)}(?:이는|이가|은|는|이|가|도)?(?![가-힣A-Za-z0-9])",
+            clause[:age.start()],
+        )
+        if not subject:
+            return None
+        gap = clause[subject.end():age.start()]
+        changed_subject = re.search(
+            r"(?:하지만|그런데|반면|아니라|말고)|(?:^|\s)(?:난|난데|내가|나는|제가|저는|[가-힣]{2,}(?:은|는|이|가))\s",
+            gap,
+        )
+        negated_age = re.match(r"\s*(?:은|는|이|가)?\s*(?:아니|아님|아냐|아닙)", clause[age.end():])
+        if len(gap) > 32 or changed_subject or negated_age:
+            return None
+        return f'"{name}" "{age[1]}세" 웹소설'
+
     @staticmethod
     def _transient_engine_filtered_zero_recheck_allowed(
         results: Any, meta: Any,
@@ -27961,9 +28224,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             meta.get("unresponsive_engines") or ""
         )
         match = re.search(r"suspended_time\s*=\s*(\d+)", errors)
-        # SearXNG may expose only the engine name after its 403 suspension.
-        # Recheck the same service once after that bounded window, never by
-        # fetching a blocked source directly or accepting filtered raw rows.
+        # SearXNG가 403으로 엔진을 일시 중단하면 이름만 표시할 수 있다. 중단 기간 뒤 같은 서비스를 한 번 재확인한다.
+        # 차단된 출처를 직접 조회하거나 필터링된 원본 행을 채택하지 않는다.
         suggested = (
             float(int(match.group(1)) + 1) if match else
             181.0 if re.search(r"\bnaver\b|\b403\b", errors, re.IGNORECASE)
@@ -27983,6 +28245,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
         *,
         initial_typed_title_only: bool = False,
         allow_request_expansion: bool = True,
+        reviewed_work: Optional[ReviewedWorkDetail] = None,
     ) -> List[Dict[str, Any]]:
         """검색 수행. 확장 금지는 원래 질의·목적만 허용하며 기존 정책을 생략하지 않는다."""
         if not self.search_fn:
@@ -27995,6 +28258,22 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             }
         ctx_ref = ctx or getattr(self, "_active_ctx", None)
         source_probe_requested = bool(requests)
+        body_anchor = (
+            self._body_led_work_question_search_anchor(ctx_ref, reviewed_work)
+            if ctx_ref is not None else None
+        )
+        body_query = None
+        if (
+            body_anchor and bounded_request_keys is None and initial_typed_title_only
+            and self._typed_image_work_title_search_requests(
+                ctx_ref, require_explicit_role=True,
+            ) is None
+        ):
+            body_query = f"{body_anchor[0]} 웹소설"
+            requests = [
+                {"query": body_query, "purpose": "official_title_verify", "priority": 0},
+                *requests,
+            ]
         source_coverage = None
         if (
             bounded_request_keys is None
@@ -28065,6 +28344,18 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     requests,
                     phase="execute_searches",
                 )
+        if body_anchor:
+            address = body_anchor[1]
+            suffix = r"(?![가-힣A-Za-z0-9])"
+            address_pattern = re.escape(address) + suffix
+            if address.endswith("들") and len(address) >= 4:
+                # 검색어 확장 과정에서 독자층 표현의 어간만 나오거나 다음 단어가 붙을 수 있다.
+                address_pattern = rf"(?:{re.escape(address)}|{re.escape(address[:-1])}{suffix})"
+            address_query = re.compile(rf"(?<![가-힣A-Za-z0-9]){address_pattern}")
+            requests = [
+                req for req in requests
+                if isinstance(req, dict) and not address_query.search(str(req.get("query") or ""))
+            ]
         if bounded_request_keys is not None:
             # 모든 기존 필터를 통과한 원래 요청만 실행한다. 거절·변경된 요청이나
             # title-led 주입·대체 질의는 단일 probe의 허용 범위를 넓힐 수 없다.
@@ -28092,13 +28383,41 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 ctx_ref.post_data, ctx_ref.comments, discourse
             ) if not allowed else None
             if probe:
-                # This is one source-only verification query, not a title seed
-                # or a publication permission. Keep all semantic warnings.
+                # 출처 확인을 위한 검색 한 번만 허용한다. 제목 후보나 공개 근거로 쓰지 않으며 의미상 경고는 모두 유지한다.
                 requests = [{"query": probe["query"], "purpose": "source_anticipation_probe", "priority": 1}]
                 ctx_ref._source_anticipation_probe_queued = True
                 print("[source_anticipation_probe] " + json.dumps(
                     {"post_id": ctx_ref.post_id, **probe}, ensure_ascii=False, sort_keys=True
                 ), file=sys.stderr, flush=True)
+        reviewed_request = None
+        if reviewed_work is not None and bounded_request_keys is None and initial_typed_title_only:
+            # 원문에서 별도로 대조한 작품만 한 번 정확히 조회한다. 모델이 생성한
+            # 질의의 억제와 실제 공식 상세를 확인하는 공개 계약은 그대로 적용한다.
+            host = urlparse(reviewed_work.url).hostname
+            query = f'site:{host} "{reviewed_work.title}" "{reviewed_work.author}"'
+            reviewed_request = {"query": query, "purpose": "reviewed_work_detail_verify", "priority": 0}
+            requests = [
+                reviewed_request,
+                *(request for request in requests if request.get("query") != query),
+            ]
+            if ctx_ref is not None:
+                ctx_ref.searched_queries.add(query)
+            print(f"[{_ts()}] reviewed original work relation: exact detail query {query}", file=sys.stderr)
+        character_age_purpose = "character_age_probe"
+        requests = [req for req in requests if req.get("purpose") != character_age_purpose]
+        character_age_query = None
+        if (
+            ctx_ref is not None and initial_typed_title_only and bounded_request_keys is None
+            and reviewed_request is None and body_query is None
+            and self._typed_image_work_title_search_requests(ctx_ref, require_explicit_role=True) is None
+        ):
+            character_age_query = self._character_age_search_query(ctx_ref)
+            if character_age_query and character_age_query not in ctx_ref.executed_queries:
+                # 이름과 정규화한 나이는 조회에만 쓰고 제목 후보로 사용하지 않는다.
+                requests = [
+                    {"query": character_age_query, "purpose": character_age_purpose, "priority": 0},
+                    *(req for req in requests if req.get("query") != character_age_query),
+                ]
         if not requests:
             return []
 
@@ -28616,7 +28935,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         if index > 2:
                             sortable.insert(2, sortable.pop(index))
                             print(
-                                f"[{_ts()}] {self.emoji} 🔎 initial source-context query: "
+                                f"[{_ts()}] {self.emoji} initial source-context query: "
                                 f"rank={index + 1}->3, query='{query[:80]}'",
                                 file=sys.stderr,
                             )
@@ -28634,7 +28953,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
             if _preview:
                 _ctx_label = "meta_platform_issue" if _meta_platform_issue_ctx else (_primary_domain or "unknown")
                 print(
-                    f"[{_ts()}] {self.emoji} 🧠 context query rerank({_ctx_label}): top{len(_preview)}={_preview}",
+                    f"[{_ts()}] {self.emoji} context query rerank({_ctx_label}): top{len(_preview)}={_preview}",
                     file=sys.stderr,
                 )
         else:
@@ -28649,6 +28968,11 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     ):
                         sortable.insert(0, sortable.pop(index))
                         break
+        if reviewed_request is not None:
+            for index, (_, _, _, request) in enumerate(sortable):
+                if request is reviewed_request:
+                    sortable.insert(0, sortable.pop(index))
+                    break
         if not initial_typed_title_only and ctx_ref is not None:
             source_probe = self._source_bound_alias_official_detail_request(
                 ctx_ref, getattr(ctx_ref, "snippet_hints", None) or {},
@@ -28661,6 +28985,12 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     ):
                         sortable.insert(0, sortable.pop(index))
                         break
+        first_source_query = body_query or character_age_query
+        if first_source_query:
+            for index, (_, _, _, request) in enumerate(sortable):
+                if request.get("query") == first_source_query:
+                    sortable.insert(0, sortable.pop(index))
+                    break
 
         _budget_profile = {"profile": "default", "max_q": 12, "stop_after_official_hit": False}
         if ctx_ref is not None:
@@ -28669,12 +28999,12 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 ctx_ref.search_budget_profile = str(_budget_profile.get("profile") or "default")
                 ctx_ref.search_budget_limit = int(_budget_profile.get("max_q") or 0)
                 print(
-                    f"[{_ts()}] {self.emoji} 🎚️ search budget profile="
+                    f"[{_ts()}] {self.emoji} search budget profile="
                     f"{ctx_ref.search_budget_profile} max_q={ctx_ref.search_budget_limit}",
                     file=sys.stderr,
                 )
             except Exception as exc:
-                print(f"[{_ts()}] {self.emoji} ⚠️ search budget profile 계산 실패: {exc}", file=sys.stderr)
+                print(f"[{_ts()}] {self.emoji} [WARN] search budget profile 계산 실패: {exc}", file=sys.stderr)
 
         # 쿼리 수 제한(기본 확장): 기본 120, 상한 500.
         # LLM_MAX_SEARCH_QUERIES<=0 이면 사실상 무제한(현재 요청 수 전체) 처리.
@@ -28708,7 +29038,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     except Exception:
                         pass
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ late search budget exhausted: "
+                        f"[{_ts()}] {self.emoji} late search budget exhausted: "
                         f"{_late_budget_reason}",
                         file=sys.stderr,
                     )
@@ -28725,7 +29055,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     except Exception:
                         pass
                     print(
-                        f"[{_ts()}] {self.emoji} 🛡️ late search budget cap: "
+                        f"[{_ts()}] {self.emoji} late search budget cap: "
                         f"max_q {old_max_q}->{max_q} ({_late_budget_reason})",
                         file=sys.stderr,
                     )
@@ -29211,7 +29541,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         first_meta = dict(_meta)
                         delay = self._transient_engine_recheck_wait_seconds(_meta)
                         print(
-                            f"[{_ts()}] {self.emoji} ⏳ transient engine filtered-zero "
+                            f"[{_ts()}] {self.emoji} transient engine filtered-zero "
                             f"same-query recheck: query='{_query[:80]}', wait={delay:.1f}s",
                             file=sys.stderr,
                         )
@@ -29253,7 +29583,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _meta["enumeration_finished"] = False
                             _meta["error_status"] = "ERROR"
                         print(
-                            f"[{_ts()}] {self.emoji} 🔎 transient engine recheck "
+                            f"[{_ts()}] {self.emoji} transient engine recheck "
                             f"clean={clean_recheck}, accepted={len(_results)}",
                             file=sys.stderr,
                         )
@@ -29501,8 +29831,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     and _r.get("official_detail_verified") is False
                     and str(_r.get("engine") or "").startswith("direct_")
                 ):
-                    # Direct provider hits are discovery only. They must pass
-                    # a normal same-run detail fetch before candidate intake.
+                    # 제공업체의 직접 검색 결과는 탐색용이다. 같은 실행에서 상세 페이지를 정상 조회한 뒤 후보로 받는다.
                     pending = list(getattr(ctx_ref, "_source_bound_direct_pending", None) or [])
                     pending.append({
                         "query": _query, "purpose": _purpose,
@@ -29534,9 +29863,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     and self._is_novel_platform_url(url)
                     and self._is_novel_detail_url(url)
                 ):
-                    # Short community aliases often share one token with many unrelated
-                    # official titles. Treat alias-query official details as bridge
-                    # evidence only when the result itself preserves the alias.
+                    # 짧은 커뮤니티 약칭은 무관한 공식 제목과도 단어가 겹치기 쉽다.
+                    # 약칭으로 찾은 공식 상세 결과에 해당 약칭이 남아 있을 때만 연결 근거로 쓴다.
                     result_norm = self._normalize_kor_token(
                         " ".join(str(_r.get(k) or "") for k in ("title", "content", "snippet"))
                     )
@@ -29661,7 +29989,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
             if recovered_filtered_official:
                 print(
-                    f"[{_ts()}] {self.emoji} ♻️ bridge filtered official detail 회수: "
+                    f"[{_ts()}] {self.emoji} bridge filtered official detail 회수: "
                     f"{recovered_filtered_official}건 query='{_query[:80]}'",
                     file=sys.stderr,
                 )
@@ -29853,7 +30181,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     if _meta_degraded:
                         _zero_streak = 0
                         print(
-                            f"[{_ts()}] ⚠️ 무결과-인프라 구간 감지: zero_streak 누적 생략 "
+                            f"[{_ts()}] [WARN] 무결과-인프라 구간 감지: zero_streak 누적 생략 "
                             f"(query='{_query}', purpose={_purpose})",
                             file=sys.stderr,
                         )
@@ -29897,9 +30225,8 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     for item in new_results
                 )
             ):
-                # A clean nonofficial result consumed quarantine's only slot.
-                # Textual work evidence or a recovered engine allows one
-                # already queued official/context query through the same bridge.
+                # 정상적인 비공식 결과가 격리 중 허용된 한 번의 기회를 소진했다. 글에 작품 근거가 있거나
+                # 엔진이 복구되면 대기 중인 공식 검색 또는 맥락 검색 하나를 같은 경로로 허용한다.
                 _followup_purposes = {
                     "title_anchor_official_probe", "title_anchor_exact_probe",
                     "official_title_verify", "platform_title_search",
@@ -29925,7 +30252,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         if ctx_ref is not None:
                             ctx_ref.search_budget_limit = max_q
                         print(
-                            f"[{_ts()}] ⚠️ clean quarantine search had no official detail "
+                            f"[{_ts()}] [WARN] clean quarantine search had no official detail "
                             f"(source={_quarantine_followup_source}); "
                             f"one queued followup='{_next_query[:80]}' max_q={max_q}",
                             file=sys.stderr,
@@ -29952,13 +30279,13 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         break
                 if _remaining_has_critical:
                     print(
-                        f"[{_ts()}] ⚠️ 검색 조기 종료 보류: 연속 무결과 {_zero_streak}회 "
+                        f"[{_ts()}] [WARN] 검색 조기 종료 보류: 연속 무결과 {_zero_streak}회 "
                         f"but critical-purpose queries remain",
                         file=sys.stderr,
                     )
                 else:
                     print(
-                        f"[{_ts()}] ⚡ 검색 조기 종료: 연속 무결과 {_zero_streak}회 "
+                        f"[{_ts()}] 검색 조기 종료: 연속 무결과 {_zero_streak}회 "
                         f"(total={len(seen_queries)}, nonzero={_nonzero_total}, zero={_zero_total})",
                         file=sys.stderr,
                     )
@@ -29985,7 +30312,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         and _has_unprocessed_direct_worklike_alias_probe()
                     ):
                         print(
-                            f"[{_ts()}] ⚠️ 검색 조기 종료 보류: broad official_hit "
+                            f"[{_ts()}] [WARN] 검색 조기 종료 보류: broad official_hit "
                             f"query='{_query[:80]}' but direct alias probes remain",
                             file=sys.stderr,
                         )
@@ -29996,7 +30323,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         and _has_unseen_specific_title_body_probe()
                     ):
                         print(
-                            f"[{_ts()}] ⚠️ 검색 조기 종료 보류: broad title-body official_hit "
+                            f"[{_ts()}] [WARN] 검색 조기 종료 보류: broad title-body official_hit "
                             f"query='{_query[:80]}' but specific probes remain",
                             file=sys.stderr,
                         )
@@ -30004,21 +30331,21 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     if ctx_ref is not None:
                         ctx_ref.search_stop_reason = "official_hit"
                     print(
-                        f"[{_ts()}] ⚡ 검색 조기 종료: profile={_profile_name}, official_hit",
+                        f"[{_ts()}] 검색 조기 종료: profile={_profile_name}, official_hit",
                         file=sys.stderr,
                     )
                     return True
             if _profile_name == "core_fast_resolve" and _nonzero_total >= 2:
                 if _has_unseen_specific_title_body_probe():
                     print(
-                        f"[{_ts()}] ⚠️ 검색 조기 종료 보류: core_fast_resolve "
+                        f"[{_ts()}] [WARN] 검색 조기 종료 보류: core_fast_resolve "
                         f"nonzero={_nonzero_total} but specific title-body probes remain",
                         file=sys.stderr,
                     )
                     return False
                 if _has_unprocessed_direct_worklike_alias_probe():
                     print(
-                        f"[{_ts()}] ⚠️ 검색 조기 종료 보류: core_fast_resolve "
+                        f"[{_ts()}] [WARN] 검색 조기 종료 보류: core_fast_resolve "
                         f"nonzero={_nonzero_total} but direct worklike alias probes remain",
                         file=sys.stderr,
                     )
@@ -30026,7 +30353,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if ctx_ref is not None:
                     ctx_ref.search_stop_reason = "core_fast_resolve_nonzero"
                 print(
-                    f"[{_ts()}] ⚡ 검색 조기 종료: profile=core_fast_resolve, nonzero={_nonzero_total}",
+                    f"[{_ts()}] 검색 조기 종료: profile=core_fast_resolve, nonzero={_nonzero_total}",
                     file=sys.stderr,
                 )
                 return True
@@ -30042,7 +30369,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     )
                 ):
                     print(
-                        f"[{_ts()}] ⚠️ 검색 조기 종료 보류: title-body non-official "
+                        f"[{_ts()}] [WARN] 검색 조기 종료 보류: title-body non-official "
                         f"nonzero={_nonzero_total} but specific probes remain",
                         file=sys.stderr,
                     )
@@ -30050,7 +30377,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if ctx_ref is not None:
                     ctx_ref.search_stop_reason = "adjacent_meta_cheap_nonzero"
                 print(
-                    f"[{_ts()}] ⚡ 검색 조기 종료: profile=adjacent_meta_cheap, nonzero={_nonzero_total}",
+                    f"[{_ts()}] 검색 조기 종료: profile=adjacent_meta_cheap, nonzero={_nonzero_total}",
                     file=sys.stderr,
                 )
                 return True
@@ -30060,13 +30387,14 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if ctx_ref is not None:
                     ctx_ref.search_stop_reason = "quarantine_candidate_early_stop"
                 print(
-                    f"[{_ts()}] ⚡ 검색 조기 종료: profile=quarantine_candidate, "
+                    f"[{_ts()}] 검색 조기 종료: profile=quarantine_candidate, "
                     f"nonzero={_nonzero_total}, zero={_zero_total}",
                     file=sys.stderr,
                 )
                 return True
             return False
 
+        _search_activity_started = False
         _search_executor: Optional[ThreadPoolExecutor] = None
         if _can_parallel_search:
             _search_executor = ThreadPoolExecutor(max_workers=_search_concurrency)
@@ -30107,7 +30435,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         and _profile_name in {"core_fast_resolve", "adjacent_meta", "adjacent_meta_cheap", "uncertain_core"}
                     ):
                         print(
-                            f"[{_ts()}] 🧹 동일 계열 재검색 중단: family={_family_key} query='{query[:80]}'",
+                            f"[{_ts()}] 동일 계열 재검색 중단: family={_family_key} query='{query[:80]}'",
                             file=sys.stderr,
                         )
                         continue
@@ -30115,7 +30443,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     _low_info_reason = _get_low_info_query_reason(query, purpose_key)
                     if _low_info_reason:
                         print(
-                            f"[{_ts()}] 🧹 저정보 쿼리 스킵: purpose={purpose_key} "
+                            f"[{_ts()}] 저정보 쿼리 스킵: purpose={purpose_key} "
                             f"reason={_low_info_reason} query='{query[:80]}'",
                             file=sys.stderr,
                         )
@@ -30137,7 +30465,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 _effective_cap = _cap + 1
                         if _effective_cap is not None and _purpose_exec_counts.get(purpose_key, 0) >= _effective_cap:
                             print(
-                                f"[{_ts()}] 🧹 목적별 상한으로 스킵: purpose={purpose_key} cap={_effective_cap} query='{query[:80]}'",
+                                f"[{_ts()}] 목적별 상한으로 스킵: purpose={purpose_key} cap={_effective_cap} query='{query[:80]}'",
                                 file=sys.stderr,
                             )
                             continue
@@ -30146,7 +30474,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _q_norm = self._normalize_kor_token(query)
                             if not any(_a in _q_norm for _a in _anchor_terms_for_prune):
                                 print(
-                                    f"[{_ts()}] 🧹 저신호 쿼리 스킵(앵커 미포함): purpose={purpose_key} query='{query[:80]}'",
+                                    f"[{_ts()}] 저신호 쿼리 스킵(앵커 미포함): purpose={purpose_key} query='{query[:80]}'",
                                     file=sys.stderr,
                                 )
                                 continue
@@ -30154,7 +30482,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                                 _head = self._normalize_kor_token(query.split()[0] if query.split() else query)
                                 if len(_head) < 3:
                                     print(
-                                        f"[{_ts()}] 🧹 저신호 의미쿼리 스킵(토큰 너무 짧음): purpose={purpose_key} query='{query[:80]}'",
+                                        f"[{_ts()}] 저신호 의미쿼리 스킵(토큰 너무 짧음): purpose={purpose_key} query='{query[:80]}'",
                                         file=sys.stderr,
                                     )
                                     continue
@@ -30170,7 +30498,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         _len_limit = max(_len_limit, 260)
                     if len(query) > _len_limit:
                         print(
-                            f"[{_ts()}] ⚠️ 검색 쿼리 너무 김 ({len(query)}자 > {_len_limit}) → 스킵: {query[:60]}...",
+                            f"[{_ts()}] [WARN] 검색 쿼리 너무 김 ({len(query)}자 > {_len_limit}) → 스킵: {query[:60]}...",
                             file=sys.stderr,
                         )
                         continue
@@ -30178,7 +30506,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                     seen_queries.add(q_key)
                     if _family_key:
                         query_family_counts[_family_key] = query_family_counts.get(_family_key, 0) + 1
-                    print(f"[{_ts()}] 🔍 검색: {query} (목적: {purpose})", file=sys.stderr)
+                    print(f"[{_ts()}] 검색: {query} (목적: {purpose})", file=sys.stderr)
                     if _smart_prune_on:
                         _purpose_exec_counts[purpose_key] = _purpose_exec_counts.get(purpose_key, 0) + 1
                     if ctx_ref and hasattr(ctx_ref, "mark_executed_query"):
@@ -30190,16 +30518,20 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                         req.get("_ocr_diagnostic_only") is True,
                     ))
 
-                    if not _can_parallel_search or len(_batch) >= _search_concurrency:
+                    if query == first_source_query or not _can_parallel_search or len(_batch) >= _search_concurrency:
                         break
 
                 if not _batch:
                     continue
 
+                if not _search_activity_started:
+                    self._emit_worker_activity(post_id, "search", "start")
+                    _search_activity_started = True
+
                 _batch_outcomes: List[Tuple[List[Dict[str, Any]], Dict[str, Any]]] = []
                 if _search_executor is not None and len(_batch) > 1:
                     print(
-                        f"[{_ts()}] ⚡ 검색 병렬 실행: {len(_batch)}건 (workers={min(_search_concurrency, len(_batch))})",
+                        f"[{_ts()}] 검색 병렬 실행: {len(_batch)}건 (workers={min(_search_concurrency, len(_batch))})",
                         file=sys.stderr,
                     )
                     _ordered: List[Optional[Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = [None] * len(_batch)
@@ -30233,15 +30565,19 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                             _stop_search = True
                             break
                     except Exception as e:
-                        print(f"[{_ts()}] 🔍 검색 에러: {e}", file=sys.stderr)
+                        print(f"[{_ts()}] 검색 에러: {e}", file=sys.stderr)
         finally:
-            if _search_executor is not None:
-                _search_executor.shutdown(wait=True)
+            try:
+                if _search_executor is not None:
+                    _search_executor.shutdown(wait=True)
+            finally:
+                if _search_activity_started:
+                    self._emit_worker_activity(post_id, "search", "done")
 
         # 우선순위 재정렬 적용
         if all_results:
             all_results = self._prioritize_search_results(all_results)
-            print(f"[{_ts()}] 🎯 검색 결과 우선순위 재정렬 완료 (총 {len(all_results)}개)", file=sys.stderr)
+            print(f"[{_ts()}] 검색 결과 우선순위 재정렬 완료 (총 {len(all_results)}개)", file=sys.stderr)
             try:
                 _preview_default = "8" if self.parallel_count > 1 else "20"
                 _preview_limit = int(os.getenv("LLM_REORDER_PRETTY_LIMIT", _preview_default))
@@ -30286,7 +30622,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
 
                 _top_n = min(len(all_results), _preview_limit)
                 print(
-                    f"[{_ts()}] 🎯 📚 재정렬 결과(pretty) Top{_top_n}",
+                    f"[{_ts()}] 재정렬 결과(pretty) Top{_top_n}",
                     file=sys.stderr,
                 )
                 for _idx, _r in enumerate(all_results[:_top_n], 1):
@@ -30320,7 +30656,7 @@ Gatekeeper 추정 캐릭터: {gk_chars}
                 if _print_catalog:
                     _catalog_max = max(_top_n, min(len(all_results), 40))
                     print(
-                        f"[{_ts()}] 🎯 📚 검색 근거 카탈로그 (임시 Pre-EID, Top{_catalog_max})",
+                        f"[{_ts()}] 검색 근거 카탈로그 (임시 Pre-EID, Top{_catalog_max})",
                         file=sys.stderr,
                     )
                     for _idx, _r in enumerate(all_results[:_catalog_max], 1):

@@ -24,19 +24,24 @@ import sys
 import time
 import copy
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from contextvars import copy_context
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .orchestrator import ConversationContext, ExpertType
+    from .orchestrator import ConversationContext
     from ..llm.client import LLMClient
 
+from .source_spans import author_text_spans
 from .utils import _ts  # 통합 타임스탬프 (worker-aware)
+from ..domain import confidence as confidence_labels
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # C: EvidenceScorer (코드레벨 증거 점수)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+_NOISE_ROUTING_CONFLICT_PREFIX = "Gatekeeper=originally_noise (overridden by "
+
 
 class EvidenceScorer:
     """
@@ -59,7 +64,7 @@ class EvidenceScorer:
         "gatekeeper_novel": 1.0,   # Gatekeeper가 novel 관련으로 판단
         "discourse_novel": 1.0,    # Discourse가 novel 도메인으로 판단
         "synthesizer_agree": 2.0,  # Synthesizer가 작품 식별에 동의
-        "abbreviation_match": 1.0, # Curated alias hit is a recall hint, not standalone proof.
+        "abbreviation_match": 1.0, # 등록된 약칭은 후보를 찾을 때만 참고하며 단독 근거로 쓰지 않는다.
         "dv_consensus": 3.0,       # Decoder+Verifier 제목 합의
     }
 
@@ -73,8 +78,8 @@ class EvidenceScorer:
         alias_raw = str(alias or "").strip()
         if not raw or not alias_raw:
             return False
-        # Prefer a visible surface boundary. If Korean particles are attached,
-        # downstream title recovery can still use stronger pipeline guards.
+        # 원문에서 경계가 분명한 표현을 우선한다. 조사가 붙은 경우에는
+        # 후속 단계의 더 엄격한 조건으로 제목을 복원할 수 있다.
         return bool(
             re.search(
                 rf"(?<![0-9A-Za-z가-힣]){re.escape(alias_raw)}(?![0-9A-Za-z가-힣])",
@@ -242,7 +247,8 @@ class EvidenceScorer:
         Returns:
             {
                 "total_score": float,
-                "relevance_probability": str,  # "very_high" | "high" | "medium" | "low" | "very_low"
+                "evidence_score_band": str,  # "very_high" | "high" | "medium" | "low" | "very_low" (점수 구간, 확률 아님)
+                "relevance_probability": str,  # evidence_score_band의 호환용 별칭
                 "positive_signals": [...],
                 "negative_signals": [...],
                 "expert_agreement": float,  # 0.0 ~ 1.0
@@ -267,7 +273,7 @@ class EvidenceScorer:
 
         total = 0.0
 
-        # ─── Gatekeeper signals ───
+        # Gatekeeper 판정 단서
         gk_noise = gk.get("is_noise", False)
         gk_type = str(gk.get("post_type", "")).lower()
         # Phase31: 원래 noise였는데 override된 경우 감점 + 충돌 등록
@@ -287,7 +293,7 @@ class EvidenceScorer:
             positives.append({"signal": "gatekeeper_novel", "detail": gk_type})
             total += cls.WEIGHTS["gatekeeper_novel"]
 
-        # ─── Discourse signals ───
+        # Discourse 판정 단서
         disc_domain = str(ctx.primary_domain or "").lower()
         if "novel" in disc_domain or "fiction" in disc_domain:
             positives.append({"signal": "discourse_novel", "detail": disc_domain})
@@ -297,7 +303,7 @@ class EvidenceScorer:
                 negatives.append({"signal": "discourse_non_novel", "detail": disc_domain})
                 total += cls.PENALTIES["discourse_non_novel"]
 
-        # ─── Decoder signals ───
+        # Decoder 판정 단서
         dc_conf = str(dc.get("overall_confidence", "")).lower()
         dc_title = None
         dc_best = dc.get("overall_best_match") or {}
@@ -317,7 +323,7 @@ class EvidenceScorer:
             negatives.append({"signal": "decoder_low", "detail": f"title={dc_title}"})
             total += cls.PENALTIES["decoder_low"]
 
-        # Decoder platform URL check
+        # Decoder가 제시한 플랫폼 URL 확인
         for term in (dc.get("decoded_terms") or []):
             if not isinstance(term, dict):
                 continue
@@ -333,7 +339,7 @@ class EvidenceScorer:
                     total += cls.WEIGHTS["wiki_url"]
                     break
 
-        # ─── Verifier signals ───
+        # Verifier 판정 단서
         vf_relevant = vr.get("is_relevant")
         vf_conf = str(vr.get("final_confidence") or vr.get("confidence") or "").lower()
         vf_anchor = (vr.get("grounding_check") or {}).get("anchor_found", False)
@@ -354,13 +360,13 @@ class EvidenceScorer:
             positives.append({"signal": "verifier_anchor", "detail": "anchor found"})
             total += cls.WEIGHTS["verifier_anchor"]
 
-        # ─── Critic signals ───
+        # Critic 판정 단서
         cr_titles = cr.get("detected_titles") or []
         if cr_titles:
             positives.append({"signal": "critic_title", "detail": str(cr_titles[:3])})
             total += cls.WEIGHTS["critic_title"]
 
-        # ─── Synthesizer agreement ───
+        # Synthesizer와의 일치 여부
         synth_title = (synth.get("primary_candidate") or {}).get("title")
         if synth_title and dc_title:
             s_norm = re.sub(r"\s+", "", str(synth_title)).lower()
@@ -369,7 +375,7 @@ class EvidenceScorer:
                 positives.append({"signal": "synthesizer_agree", "detail": synth_title})
                 total += cls.WEIGHTS["synthesizer_agree"]
 
-        # ─── Decoder + Verifier consensus ───
+        # Decoder와 Verifier의 합의 여부
         if dc_title and vf_title:
             d_norm = re.sub(r"\s+", "", str(dc_title)).lower()
             v_norm = re.sub(r"\s+", "", str(vf_title)).lower()
@@ -377,10 +383,9 @@ class EvidenceScorer:
                 positives.append({"signal": "dv_consensus", "detail": dc_title})
                 total += cls.WEIGHTS["dv_consensus"]
 
-        # ─── Curated abbreviation hint ───
-        # A registry hit is a recall hint. It becomes a weak positive only when
-        # the packet also has an independent work anchor and no semantic no-work
-        # signal.
+        # 등록 약칭 참고
+        # 등록된 약칭은 후보 탐색에만 쓴다. 별도의 작품 근거가 있고 작품이 아니라는
+        # 의미상 단서가 없을 때만 약한 긍정 신호로 반영한다.
         _alias_hint = cls._find_curated_alias_hint(ctx, gk=gk, disc=disc)
         if _alias_hint and _alias_hint.get("eligible"):
             positives.append({
@@ -396,7 +401,7 @@ class EvidenceScorer:
                 "curated alias hint lacks independent work anchor or is blocked by semantic no-work"
             )
 
-        # ─── 🆕 댓글 작품명 언급 ───
+        # ─── 댓글 작품명 언급 ───
         # Critic이 감지한 제목이 댓글에서도 언급되면 추가 신호
         if cr_titles:
             _comments_text_ev = " ".join(
@@ -410,20 +415,20 @@ class EvidenceScorer:
                     total += cls.WEIGHTS["comment_title"]
                     break
 
-        # ─── Penalty: hypothesis invalidation ───
+        # 기각된 가설 감점
         if hasattr(ctx, 'hypothesis_history') and ctx.hypothesis_history:
             invalidated = [h for h in ctx.hypothesis_history if h.get("invalidated")]
             if invalidated:
                 negatives.append({"signal": "hypothesis_invalidated", "detail": f"{len(invalidated)} invalidated"})
                 total += cls.PENALTIES["hypothesis_invalidated"]
 
-        # ─── Conflict detection ───
-        # Decoder vs Verifier relevance conflict
+        # 판정 충돌 확인
+        # Decoder와 Verifier의 관련성 판정 충돌
         if dc_conf in ("high", "max") and vf_relevant is False:
             conflicts.append("Decoder=High but Verifier=irrelevant")
         if dc_conf in ("none", "") and vf_relevant is True:
             conflicts.append("Decoder=None but Verifier=relevant")
-        # Gatekeeper vs Verifier conflict
+        # Gatekeeper와 Verifier의 판정 충돌
         if gk_noise and vf_relevant is True:
             conflicts.append("Gatekeeper=noise but Verifier=relevant")
         if not gk_noise and vf_relevant is False and dc_conf in ("high", "max"):
@@ -432,7 +437,7 @@ class EvidenceScorer:
         # Phase31: Gatekeeper noise override 충돌 (GK가 원래 반대했음)
         if _original_gk_noise and not gk_noise:
             conflicts.append(
-                f"Gatekeeper=originally_noise (overridden by {getattr(ctx, 'noise_override_reason', '?')})"
+                f"{_NOISE_ROUTING_CONFLICT_PREFIX}{getattr(ctx, 'noise_override_reason', '?')})"
             )
 
         # Phase31: Verifier critical counter_argument 충돌
@@ -482,7 +487,7 @@ class EvidenceScorer:
                 )
                 break  # 하나만 발견해도 충분
 
-        # ─── Expert agreement ───
+        # 전문가 합의도
         # Phase31: 원본 GK 투표를 사용 (override 전 반대 의견 반영)
         votes_relevant: List[bool] = []
         if _original_gk_noise:
@@ -502,7 +507,7 @@ class EvidenceScorer:
         else:
             majority = 0.5
 
-        # ─── Relevance probability ───
+        # ─── 총점 구간: 손으로 정한 가중치 합계를 묶은 값이며 확률이 아니다 ───
         if total >= 12:
             prob = "very_high"
         elif total >= 7:
@@ -514,7 +519,7 @@ class EvidenceScorer:
         else:
             prob = "very_low"
 
-        # ─── Recommendation ───
+        # 권고안
         if total >= 7 and not conflicts:
             recommendation = "STRONG_RELEVANT: 증거가 압도적으로 관련성을 지지합니다."
         elif total >= 7 and conflicts:
@@ -528,6 +533,8 @@ class EvidenceScorer:
 
         return {
             "total_score": round(total, 2),
+            "evidence_score_band": prob,
+            # 예전 이름이다. 확률처럼 읽히므로 새 코드는 evidence_score_band를 읽는다.
             "relevance_probability": prob,
             "positive_signals": positives,
             "negative_signals": negatives,
@@ -537,12 +544,32 @@ class EvidenceScorer:
             "recommendation": recommendation,
         }
 
+    @staticmethod
+    def score_band(score_result: Dict[str, Any]) -> Optional[str]:
+        """총점 구간을 읽는다. 예전 이름(relevance_probability)만 있는 결과도 받는다."""
+        if not isinstance(score_result, dict):
+            return None
+        return score_result.get("evidence_score_band", score_result.get("relevance_probability"))
+
     @classmethod
-    def format_for_prompt(cls, score_result: Dict[str, Any]) -> str:
-        """EvidenceScorer 결과를 Arbiter 프롬프트에 주입할 텍스트로 포맷."""
+    def format_for_prompt(
+        cls, score_result: Dict[str, Any], *, noise_routing_in_prompt: bool = False
+    ) -> str:
+        """EvidenceScorer 결과를 프롬프트용으로 정리한다."""
+        negative_signals = score_result["negative_signals"]
+        conflicts = score_result["conflict_details"] if score_result["conflict_detected"] else []
+        if noise_routing_in_prompt:
+            # Debate에는 같은 사건을 명시적인 파이프라인 기록으로 한 번만 전달한다.
+            negative_signals = [
+                sig for sig in negative_signals if sig["signal"] != "gatekeeper_noise_overridden"
+            ]
+            conflicts = [
+                conflict for conflict in conflicts
+                if not conflict.startswith(_NOISE_ROUTING_CONFLICT_PREFIX)
+            ]
         lines = [
             "\n\n=== EVIDENCE SCORER (코드레벨 객관적 증거 분석) ===",
-            f"📊 총 증거 점수: {score_result['total_score']} (관련성 확률: {score_result['relevance_probability']})",
+            f"📊 총 증거 점수: {score_result['total_score']} (점수 구간: {cls.score_band(score_result)})",
             f"📊 전문가 합의도: {score_result['expert_agreement']:.0%}",
             f"📊 추천: {score_result['recommendation']}",
         ]
@@ -552,14 +579,14 @@ class EvidenceScorer:
             for sig in score_result["positive_signals"][:8]:
                 lines.append(f"  + {sig['signal']}: {sig['detail']}")
 
-        if score_result["negative_signals"]:
+        if negative_signals:
             lines.append("\n❌ 부정 신호:")
-            for sig in score_result["negative_signals"][:8]:
+            for sig in negative_signals[:8]:
                 lines.append(f"  - {sig['signal']}: {sig['detail']}")
 
-        if score_result["conflict_detected"]:
+        if conflicts:
             lines.append("\n⚠️ 전문가 충돌 감지:")
-            for c in score_result["conflict_details"]:
+            for c in conflicts:
                 lines.append(f"  ⚡ {c}")
             lines.append("→ 충돌이 있을 때는 증거 점수와 맥락을 기반으로 판단하세요.")
 
@@ -662,12 +689,12 @@ class JuryPanel:
             }
         """
         from ..prompts.prompt_router import build_arbiter_system_prompt
-        from ..prompts.expert_prompts import PLATFORM_ABBREVIATION_MAP
 
-        print(f"[{_ts()}][⚖️🗳️] Jury Panel 시작: 3명 병렬 호출", file=sys.stderr)
+        concurrent_jurors = 1 if getattr(self.arbiter.llm, "backend", None) == "local" else 3
+        print(f"[{_ts()}][Jury] Jury Panel 시작: 3명 호출 (동시 {concurrent_jurors}명)", file=sys.stderr)
 
         # 각 juror에게 다른 관점 프롬프트 추가
-        # 🆕 Phase40: Arbiter _title_deliberately_null 사유 + Verifier confidence 경고를 Jury에 주입
+        # Phase40: Arbiter _title_deliberately_null 사유 + Verifier confidence 경고를 Jury에 주입
         _jury_extra_context = ""
         _primary_arbiter = getattr(ctx, '_primary_arbiter_result', None)
         if _primary_arbiter:
@@ -735,10 +762,10 @@ class JuryPanel:
             return self.arbiter._parse_json_response(response_text)
 
         # 병렬 실행 (ThreadPoolExecutor)
-        with ThreadPoolExecutor(max_workers=3) as executor:
+        with ThreadPoolExecutor(max_workers=concurrent_jurors) as executor:
             futures = {}
             for i, prompt in enumerate(prompts):
-                fut = executor.submit(_call_juror, i, prompt)
+                fut = executor.submit(copy_context().run, _call_juror, i, prompt)
                 futures[fut] = i
 
             for fut in as_completed(futures):
@@ -750,13 +777,13 @@ class JuryPanel:
                     _relevant = _decision.get("is_relevant")
                     _title = _decision.get("official_novel_title") or _decision.get("official_title")
                     print(
-                        f"[{_ts()}][⚖️🗳️] Juror {idx} 완료: "
+                        f"[{_ts()}][Jury] Juror {idx} 완료: "
                         f"relevant={_relevant}, title={_title}",
                         file=sys.stderr,
                     )
                 except Exception as e:
                     print(
-                        f"[{_ts()}][⚖️🗳️] Juror {idx} 오류: {e}",
+                        f"[{_ts()}][Jury] Juror {idx} 오류: {e}",
                         file=sys.stderr,
                     )
                     results[idx] = None
@@ -764,7 +791,7 @@ class JuryPanel:
         # 투표 집계
         valid_results = [r for r in results if r and "final_decision" in r]
         if not valid_results:
-            print(f"[{_ts()}][⚖️🗳️] Jury Panel 실패: 유효한 결과 없음", file=sys.stderr)
+            print(f"[{_ts()}][Jury] Jury Panel 실패: 유효한 결과 없음", file=sys.stderr)
             return {"jury_failed": True}
 
         votes_relevant = sum(
@@ -816,7 +843,7 @@ class JuryPanel:
                 dissent_reasons.append(reason[:200])
 
         print(
-            f"[{_ts()}][⚖️🗳️] Jury Panel 결과: "
+            f"[{_ts()}][Jury] Jury Panel 결과: "
             f"relevant={votes_relevant}, irrelevant={votes_irrelevant} "
             f"→ 다수결={'관련' if majority_relevant else '비관련'}",
             file=sys.stderr,
@@ -836,8 +863,19 @@ class JuryPanel:
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# B: Debate Pattern (Advocate → Skeptic → Judge)
+# B단계 토론 순서(옹호자 → 회의론자 → 판정자)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+DEBATE_EVIDENCE_RULES = """\
+Use POST SUMMARY, the current Gatekeeper record, and PIPELINE NOISE ROUTING as the sources of truth for provenance.
+- Gatekeeper.effective_is_noise is the current postprocessed value. It does not say who changed it.
+- The actor in PIPELINE NOISE ROUTING owns the change. For actor="pipeline", use "파이프라인이 기존 노이즈 판정을 해제했다" if you mention the change. Never say Gatekeeper changed, withdrew, or overrode its own decision. A null event means no release was recorded.
+- The earlier value can include pipeline rules. Do not attribute it to the raw Gatekeeper model response. A routing rule explains why analysis continued; assess the post and work evidence independently.
+- Verifier dissent, genre conflicts, and other speakers' arguments do not establish any Gatekeeper decision. Discard any attribution from an earlier role that conflicts with the structured event.
+- author_body is original author text, image_ocr is extracted image text, and image_summary is generated visual evidence. Keep their sources distinct. A null field has no recorded text for that source; do not move or invent text to fill it.
+- A logo or watermark alone does not identify the post's main work. Check previous speakers' source claims against the record before repeating them.
+"""
+
 
 ADVOCATE_SYSTEM = """\
 You are the ADVOCATE (옹호자) in a deliberation about whether a community post discusses a specific web novel.
@@ -876,11 +914,10 @@ You have seen the Advocate's argument. YOUR ROLE: Challenge it and argue against
 - Highlight community banter, genre tropes, or off-topic signals
 - Note if Decoder matches are based on weak morphological similarity only
 - Check if the post discusses the novel or just mentions it in passing
-- **CRITICAL**: If DISSENT information is provided (Gatekeeper originally said noise, \
-Verifier raised critical counter-arguments, or genre collision detected), \
-treat these as STRONG evidence for your skeptical position. \
-A term that is BOTH a genre trope AND a novel title is especially suspicious — \
-"existence of a same-named novel" ≠ "the post discusses that novel".
+- Consider each explicitly recorded dissent on its own merits, including a recorded pipeline noise release, \
+a Verifier critical counter-argument, or a genre collision. The presence of one does not imply the others. \
+A term that is BOTH a genre trope AND a novel title is especially suspicious. \
+A same-named novel's existence alone does not establish the post's subject.
 - **CRITICAL**: If the proposed title exists ONLY in community posts (DC갤, 아카라이브, 에펨코리아) \
 and NOT on any novel platform (novelpia, munpia, series.naver.com, kakaopage, joara), \
 consider whether it might be a community meme, character group abbreviation, or inside joke. \
@@ -912,9 +949,8 @@ YOUR ROLE: Make the final, balanced decision.
 - Weigh the Advocate's evidence against the Skeptic's counter-arguments
 - Consider the objective Evidence Score provided
 - Make a fair, evidence-based judgment
-- **IMPORTANT**: If DISSENT information shows the Gatekeeper originally flagged this as noise \
-but was overridden, or the Verifier raised critical counter-arguments, \
-give significant weight to these signals. Pipeline overrides can introduce false positives.
+- Give significant weight to an explicitly recorded pipeline noise release as routing context. \
+Give significant weight to explicitly recorded Verifier critical counter-arguments. Keep the signals separate.
 - If a keyword is both a genre trope and a novel title, require STRONG direct evidence \
 (author name, chapter numbers, platform URL, plot-specific details) to confirm the post discusses the novel. \
 "The same-named novel exists" alone is NOT sufficient evidence.
@@ -980,28 +1016,35 @@ class DebateDeliberation:
         expert_summary: str,
         evidence_score_text: str,
         initial_arbiter_result: Optional[Dict[str, Any]] = None,
+        *,
+        noise_routing: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Advocate→Skeptic→Judge 순차 토론.
 
         Args:
-            post_summary: 게시글 요약 (제목, 본문 미리보기, 댓글 수)
+            post_summary: 제목·작성자 본문·OCR·이미지 요약·댓글 수를 구분한 JSON
             expert_summary: 전문가 판정 요약
             evidence_score_text: EvidenceScorer 포맷 텍스트
             initial_arbiter_result: 기본 Arbiter 결과 (참고용)
+            noise_routing: 파이프라인의 노이즈 해제 사건
 
         Returns:
             Judge의 최종 판정 dict
         """
         max_tokens = self._resolve_debate_max_tokens()
-
-        # ── Step 1: Advocate ──
-        print(f"[{_ts()}][⚖️💬] Debate Step 1: Advocate (옹호자) 발언", file=sys.stderr)
-
-        advocate_user = (
+        shared_evidence = (
             f"=== POST SUMMARY ===\n{post_summary}\n\n"
             f"=== EXPERT ANALYSIS ===\n{expert_summary}\n\n"
+            f"=== PIPELINE NOISE ROUTING ===\n{json.dumps(noise_routing, ensure_ascii=False)}\n\n"
             f"{evidence_score_text}\n\n"
+        )
+
+        # 1단계 · 옹호자
+        print(f"[{_ts()}][Debate] Debate Step 1: Advocate (옹호자) 발언", file=sys.stderr)
+
+        advocate_user = (
+            f"{shared_evidence}"
             "이 게시글이 특정 웹소설 작품에 대해 이야기하고 있다고 옹호하세요. "
             "모든 가능한 증거와 논거를 제시하세요."
         )
@@ -1017,22 +1060,20 @@ class DebateDeliberation:
 
         advocate_result = self._call_role(ADVOCATE_SYSTEM, advocate_user, "advocate", max_tokens)
         if not advocate_result:
-            print(f"[{_ts()}][⚖️💬] Advocate 실패 → 토론 중단", file=sys.stderr)
+            print(f"[{_ts()}][Debate] Advocate 실패 → 토론 중단", file=sys.stderr)
             return {"debate_failed": True}
 
         print(
-            f"[{_ts()}][⚖️💬] Advocate: conf={advocate_result.get('confidence')}, "
+            f"[{_ts()}][Debate] Advocate: conf={advocate_result.get('confidence')}, "
             f"title={advocate_result.get('proposed_title')}",
             file=sys.stderr,
         )
 
-        # ── Step 2: Skeptic ──
-        print(f"[{_ts()}][⚖️💬] Debate Step 2: Skeptic (회의론자) 반론", file=sys.stderr)
+        # 2단계 · 회의론자
+        print(f"[{_ts()}][Debate] Debate Step 2: Skeptic (회의론자) 반론", file=sys.stderr)
 
         skeptic_user = (
-            f"=== POST SUMMARY ===\n{post_summary}\n\n"
-            f"=== EXPERT ANALYSIS ===\n{expert_summary}\n\n"
-            f"{evidence_score_text}\n\n"
+            f"{shared_evidence}"
             f"=== ADVOCATE'S ARGUMENT ===\n"
             f"{json.dumps(advocate_result, ensure_ascii=False, indent=2)}\n\n"
             "위 옹호자의 주장을 검토하고 반론을 제기하세요. "
@@ -1041,21 +1082,19 @@ class DebateDeliberation:
 
         skeptic_result = self._call_role(SKEPTIC_SYSTEM, skeptic_user, "skeptic", max_tokens)
         if not skeptic_result:
-            print(f"[{_ts()}][⚖️💬] Skeptic 실패 → 토론 중단", file=sys.stderr)
+            print(f"[{_ts()}][Debate] Skeptic 실패 → 토론 중단", file=sys.stderr)
             return {"debate_failed": True}
 
         print(
-            f"[{_ts()}][⚖️💬] Skeptic: conf_against={skeptic_result.get('confidence_against')}",
+            f"[{_ts()}][Debate] Skeptic: conf_against={skeptic_result.get('confidence_against')}",
             file=sys.stderr,
         )
 
-        # ── Step 3: Judge ──
-        print(f"[{_ts()}][⚖️💬] Debate Step 3: Judge (판사) 최종 판정", file=sys.stderr)
+        # 3단계 · 판정자
+        print(f"[{_ts()}][Debate] Debate Step 3: Judge (판사) 최종 판정", file=sys.stderr)
 
         judge_user = (
-            f"=== POST SUMMARY ===\n{post_summary}\n\n"
-            f"=== EXPERT ANALYSIS ===\n{expert_summary}\n\n"
-            f"{evidence_score_text}\n\n"
+            f"{shared_evidence}"
             f"=== ADVOCATE'S ARGUMENT ===\n"
             f"{json.dumps(advocate_result, ensure_ascii=False, indent=2)}\n\n"
             f"=== SKEPTIC'S REBUTTAL ===\n"
@@ -1075,12 +1114,12 @@ class DebateDeliberation:
 
         judge_result = self._call_role(JUDGE_SYSTEM, judge_user, "judge", max_tokens)
         if not judge_result:
-            print(f"[{_ts()}][⚖️💬] Judge 실패 → 토론 중단", file=sys.stderr)
+            print(f"[{_ts()}][Debate] Judge 실패 → 토론 중단", file=sys.stderr)
             return {"debate_failed": True}
 
         judge_dec = judge_result.get("final_decision", {})
         print(
-            f"[{_ts()}][⚖️💬] Judge 판정: "
+            f"[{_ts()}][Debate] Judge 판정: "
             f"relevant={judge_dec.get('is_relevant')}, "
             f"title={judge_dec.get('official_novel_title')}, "
             f"conf={judge_dec.get('confidence')}",
@@ -1099,7 +1138,7 @@ class DebateDeliberation:
     ) -> Optional[Dict[str, Any]]:
         """LLM을 특정 역할로 호출."""
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": f"{system_prompt}\n\n{DEBATE_EVIDENCE_RULES}"},
             {"role": "user", "content": user_prompt},
         ]
         try:
@@ -1111,16 +1150,16 @@ class DebateDeliberation:
             )
             if not response_text:
                 return None
-            # parse JSON
+            # JSON 해석
             from .utils import parse_json_with_think_removal
             return parse_json_with_think_removal(response_text)
         except Exception as e:
-            print(f"[{_ts()}][⚖️💬] {tag} LLM 호출 오류: {e}", file=sys.stderr)
+            print(f"[{_ts()}][Debate] {tag} LLM 호출 오류: {e}", file=sys.stderr)
             return None
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Multi-Expert Deliberation Orchestrator
+# 여러 전문가의 심의 진행
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 class DeliberationOrchestrator:
@@ -1264,15 +1303,15 @@ class DeliberationOrchestrator:
         """
         start_time = time.time()
 
-        print(f"\n[{_ts()}][⚖️🔮] ═══ Multi-Expert Deliberation 시작 ═══", file=sys.stderr)
+        print(f"\n[{_ts()}][Deliberation] ═══ Multi-Expert Deliberation 시작 ═══", file=sys.stderr)
 
         # ── Step 1: EvidenceScorer (항상 실행, 0 cost) ──
         evidence_result = self.evidence_scorer.compute(ctx)
         evidence_text = self.evidence_scorer.format_for_prompt(evidence_result)
 
         print(
-            f"[{_ts()}][⚖️🔮] EvidenceScorer: score={evidence_result['total_score']}, "
-            f"prob={evidence_result['relevance_probability']}, "
+            f"[{_ts()}][Deliberation] EvidenceScorer: score={evidence_result['total_score']}, "
+            f"band={self.evidence_scorer.score_band(evidence_result)}, "
             f"agreement={evidence_result['expert_agreement']:.0%}, "
             f"conflicts={len(evidence_result['conflict_details'])}",
             file=sys.stderr,
@@ -1286,12 +1325,12 @@ class DeliberationOrchestrator:
         primary_result = self._call_arbiter_with_evidence(ctx, evidence_text)
 
         if not primary_result or "final_decision" not in primary_result:
-            print(f"[{_ts()}][⚖️🔮] 기본 Arbiter 실패 → EvidenceScorer 기반 폴백", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 기본 Arbiter 실패 → EvidenceScorer 기반 폴백", file=sys.stderr)
             primary_result = self.arbiter._fallback_decision(ctx, "Primary arbiter failed in deliberation")
 
         primary_dec = primary_result.get("final_decision", {})
         print(
-            f"[{_ts()}][⚖️🔮] 기본 Arbiter 결과: "
+            f"[{_ts()}][Deliberation] 기본 Arbiter 결과: "
             f"relevant={primary_dec.get('is_relevant')}, "
             f"title={primary_dec.get('official_novel_title')}, "
             f"conf={primary_dec.get('confidence')}",
@@ -1304,7 +1343,7 @@ class DeliberationOrchestrator:
         if not need_deliberation:
             elapsed = time.time() - start_time
             print(
-                f"[{_ts()}][⚖️🔮] 전문가 합의 충분 → 추가 심의 불필요 ({elapsed:.1f}s)",
+                f"[{_ts()}][Deliberation] 전문가 합의 충분 → 추가 심의 불필요 ({elapsed:.1f}s)",
                 file=sys.stderr,
             )
             primary_result["_deliberation"] = {
@@ -1319,19 +1358,34 @@ class DeliberationOrchestrator:
         # Phase40: Primary Arbiter 결과를 ctx에 저장 (Jury가 null 사유 참조)
         ctx._primary_arbiter_result = primary_result
         print(
-            f"[{_ts()}][⚖️🔮] ⚡ 전문가 충돌 감지 → Jury Panel + Debate 실행",
+            f"[{_ts()}][Deliberation] 전문가 충돌 감지 → Jury Panel + Debate 실행",
             file=sys.stderr,
         )
 
-        # 게시글 요약 구성
+        from .orchestrator import ExpertType
         post_data = ctx.post_data or {}
         post_summary = self._build_post_summary(post_data, ctx.comments or [])
-        expert_summary = self._build_expert_summary(ctx)
-
-        # Jury Panel과 Debate (순차 실행 — LLM 서버 부하 고려)
-        # Jury Panel 먼저 (3× 병렬)
-        from .orchestrator import ExpertType
         gk = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
+        effective_noise = gk.get("is_noise")
+        gatekeeper_state = {
+            "effective_is_noise": effective_noise if isinstance(effective_noise, bool) else None,
+            "effective_post_type": gk.get("post_type"),
+        }
+        noise_routing = None
+        history_recorded = getattr(ctx, "original_gatekeeper_noise", False) is True
+        if history_recorded and effective_noise is False:
+            noise_routing = {
+                "actor": "pipeline",
+                "stage": "orchestrator",
+                "action": "clear_noise",
+                "pre_override_is_noise": True,
+                "is_noise_after_clear": False,
+                "pre_override_reason": getattr(ctx, "original_gatekeeper_noise_reason", None),
+                "rule": getattr(ctx, "noise_override_reason", None),
+            }
+        expert_summary = self._build_expert_summary(ctx, gatekeeper_state)
+
+        # 양쪽 모두 기본 Arbiter까지의 근거만 사용한다.
         dc = ctx.get_expert_output(ExpertType.DECODER) or {}
         vf = ctx.get_expert_output(ExpertType.VERIFIER) or {}
         disc = ctx.get_expert_output(ExpertType.DISCOURSE) or {}
@@ -1339,11 +1393,7 @@ class DeliberationOrchestrator:
         # Arbiter user_prompt 재구성
         arbiter_user_prompt = self._rebuild_arbiter_user_prompt(ctx, evidence_text)
 
-        jury_result = self.jury_panel.deliberate(
-            arbiter_user_prompt, ctx, gk, dc, vf, disc
-        )
-
-        # Debate — curated alias hint. This is not standalone proof.
+        # 토론에서는 등록 약칭을 참고만 하며 단독 근거로 쓰지 않는다.
         _debate_expert_summary = expert_summary
         _alias_note = EvidenceScorer.build_curated_alias_prompt_note(
             ctx,
@@ -1354,22 +1404,11 @@ class DeliberationOrchestrator:
         if _alias_note:
             _debate_expert_summary += _alias_note
             print(
-                f"[{_ts()}][⚖️💬] 🔑 Debate에 등록 약칭 힌트 주입(확정 근거 아님)",
+                f"[{_ts()}][Debate] Debate에 등록 약칭 힌트 주입(확정 근거 아님)",
                 file=sys.stderr,
             )
 
-        # Phase31: Debate에 dissent 정보 (원본 GK noise + Verifier critical) 주입
         _dissent_lines: List[str] = []
-        _orig_gk_noise = getattr(ctx, "original_gatekeeper_noise", False)
-        if _orig_gk_noise:
-            _orig_gk_reason = getattr(ctx, "original_gatekeeper_noise_reason", "unknown")
-            _override_reason = getattr(ctx, "noise_override_reason", "unknown")
-            _dissent_lines.append(
-                f"⚠️ **Gatekeeper 원본 판단**: 이 게시글을 noise로 판단했습니다. "
-                f"(사유: {_orig_gk_reason})\n"
-                f"   하지만 파이프라인에서 '{_override_reason}' 이유로 override되었습니다.\n"
-                f"   **원본 Gatekeeper 의견을 진지하게 고려하세요.**"
-            )
         _vf_out = ctx.get_expert_output(ExpertType.VERIFIER) or {}
         _vf_counters_dissent = (_vf_out.get("verification_result") or {}).get("counter_arguments") or []
         _critical_counters = [
@@ -1383,7 +1422,7 @@ class DeliberationOrchestrator:
                 + "\n".join(f"  - {issue}" for issue in _crit_issues)
                 + "\n   **이 반론들이 해소되지 않으면 is_relevant=false를 적극 고려하세요.**"
             )
-        # Genre collision from EvidenceScorer
+        # EvidenceScorer가 감지한 장르 충돌
         _ev_conflicts = (evidence_result.get("conflict_details") or [])
         _genre_collision_in_ev = [c for c in _ev_conflicts if "genre collision" in str(c).lower()]
         if _genre_collision_in_ev:
@@ -1408,14 +1447,43 @@ class DeliberationOrchestrator:
                 + "\n\n".join(_dissent_lines)
             )
             print(
-                f"[{_ts()}][⚖️💬] Phase31: Debate에 dissent 정보 주입 ({len(_dissent_lines)}건)",
+                f"[{_ts()}][Debate] Phase31: Debate에 dissent 정보 주입 ({len(_dissent_lines)}건)",
                 file=sys.stderr,
             )
 
-        debate_result = self.debate.deliberate(
-            post_summary, _debate_expert_summary, evidence_text,
-            initial_arbiter_result=primary_result,
-        )
+        provenance = {
+            "post_id": ctx.post_id,
+            "effective_is_noise": gatekeeper_state["effective_is_noise"],
+            "gatekeeper_noise_overridden": noise_routing is not None,
+            "noise_clear_actor": noise_routing["actor"] if noise_routing else None,
+            "author_body_present": post_summary["author_body"] is not None,
+            "image_ocr_present": post_summary["image_ocr"] is not None,
+            "image_summary_present": post_summary["image_summary"] is not None,
+        }
+        print(f"[{_ts()}][Debate] Debate 입력 출처: {json.dumps(provenance)}", file=sys.stderr)
+        debate_evidence_text = evidence_text
+        if history_recorded:
+            debate_evidence_text = self.evidence_scorer.format_for_prompt(
+                evidence_result, noise_routing_in_prompt=True
+            )
+        # Jury와 Debate를 겹쳐 실행한다. Debate 안에서는 반론과 최종 판정의
+        # 입력이 직전 발언에 의존한다. 모든 모델 호출은 기존 HTTP 슬롯을 공유한다.
+        def run_debate() -> Dict[str, Any]:
+            return self.debate.deliberate(
+                json.dumps(post_summary, ensure_ascii=False), _debate_expert_summary, debate_evidence_text,
+                initial_arbiter_result=primary_result,
+                noise_routing=noise_routing,
+            )
+
+        jury_args = (arbiter_user_prompt, ctx, gk, dc, vf, disc)
+        if getattr(self.llm, "backend", None) == "local":
+            jury_result = self.jury_panel.deliberate(*jury_args)
+            debate_result = run_debate()
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                jury_future = executor.submit(copy_context().run, self.jury_panel.deliberate, *jury_args)
+                debate_result = run_debate()
+                jury_result = jury_future.result()
 
         # ── Step 6: 최종 합성 ──
         self._last_ctx = ctx  # Phase40: _synthesize에서 Verifier conf 참조용
@@ -1435,7 +1503,7 @@ class DeliberationOrchestrator:
         }
 
         print(
-            f"[{_ts()}][⚖️🔮] ═══ Multi-Expert Deliberation 완료 ({elapsed:.1f}s) ═══",
+            f"[{_ts()}][Deliberation] ═══ Multi-Expert Deliberation 완료 ({elapsed:.1f}s) ═══",
             file=sys.stderr,
         )
 
@@ -1450,51 +1518,51 @@ class DeliberationOrchestrator:
         """심의가 필요한지 판단."""
         if self._should_skip_deliberation_for_clear_non_novel(primary, ctx):
             print(
-                f"[{_ts()}][⚖️🔮] 심의 스킵: 명백한 비관련/플랫폼 메타 합의",
+                f"[{_ts()}][Deliberation] 심의 스킵: 명백한 비관련/플랫폼 메타 합의",
                 file=sys.stderr,
             )
             return False
 
         if self._should_skip_deliberation_for_settled_veto(evidence, primary, ctx):
             print(
-                f"[{_ts()}][⚖️🔮] 심의 스킵: Verifier critical veto + 음수 evidence로 비관련 확정",
+                f"[{_ts()}][Deliberation] 심의 스킵: Verifier critical veto + 음수 evidence로 비관련 확정",
                 file=sys.stderr,
             )
             return False
 
         if self._should_skip_deliberation_for_memory_query_unresolved(primary, ctx):
             print(
-                f"[{_ts()}][⚖️🔮] 심의 스킵: memory-query unresolved null-title",
+                f"[{_ts()}][Deliberation] 심의 스킵: memory-query unresolved null-title",
                 file=sys.stderr,
             )
             return False
 
         if self._should_skip_deliberation_for_title_lead_alias_resolved(evidence, primary, ctx):
             print(
-                f"[{_ts()}][⚖️🔮] 심의 스킵: title-lead alias search bridge resolved",
+                f"[{_ts()}][Deliberation] 심의 스킵: title-lead alias search bridge resolved",
                 file=sys.stderr,
             )
             return False
 
         # Condition 1: 전문가 충돌 감지
         if evidence.get("conflict_detected"):
-            print(f"[{_ts()}][⚖️🔮] 심의 트리거: 전문가 충돌 감지", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 심의 트리거: 전문가 충돌 감지", file=sys.stderr)
             return True
 
         # Condition 2: 전문가 합의도 낮음
         agreement = evidence.get("expert_agreement", 1.0)
         if agreement <= self.CONFLICT_THRESHOLD:
-            print(f"[{_ts()}][⚖️🔮] 심의 트리거: 합의도 {agreement:.0%} ≤ {self.CONFLICT_THRESHOLD:.0%}", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 심의 트리거: 합의도 {agreement:.0%} ≤ {self.CONFLICT_THRESHOLD:.0%}", file=sys.stderr)
             return True
 
         # Condition 3: 증거 점수와 Arbiter 판정 모순
         score = evidence.get("total_score", 0)
         primary_relevant = (primary.get("final_decision") or {}).get("is_relevant")
         if score >= 7 and primary_relevant is False:
-            print(f"[{_ts()}][⚖️🔮] 심의 트리거: 증거점수={score} 높지만 Arbiter=비관련", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 심의 트리거: 증거점수={score} 높지만 Arbiter=비관련", file=sys.stderr)
             return True
         if score <= -1 and primary_relevant is True:
-            print(f"[{_ts()}][⚖️🔮] 심의 트리거: 증거점수={score} 낮지만 Arbiter=관련", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 심의 트리거: 증거점수={score} 낮지만 Arbiter=관련", file=sys.stderr)
             return True
 
         # Condition 4: Arbiter confidence가 Low/None인데 suspected_titles가 있음
@@ -1506,7 +1574,7 @@ class DeliberationOrchestrator:
                or (isinstance(t.get("confidence"), (int, float)) and t.get("confidence", 0) >= 0.7)
         ]
         if primary_conf in ("low", "none") and high_suspected:
-            print(f"[{_ts()}][⚖️🔮] 심의 트리거: Arbiter=Low/None이지만 고신뢰 suspected_titles 존재", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] 심의 트리거: Arbiter=Low/None이지만 고신뢰 suspected_titles 존재", file=sys.stderr)
             return True
 
         return False
@@ -1778,7 +1846,7 @@ class DeliberationOrchestrator:
         conflict_details = " | ".join(str(x) for x in (evidence.get("conflict_details") or []))
         if "Verifier critical counter" in conflict_details or has_critical_counter:
             return True
-        return has_search_only_rejection and evidence.get("relevance_probability") in {"very_low", "low"}
+        return has_search_only_rejection and EvidenceScorer.score_band(evidence) in {"very_low", "low"}
 
     def _should_skip_deliberation_for_memory_query_unresolved(
         self,
@@ -1863,10 +1931,7 @@ class DeliberationOrchestrator:
                 or verifier_out.get("final_confidence")
                 or ""
             ).strip().lower()
-        confidence_rank = {"none": 0, "low": 1, "medium": 2, "high": 3, "max": 4}.get(
-            title_confidence,
-            0,
-        )
+        confidence_rank = confidence_labels.confidence_rank(title_confidence)
         relation_reason = str(
             relation.get("reason")
             or verifier_result.get("relation_hold_reason")
@@ -2129,7 +2194,7 @@ class DeliberationOrchestrator:
             suspected_titles=suspected_titles_str,
         )
 
-        # Curated alias hint for Jury. Keep it weaker than direct evidence.
+        # 배심원이 참고할 등록 약칭은 직접 근거보다 약하게 반영한다.
         user_prompt += EvidenceScorer.build_curated_alias_prompt_note(
             ctx,
             gk=gk,
@@ -2140,27 +2205,41 @@ class DeliberationOrchestrator:
         user_prompt += evidence_text
         return user_prompt
 
-    def _build_post_summary(self, post_data: Dict, comments: List) -> str:
-        """게시글 요약 구성."""
-        title = post_data.get("title", "")
-        blocks = post_data.get("content_blocks", [])
+    def _build_post_summary(self, post_data: Dict, comments: List) -> Dict[str, Any]:
+        """원문과 이미지에서 파생된 근거를 출처별로 발췌한다."""
         body = " / ".join(
-            str(b.get("text") if isinstance(b, dict) else b)
-            for b in blocks[:3]
-        )[:300]
-        return (
-            f"제목: {title}\n"
-            f"본문: {body}\n"
-            f"댓글 수: {len(comments)}"
+            span["text"].strip()
+            for span in author_text_spans(post_data)
+            if span["source"] == "author_body"
         )
+        ocr_parts = []
+        summary_parts = []
+        for block in post_data.get("content_blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text") or block.get("content")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            block_type = str(block.get("type") or "").strip().lower()
+            if block_type in {"ocr_text", "image_ocr"}:
+                ocr_parts.append(text.strip())
+            elif block_type in {"image_summary", "vlm_summary"}:
+                summary_parts.append(text.strip())
+        return {
+            "title": str(post_data.get("title") or "").strip() or None,
+            "author_body": body[:300] or None,
+            "image_ocr": " / ".join(ocr_parts)[:400] or None,
+            "image_summary": " / ".join(summary_parts)[:260] or None,
+            "comment_count": len(comments),
+        }
 
-    def _build_expert_summary(self, ctx: "ConversationContext") -> str:
+    def _build_expert_summary(
+        self, ctx: "ConversationContext", gatekeeper_state: Dict[str, Any]
+    ) -> str:
         """전문가 판정 요약."""
         from .orchestrator import ExpertType
 
-        lines = []
-        gk = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
-        lines.append(f"Gatekeeper: noise={gk.get('is_noise')}, type={gk.get('post_type')}")
+        lines = [f"Gatekeeper: {json.dumps(gatekeeper_state, ensure_ascii=False)}"]
 
         dc = ctx.get_expert_output(ExpertType.DECODER) or {}
         dc_title = (dc.get("overall_best_match") or {}).get("title")
@@ -2186,13 +2265,13 @@ class DeliberationOrchestrator:
         """
         기본 Arbiter + Jury Panel + Debate 결과를 합성.
         
-        가중 투표 (🆕 Smart Deliberation):
+        가중 투표 (Smart Deliberation):
           - Primary Arbiter: 2표 (후처리 가드가 판정을 뒤집었으면 LLM 원본 판정으로 투표)
           - Jury 다수결: 3표 (각 juror 1표)
           - Debate Judge: 2표
           - EvidenceScorer: 차등 보정 (≥10→+2, ≥5→+1, ≤-3→+2, ≤-1→+1)
         """
-        print(f"[{_ts()}][⚖️🔮] 최종 합성 시작", file=sys.stderr)
+        print(f"[{_ts()}][Deliberation] 최종 합성 시작", file=sys.stderr)
 
         votes_for = 0  # 관련 쪽 득표
         votes_against = 0  # 비관련 쪽 득표
@@ -2244,7 +2323,7 @@ class DeliberationOrchestrator:
                 return True
             if _cand not in _blocked_title_vote_logged:
                 print(
-                    f"[{_ts()}][⚖️🔮] 심의 title vote 차단: "
+                    f"[{_ts()}][Deliberation] 심의 title vote 차단: "
                     f"source={source}, relation={_vf_relation_type_final}/{_vf_relation_promotion_final}, "
                     f"target={_vf_relation_target_final}, title='{_cand}'",
                     file=sys.stderr,
@@ -2253,7 +2332,7 @@ class DeliberationOrchestrator:
             return False
 
         # ── Primary Arbiter (2표) ──
-        # 🆕 Smart Deliberation: 후처리 가드가 LLM 원본 판정을 뒤집은 경우,
+        # Smart Deliberation: 후처리 가드가 LLM 원본 판정을 뒤집은 경우,
         # LLM 원본 판단을 primary 투표에 반영 (밈 가드/multi_work 가드 등이
         # 올바른 LLM 판정을 무력화하는 문제 해결)
         p_dec = primary.get("final_decision", {})
@@ -2267,7 +2346,7 @@ class DeliberationOrchestrator:
         if _raw_llm_relevant is not None and _raw_llm_relevant != p_rel:
             _primary_used_raw = True
             print(
-                f"[{_ts()}][⚖️🔮] ⚡ Primary: 후처리 가드가 LLM 판정을 뒤집음 "
+                f"[{_ts()}][Deliberation] Primary: 후처리 가드가 LLM 판정을 뒤집음 "
                 f"(raw={_raw_llm_relevant} → post={p_rel}) → LLM 원본으로 투표",
                 file=sys.stderr,
             )
@@ -2319,29 +2398,29 @@ class DeliberationOrchestrator:
             if judge.get("judge_reasoning"):
                 all_reasonings.append(f"[Judge] {str(judge['judge_reasoning'])}")
 
-        # ── EvidenceScorer 보정 (🆕 구간별 차등 투표) ──
+        # ── EvidenceScorer 보정 (구간별 차등 투표) ──
         # 기존: ±1표 (score ≥7 또는 ≤-1)만 반영 → 너무 약함
         # 개선: 점수 구간별 차등 투표로 반영
         ev_score = evidence.get("total_score", 0)
         if ev_score >= 10:
             votes_for += 2
-            print(f"[{_ts()}][⚖️🔮] EvidenceScorer 관련 강보정 +2 (score={ev_score})", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] EvidenceScorer 관련 강보정 +2 (score={ev_score})", file=sys.stderr)
         elif ev_score >= 5:
             votes_for += 1
-            print(f"[{_ts()}][⚖️🔮] EvidenceScorer 관련 보정 +1 (score={ev_score})", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] EvidenceScorer 관련 보정 +1 (score={ev_score})", file=sys.stderr)
         elif ev_score <= -3:
             votes_against += 2
-            print(f"[{_ts()}][⚖️🔮] EvidenceScorer 비관련 강보정 +2 (score={ev_score})", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] EvidenceScorer 비관련 강보정 +2 (score={ev_score})", file=sys.stderr)
         elif ev_score <= -1:
             votes_against += 1
-            print(f"[{_ts()}][⚖️🔮] EvidenceScorer 비관련 보정 +1 (score={ev_score})", file=sys.stderr)
+            print(f"[{_ts()}][Deliberation] EvidenceScorer 비관련 보정 +1 (score={ev_score})", file=sys.stderr)
 
         # ── 최종 결정 ──
         total_votes = votes_for + votes_against
         is_relevant = votes_for > votes_against
 
         print(
-            f"[{_ts()}][⚖️🔮] 투표 결과: 관련={votes_for}, 비관련={votes_against} "
+            f"[{_ts()}][Deliberation] 투표 결과: 관련={votes_for}, 비관련={votes_against} "
             f"→ {'관련' if is_relevant else '비관련'}",
             file=sys.stderr,
         )
@@ -2366,7 +2445,7 @@ class DeliberationOrchestrator:
         )
         if _suppress_title_on_hold:
             print(
-                f"[{_ts()}][⚖️🔮] 심의 title 확정 억제: "
+                f"[{_ts()}][Deliberation] 심의 title 확정 억제: "
                 f"jury=0:3 비관련 + relation={_vf_relation_type_final}/{_vf_relation_promotion_final} "
                 f"→ title='{best_title}' 보류",
                 file=sys.stderr,
@@ -2394,10 +2473,10 @@ class DeliberationOrchestrator:
         final_dec["official_title"] = best_title
         final_dec["confidence"] = confidence
 
-        # 🛡️ Fix E-3: 심의 결과 관련+제목 확정 시 _title_deliberately_null 해제
+        # Fix E-3: 심의 결과 관련+제목 확정 시 _title_deliberately_null 해제
         # primary에서 복사된 null 플래그가 심의 결과를 override하는 문제 방지
-        # 🛡️ Fix E-3b: 근소 차이(margin ≤ 2)에서는 해제하지 않음
-        # 🛡️ Fix E-3c(Phase40): Verifier Low conf이면 더 높은 margin 필요
+        # Fix E-3b: 근소 차이(margin ≤ 2)에서는 해제하지 않음
+        # Fix E-3c(Phase40): Verifier Low conf이면 더 높은 margin 필요
         #   - Verifier Low conf: margin > 5 필요 (사실상 만장일치에 가까워야)
         #   - Verifier Medium/High conf: margin > 2 (기존 유지)
         #   - best_title이 소설 플랫폼에서 확인 불가 시: margin > 5 필요
@@ -2445,7 +2524,7 @@ class DeliberationOrchestrator:
                 if str(final_dec.get("confidence") or "").lower() in {"high", "medium", "max"}:
                     final_dec["confidence"] = "Low"
                 print(
-                    f"[{_ts()}][⚖️🔮] 심의 _title_deliberately_null 유지 "
+                    f"[{_ts()}][Deliberation] 심의 _title_deliberately_null 유지 "
                     f"(author-new-work 보호): title='{best_title}' 차단, {_preserve_reason}",
                     file=sys.stderr,
                 )
@@ -2453,14 +2532,14 @@ class DeliberationOrchestrator:
                 final_dec["_title_deliberately_null"] = False
                 final_dec["official_title"] = best_title
                 print(
-                    f"[{_ts()}][⚖️🔮] 심의 결과 _title_deliberately_null 해제: "
+                    f"[{_ts()}][Deliberation] 심의 결과 _title_deliberately_null 해제: "
                     f"투표={votes_for}/{votes_against} (margin={_vote_margin}>{_required_margin}), "
                     f"title='{best_title}', vf_conf={_vf_conf_for_margin}, platform={_title_on_platform}",
                     file=sys.stderr,
                 )
             else:
                 print(
-                    f"[{_ts()}][⚖️🔮] 심의 _title_deliberately_null 유지 "
+                    f"[{_ts()}][Deliberation] 심의 _title_deliberately_null 유지 "
                     f"(margin={_vote_margin} ≤ {_required_margin}): "
                     f"투표={votes_for}/{votes_against}, title='{best_title}' 차단, "
                     f"vf_conf={_vf_conf_for_margin}, platform={_title_on_platform}",

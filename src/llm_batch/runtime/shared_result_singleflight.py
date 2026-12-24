@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import time
 from typing import Any, Callable
 
-from .local_stage_gate import FileLeaseReceipt, FileSingleflightLease, StageGateTimeout, StageSingleflightKey
+from .local_stage_gate import FileSingleflightLease, StageGateTimeout, StageSingleflightKey
 from .shared_cache_contract import CacheNamespace, FileSharedCacheAdapter
 
 

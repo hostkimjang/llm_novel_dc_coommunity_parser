@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import re
 import struct
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from llm_batch.grounding import p0_presented_a_context_annotation_packet_v2_contract as packet_v2
 from llm_batch.grounding import p0_presented_a_context_annotation_packet_v2_parent_validator as packet_v2_parent
@@ -194,8 +194,7 @@ class _DirectoryEntry:
     reparse_tag: int
 
     def stable_projection(self) -> dict[str, Any]:
-        # Last-access time is deliberately excluded: a read can legitimately
-        # update it on volumes where last-access tracking is enabled.
+        # 읽기만 해도 마지막 접근 시각이 바뀌는 볼륨이 있어 비교에서 제외한다.
         return {
             "name": self.name,
             "file_id": self.file_id,
@@ -667,7 +666,7 @@ def _read_handle_exact(api: _Win32, handle: int, expected_size: int, label: str)
 
 
 def _snapshot_stable(before: _ObjectSnapshot, after: _ObjectSnapshot) -> bool:
-    # LastAccessTime may change because this verifier read the file itself.
+    # 검증기가 파일을 읽으면서 LastAccessTime이 바뀔 수 있다.
     before_basic = (before.basic[0], before.basic[2], before.basic[3], before.basic[4])
     after_basic = (after.basic[0], after.basic[2], after.basic[3], after.basic[4])
     return (
@@ -722,9 +721,8 @@ def _assert_direct_final_path_descendant(
     parent_final_path: str, child_final_path: str, label: str
 ) -> None:
     prefix = parent_final_path.rstrip("\\") + "\\"
-    # Both values come from GetFinalPathNameByHandleW on the same volume, so
-    # their normalized component casing must be identical.  Exact prefixing
-    # also avoids Unicode case-fold length ambiguities during boundary slicing.
+    # 두 값은 같은 볼륨에서 GetFinalPathNameByHandleW로 얻었으므로 정규화된 경로의 대소문자도 같아야 한다.
+    # 접두사를 그대로 대조해 유니코드 대소문자 변환으로 경계 위치가 달라지는 문제를 피한다.
     if not child_final_path.startswith(prefix):
         raise P0PresentedAContextAnnotationPacketV2WindowsFixedDirectoryError(
             f"{label} is outside its pinned parent final path"
@@ -1155,9 +1153,8 @@ def _strict_parent_receipt(
             "packet parent receipt exact ordered fields mismatch"
         )
 
-    # Plain types are checked before self-hash or semantic comparisons so
-    # bool/int confusion and scalar/container subclasses cannot hide behind a
-    # correctly resealed JSON value.
+    # 자체 해시나 의미를 비교하기 전에 기본 타입을 검사한다. JSON 값을 다시 확정해도
+    # bool과 int의 혼동이나 컨테이너 및 스칼라 하위 타입을 감출 수 없게 한다.
     for field in _PARENT_STRING_FIELDS:
         if type(value[field]) is not str:
             raise P0PresentedAContextAnnotationPacketV2WindowsFixedDirectoryError(
@@ -1520,7 +1517,7 @@ def _validate_handle_receipt_projection(
             "Windows handle receipt/evidence exact ordered fields mismatch"
         )
 
-    # Reject container/scalar subclasses and bool/int confusion before hashing.
+    # 해시 계산 전에 컨테이너와 스칼라의 하위 타입을 거부하고 bool과 int를 구분한다.
     string_fields = (
         "schema_version", "platform", "root_final_path", "root_volume_serial",
         "root_file_id", "packet_component_manifest_sha256",
@@ -1939,8 +1936,7 @@ def validate_presented_a_context_annotation_packet_v2_windows_directory(
                 "caller-pinned member raw SHA mismatch"
             )
 
-        # This call is deliberately inside ExitStack: every ancestor, root, and
-        # member handle remains held while both packet validators execute.
+        # 두 패킷 검증기가 실행되는 동안 상위 경로, 루트, 구성원 핸들을 모두 유지하도록 ExitStack 안에서 호출한다.
         parent_receipt = _validate_packet_raws(all_raws, pins)
 
         for index, (role, name, _media_type, _cap) in enumerate(

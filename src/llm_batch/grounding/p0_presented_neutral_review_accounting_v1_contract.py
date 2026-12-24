@@ -42,12 +42,10 @@ RECORD_ORIGIN = "ACTUAL_SCHEMA_CONTRACT_EXAMPLE_ONLY"
 OPERATIONAL_EFFECT = "NONE_SHADOW_ONLY"
 EXPECTED_INPUT_COUNT = 40
 MAX_REVIEWERS = 16
-# A gold span consumes one complete, non-empty relation line.  The shortest
-# accepted relation line is 12 characters and adjacent lines consume one LF,
-# so the explicit 64 KiB review-document domain can contain at most 5,041 such
-# lines.  This remains independent of the parser's 64-emission fail-close cap.
-# Strict UTF-8 payloads outside the review-document domain must use an explicit
-# UNAVAILABLE terminal instead of claiming a complete JUDGED span set.
+# 정답 구간 하나는 비어 있지 않은 관계 한 줄 전체를 차지한다. 가장 짧은 관계 줄은 12자이고
+# 줄 사이는 LF 한 개로 나누므로 64 KiB 검토 문서에 최대 5,041줄이 들어간다.
+# 이는 파서의 출력 한도 64건과 별개다. UTF-8 입력이 문서 한도를 벗어나면
+# JUDGED로 전체 구간을 판정했다고 표시하지 않고 UNAVAILABLE로 종료한다.
 MAX_GOLD_SPANS_PER_INPUT = 5041
 MAX_DOCUMENT_CHARS = 64 * 1024
 MIN_RELATION_LINE_CHARS = 12

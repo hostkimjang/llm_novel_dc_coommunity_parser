@@ -933,8 +933,8 @@ def validate_owner_root_preauthorization_v2_windows(
     if isinstance(packet_dir, str) and (not packet_dir or "\x00" in packet_dir):
         raise P0ActualOwnerRootPreauthorizationV2Error("packet_dir is invalid")
 
-    # All caps, types, canonical JSON, component pins, commitments, chronology,
-    # and signature math are checked before the first filesystem-capable call.
+    # 파일 시스템에 처음 접근하기 전에 모든 한도, 타입, 표준 JSON, 구성 요소 고정값,
+    # 사전 확정값, 시간 순서, 서명을 검증한다.
     pin_value = _parse(public_key_pin_bytes, cap=_MAX_PIN_BYTES, label="public-key pin")
     body_value = _parse(
         preauthorization_bytes, cap=_MAX_PREAUTHORIZATION_BYTES,
@@ -962,8 +962,7 @@ def validate_owner_root_preauthorization_v2_windows(
     except cng_p256.P0WindowsCngEcdsaP256Error as exc:
         raise P0ActualOwnerRootPreauthorizationV2Error(str(exc)) from exc
 
-    # A test-controlled CNG verifier can reach this explicit boundary on a
-    # non-Windows host, but no portable/pathlib fallback is ever attempted.
+    # 테스트용 CNG 검증기로 Windows 외 환경에서도 여기까지 도달할 수 있다. pathlib 등으로 대체하지 않는다.
     if os.name != "nt":
         raise P0ActualOwnerRootPreauthorizationV2Error(
             "Windows direct fixed-directory validation is required"

@@ -12,12 +12,13 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from ..experts import GatekeeperExpert, DecoderExpert, VerifierExpert, CriticExpert
 from ..experts.prompts import assemble_final_output
 from ..domain.models import PostInput, PickvelOutputItemV2
-from ..domain.rules import NOISE_TERMS, NOVEL_SITES, SLANG_DICTIONARY, TROPE_TERMS, apply_rules
+from ..domain.rules import NOISE_TERMS, NOVEL_SITES, SLANG_DICTIONARY, TROPE_TERMS
+from ..domain.confidence import canonical_confidence_label, normalize_confidence_label
 from ..llm.client import LLMClient
 from ..search.client import MCPClient
 
@@ -51,20 +52,20 @@ class StagedPipeline:
         self.output_dir = output_dir or Path("out")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
-        # Initialize experts
+        # 전문가 초기화
         self.gatekeeper = GatekeeperExpert(self.llm)
         self.decoder = DecoderExpert(self.llm)
         self.verifier = VerifierExpert(self.llm)
         self.critic = CriticExpert(self.llm)
         
-        # Configuration
+        # 실행 설정
         self.max_searches_per_stage = int(os.getenv("STAGED_MAX_SEARCHES", "3"))
         self.enable_verification_search = os.getenv("STAGED_VERIFY_SEARCH", "1") == "1"
         
-        # Search cache to avoid duplicates
+        # 중복 요청을 막기 위한 검색 캐시
         self._search_cache: Dict[str, List[Dict[str, Any]]] = {}
         
-        # Rules config
+        # 규칙 설정
         self.rules_config = {
             "novel_sites": NOVEL_SITES,
             "slang_dictionary": SLANG_DICTIONARY,
@@ -86,36 +87,36 @@ class StagedPipeline:
         start_time = time.time()
         
         print(f"\n{'='*60}", file=sys.stderr)
-        print(f"[{_ts()}] 📋 Post {post_id} 분석 시작: {post.title[:50]}...", file=sys.stderr)
+        print(f"[{_ts()}] Post {post_id} 분석 시작: {post.title[:50]}...", file=sys.stderr)
         print(f"{'='*60}", file=sys.stderr)
         
-        # Convert post to dict for experts
+        # 전문가에게 전달할 게시글을 딕셔너리로 변환한다.
         post_dict = self._post_to_dict(post)
         comments = self._extract_comments(post)
         
-        # Clear search cache for new post
+        # 새 게시글을 처리하기 전에 검색 캐시를 비운다.
         self._search_cache.clear()
         
         try:
-            # ===== STAGE 1: Gatekeeper =====
+            # 1단계 · Gatekeeper
             gatekeeper_result = self._run_gatekeeper(post_dict, comments)
             
-            # Early exit if noise
+            # 분석 대상이 아니면 여기서 종료한다.
             if gatekeeper_result.get("is_noise"):
                 elapsed = time.time() - start_time
-                print(f"[{_ts()}] ⏹️ 노이즈 필터링 완료 ({elapsed:.1f}s)", file=sys.stderr)
+                print(f"[{_ts()}] 노이즈 필터링 완료 ({elapsed:.1f}s)", file=sys.stderr)
                 return self._build_noise_output(post_id, gatekeeper_result)
             
-            # ===== SEARCH PHASE 1: Gatekeeper requests =====
+            # 1차 검색 · Gatekeeper 요청
             search_results = self._execute_searches(
                 gatekeeper_result.get("search_requests", []),
                 post_id
             )
             
-            # ===== STAGE 2: Decoder =====
+            # 2단계 · Decoder
             decoder_result = self._run_decoder(gatekeeper_result, search_results)
             
-            # ===== SEARCH PHASE 2: Verification search (if needed) =====
+            # 2차 검색 · 필요한 경우에만 검증 자료 수집
             verification_results = []
             if self.enable_verification_search and self.decoder.needs_verification_search(decoder_result):
                 verify_query = self.decoder.get_verification_query(decoder_result)
@@ -125,15 +126,15 @@ class StagedPipeline:
                         post_id
                     )
             
-            # ===== STAGE 3: Verifier =====
+            # 3단계 · Verifier
             verifier_result = self._run_verifier(
                 post_dict, comments, gatekeeper_result, decoder_result, verification_results
             )
             
-            # ===== STAGE 4: Critic =====
+            # 4단계 · Critic
             critic_result = self._run_critic(post_dict, comments, verifier_result)
             
-            # ===== Assemble final output =====
+            # 최종 결과 조립
             final_output = assemble_final_output(
                 post_id,
                 gatekeeper_result,
@@ -149,7 +150,7 @@ class StagedPipeline:
             
         except Exception as e:
             elapsed = time.time() - start_time
-            print(f"[{_ts()}] ❌ 처리 오류 ({elapsed:.1f}s): {e}", file=sys.stderr)
+            print(f"[{_ts()}] [ERR] 처리 오류 ({elapsed:.1f}s): {e}", file=sys.stderr)
             import traceback
             traceback.print_exc(file=sys.stderr)
             return self._build_error_output(post_id, str(e))
@@ -160,7 +161,7 @@ class StagedPipeline:
         comments: List[str]
     ) -> Dict[str, Any]:
         """Run Stage 1: Gatekeeper."""
-        print(f"\n[{_ts()}] ━━━ Stage 1: 🎭 Gatekeeper ━━━", file=sys.stderr)
+        print(f"\n[{_ts()}] ━━━ Stage 1: Gatekeeper ━━━", file=sys.stderr)
         result = self.gatekeeper.analyze(post_dict, comments, self.rules_config)
         result["_post_id"] = post_dict.get("post_id")
         return result
@@ -171,7 +172,7 @@ class StagedPipeline:
         search_results: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """Run Stage 2: Decoder."""
-        print(f"\n[{_ts()}] ━━━ Stage 2: 🔤 Decoder ━━━", file=sys.stderr)
+        print(f"\n[{_ts()}] ━━━ Stage 2: Decoder ━━━", file=sys.stderr)
         return self.decoder.analyze(
             gatekeeper_result,
             search_results,
@@ -187,7 +188,7 @@ class StagedPipeline:
         verification_search: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """Run Stage 3: Verifier."""
-        print(f"\n[{_ts()}] ━━━ Stage 3: 🔍 Verifier ━━━", file=sys.stderr)
+        print(f"\n[{_ts()}] ━━━ Stage 3: Verifier ━━━", file=sys.stderr)
         return self.verifier.analyze(
             post_dict,
             comments,
@@ -203,7 +204,7 @@ class StagedPipeline:
         verifier_result: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Run Stage 4: Critic."""
-        print(f"\n[{_ts()}] ━━━ Stage 4: 📚 Critic ━━━", file=sys.stderr)
+        print(f"\n[{_ts()}] ━━━ Stage 4: Critic ━━━", file=sys.stderr)
         return self.critic.analyze(post_dict, comments, verifier_result)
     
     def _execute_searches(
@@ -226,30 +227,30 @@ class StagedPipeline:
             if not query:
                 continue
             
-            # Check cache
+            # 캐시 확인
             if query in self._search_cache:
-                print(f"[{_ts()}] 🔎 캐시 사용: {query[:50]}...", file=sys.stderr)
+                print(f"[{_ts()}] 캐시 사용: {query[:50]}...", file=sys.stderr)
                 all_results.extend(self._search_cache[query])
                 continue
             
-            # Execute search
+            # 검색 실행
             try:
-                print(f"[{_ts()}] 🔎 검색 실행: {query[:50]}...", file=sys.stderr)
+                print(f"[{_ts()}] 검색 실행: {query[:50]}...", file=sys.stderr)
                 raw_results = self.mcp.search(query)
                 
-                # Compact results
+                # 검색 결과 요약
                 compact = self._compact_results(raw_results)
                 results = compact.get("results", [])
                 
-                # Cache and collect
+                # 캐시에 저장하고 결과 목록에 추가한다.
                 self._search_cache[query] = results
                 all_results.extend(results)
                 
-                print(f"[{_ts()}] 🔎 검색 결과: {len(results)}건", file=sys.stderr)
+                print(f"[{_ts()}] 검색 결과: {len(results)}건", file=sys.stderr)
                 executed += 1
                 
             except Exception as e:
-                print(f"[{_ts()}] 🔎 검색 오류: {e}", file=sys.stderr)
+                print(f"[{_ts()}] 검색 오류: {e}", file=sys.stderr)
         
         return all_results
     
@@ -330,18 +331,20 @@ class StagedPipeline:
     
     def _dict_to_output(self, post_id: int, final: Dict[str, Any]) -> PickvelOutputItemV2:
         """Convert assembled dict to PickvelOutputItemV2."""
-        # Normalize confidence values (LLM sometimes outputs lowercase)
+        # 모델이 신뢰도를 소문자로 반환할 수 있어 표기를 통일한다.
         final = self._normalize_confidence(final)
         
-        # Debug: Check normalized analysis
+        # 정규화한 분석 결과 확인
         analysis = final.get("analysis")
         if analysis and "detected_titles" in analysis:
             for i, title in enumerate(analysis.get("detected_titles", [])):
                 conf = title.get("confidence")
-                if conf and conf not in ("None", "Low", "Medium", "High", "Max"):
+                if conf and normalize_confidence_label(conf) is None:
                     print(f"[DEBUG] Post {post_id}: detected_titles[{i}].confidence = '{conf}' (INVALID!)", file=sys.stderr)
-                    # Force normalize
+                    # 신뢰도 표기 강제 변환
                     title["confidence"] = "None"
+                elif conf:
+                    title["confidence"] = canonical_confidence_label(conf)
         
         return PickvelOutputItemV2(
             post_id=post_id,
@@ -351,21 +354,17 @@ class StagedPipeline:
     
     def _normalize_confidence(self, data: Any) -> Any:
         """Recursively normalize confidence values to proper case."""
-        confidence_map = {
-            "none": "None", "low": "Low", "medium": "Medium",
-            "high": "High", "max": "Max",
-            # Handle other common variations
-            "NONE": "None", "LOW": "Low", "MEDIUM": "Medium",
-            "HIGH": "High", "MAX": "Max",
-            # Handle unexpected values
-            "unknown": "None", "Unknown": "None", "UNKNOWN": "None",
-        }
-        
         if isinstance(data, dict):
             result = {}
             for k, v in data.items():
                 if k == "confidence" and isinstance(v, str):
-                    result[k] = confidence_map.get(v, v)
+                    label = normalize_confidence_label(v)
+                    if label is not None:
+                        result[k] = label.capitalize()
+                    elif v.strip().lower() == "unknown":
+                        result[k] = "None"
+                    else:
+                        result[k] = v
                 else:
                     result[k] = self._normalize_confidence(v)
             return result
@@ -386,7 +385,7 @@ class StagedPipeline:
         title = novel_id.get("official_title") if novel_id else None
         confidence = novel_id.get("confidence") if novel_id else None
         
-        print(f"\n[{_ts()}] ✅ Post {post_id} 완료 ({elapsed:.1f}s)", file=sys.stderr)
+        print(f"\n[{_ts()}] [OK] Post {post_id} 완료 ({elapsed:.1f}s)", file=sys.stderr)
         print(f"    is_relevant: {is_relevant}", file=sys.stderr)
         if title:
             print(f"    official_title: {title}", file=sys.stderr)
@@ -409,40 +408,40 @@ def run_staged_pipeline(
     """
     from .legacy import _load_json_items, _partition_items
     
-    # Load input
+    # 입력 읽기
     raw_items = _load_json_items(input_path)
     posts, _ = _partition_items(raw_items)
     
     if limit:
         posts = posts[:limit]
     
-    print(f"[{_ts()}] 📂 입력: {input_path} ({len(posts)}개 게시글)", file=sys.stderr)
+    print(f"[{_ts()}] 입력: {input_path} ({len(posts)}개 게시글)", file=sys.stderr)
     
-    # Setup pipeline
+    # 파이프라인 초기화
     pipeline = StagedPipeline()
     
-    # Setup output
+    # 출력 준비
     if output_path is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_path = pipeline.output_dir / f"staged_result_{timestamp}.json"
     
     results = []
     
-    # Process each post
+    # 게시글별 처리
     for i, post in enumerate(posts, 1):
-        print(f"\n[{_ts()}] 📊 진행: {i}/{len(posts)}", file=sys.stderr)
+        print(f"\n[{_ts()}] 진행: {i}/{len(posts)}", file=sys.stderr)
         
         result = pipeline.process_post(post)
         results.append(result.model_dump() if hasattr(result, 'model_dump') else result)
         
-        # Save incrementally
+        # 처리한 결과부터 차례로 저장한다.
         output_path.write_text(
             json.dumps(results, ensure_ascii=False, indent=2),
             encoding="utf-8"
         )
     
-    print(f"\n[{_ts()}] 💾 결과 저장: {output_path}", file=sys.stderr)
-    print(f"[{_ts()}] ✨ 완료: {len(results)}개 처리됨", file=sys.stderr)
+    print(f"\n[{_ts()}] 결과 저장: {output_path}", file=sys.stderr)
+    print(f"[{_ts()}] 완료: {len(results)}개 처리됨", file=sys.stderr)
 
 
 if __name__ == "__main__":

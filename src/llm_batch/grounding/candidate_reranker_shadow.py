@@ -247,8 +247,7 @@ def _validate_view(value: Any) -> dict:
         if candidate["event_eligible"] and (candidate["identity_conflict"] or candidate["option_kind"] != "WORK_CANDIDATE"):
             _fail("CANDIDATE_ELIGIBILITY_INVALID")
         if namespace == "CANDIDATE_OPTION":
-            # Reuse the exact existing canonical title/URL identity contract.
-            # This validates a supplied ID; it never invents a work or ID bridge.
+            # 기존 정식 제목과 URL 식별 규칙으로 전달받은 ID만 검증한다. 작품이나 ID 연결을 새로 만들지 않는다.
             from .candidate_set_shadow import CandidateOption
             try:
                 CandidateOption(candidate_id=candidate_id, titles=tuple(candidate["titles"]),
@@ -492,7 +491,7 @@ def _receipt(summary: dict, *, status: str, reasons: list[str], started: float,
             "semantic_policy_sha256": summary["semantic_policy_sha256"],
             "scorer_input_sha256": canonical_sha256(view) if valid else None,
         }
-    # Reserve room for the digest and clock field; never drop a scored tail.
+    # 요약값과 시각 필드의 공간을 남겨 점수 계산이 끝난 마지막 후보까지 보존한다.
     if len(_bytes(value)) > MAX_RECEIPT_BYTES - 256:
         value.update(status="LIMIT_EXCEEDED", reason_codes=["RECEIPT_BYTE_LIMIT"],
                      ranked_candidates=[], candidate_observations=[], details_available=False)
@@ -555,8 +554,7 @@ class FrozenCandidateRerankerShadow:
                     reasons=[getattr(exc, "code", "SEMANTIC_INPUT_INVALID")], **common)
             common["semantic_input"] = semantic_input
         try:
-            # Give the backend a private copy. Neither caller nor receipt inputs
-            # become mutable backend state; identity checks run after scoring.
+            # 백엔드에는 별도 사본을 전달해 호출자와 증빙의 입력값을 보호한다. 점수 계산 후 동일성을 확인한다.
             backend_input = json.loads(_bytes(view["candidates"]))
             nil_score = None
             if summary["backend"] == NIL_LEARNED_BACKEND:

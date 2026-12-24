@@ -139,8 +139,8 @@ class _Validator:
             _require(hashlib.sha256(self.evidence[sha]).hexdigest() == sha, "EVIDENCE_SHA_MISMATCH", path)
 
     def unique_corpus_binding(self, corpus_id: str, exposure: dict, assignment: dict):
-        # UNIQUE is a manifest-wide assertion. Unknown fields do not erase or
-        # invent identity, and ambiguous proposals never enter this registry.
+        # UNIQUE는 명세 전체에서 유일함을 뜻한다. 알 수 없는 필드는 식별 정보에 영향을 주지 않으며
+        # 모호한 제안은 등록하지 않는다.
         previous = self.corpus_identity.setdefault(corpus_id, {})
         for field in ("candidate_id", "work_id", "edition_id", "media_type"):
             known = exposure[field]
@@ -386,7 +386,7 @@ def validate_training_split(manifest: Any, *, source_payloads: Mapping[str, byte
         if calibration_manifest is not None:
             bridge = "INVALID"
             _sha(expected_calibration_sha256, "expected_calibration_sha256")
-            # Import the established validator only for an explicitly requested bridge.
+            # 연결을 명시적으로 요청했을 때만 기존 검증기를 가져온다.
             from .candidate_set_calibration_shadow import CalibrationSplitAssignment, CalibrationSplitManifest
             data = deepcopy(dict(calibration_manifest))
             data["assignments"] = tuple(CalibrationSplitAssignment(**item) for item in data["assignments"])

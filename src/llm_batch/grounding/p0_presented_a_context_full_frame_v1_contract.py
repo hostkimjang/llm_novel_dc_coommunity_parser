@@ -463,10 +463,8 @@ def build_census_bytes(scope_raw: bytes, candidate_rows: Sequence[Mapping[str, A
         seen_units.add(unit)
         profile = _adapter_map(scope)[base["adapter_id"]]
         item = {**base, "context_unit_sha256": unit, "candidate_id": candidate_id_from_context_unit(unit), "source_profile": profile, "utc_day": base["source_published_at"][:10]}
-        # Sequence 1 is a byte-length lower bound for every positive canonical
-        # enumeration sequence.  This lets clearly oversized input fail before
-        # retaining and sorting the entire candidate population; the exact
-        # post-sort check below remains authoritative at the boundary.
+        # 양의 열거 순번 중 1의 바이트 길이가 가장 짧다. 이를 하한으로 삼아 명백히 큰 입력은
+        # 후보 전체를 저장하고 정렬하기 전에 거부한다. 한도 부근에서는 정렬 후 정확히 검사한 결과를 따른다.
         conservative_row_bytes = len(canonical_file_bytes(_census_row(item, 1)))
         if conservative_row_bytes > MAX_CENSUS_ROW_BYTES:
             raise P0PresentedAContextFrameError(

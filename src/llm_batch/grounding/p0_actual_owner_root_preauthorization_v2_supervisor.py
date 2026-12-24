@@ -13,7 +13,7 @@ import inspect
 import json
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any
 
 from llm_batch.grounding import p0_actual_owner_root_preauthorization_v2 as preauth_v2
 

@@ -28,11 +28,14 @@ BAD_CONTEXT = (
 )
 
 
-def _pipeline_context(title, body, *, comments=(), image_title=TITLE):
+def _pipeline_context(title, body, *, comments=(), image_title=TITLE, image_url=None):
     pipeline = AgenticPipeline(llm=object(), mcp=object(), max_iterations=1)
+    blocks = [{"type": "text", "text": line} for line in body]
+    if image_url:
+        blocks.append({"type": "image", "url": image_url})
     post = PostInput(
         post_id=21014023, title=title,
-        content_blocks=[{"type": "text", "text": line} for line in body],
+        content_blocks=blocks,
         comments=list(comments),
     )
     data = pipeline._post_to_dict(post)
@@ -176,6 +179,28 @@ def _observe_final(tmp_path, label, pipeline, ctx):
                   stream, ensure_ascii=False, indent=2)
     assert ctx.post_data == source_before
     return output, saved
+
+
+def test_episode_reader_subject_is_sealed_with_same_image_and_author_reaction(tmp_path):
+    image_url = "https://dcimg.example/episode.png"
+    pipeline, ctx = _pipeline_context("이 소설 얘기", ["주인공 반응이 좋았다."], image_url=image_url)
+    image = ctx.post_data["image_enrichment"][0]
+    image.update(source_url=image_url, surface_type="quoted_text_screenshot",
+                 screen_type="work_surface", ocr_text=f"{TITLE} 150화")
+    _set_model_proposals(ctx)
+
+    output, saved = _observe_final(tmp_path, "episode_reader", pipeline, ctx)
+    identity = saved["identity"]
+    assert identity["primary_subject_type"] == "character_or_scene_context"
+    assert "150화" in identity["primary_subject_text"]
+    assert identity["promotion_decision"]["official_url"] is None
+    changed = deepcopy(saved)
+    changed["identity"]["primary_subject_type"] = "work_discussion"
+    with pytest.raises(ValueError, match="serialized fields changed"):
+        pipeline.verify_final_source_context_serialization(output, changed, stage="changed_subject")
+    image["ocr_text"] = f"{TITLE} 151화"
+    with pytest.raises(ValueError, match="native verdict changed"):
+        pipeline.verify_final_source_context_serialization(output, saved, stage="changed_episode")
 
 
 def test_actual_context_to_output_keeps_image_recommendation_public_pair_held(tmp_path):

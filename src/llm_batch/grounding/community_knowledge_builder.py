@@ -1,7 +1,6 @@
 """로컬 capture 바이트를 중립 관측과 새 커뮤니티 snapshot으로 묶는다."""
 from __future__ import annotations
 
-from collections import Counter
 from copy import deepcopy
 from datetime import datetime
 import hashlib
@@ -11,7 +10,7 @@ from pathlib import Path
 import re
 import stat
 import unicodedata
-from typing import Any, Mapping
+from typing import Any
 import uuid
 
 from . import p0_source_profile_raw_parser_core as parser_core
@@ -210,7 +209,7 @@ def _prepare(spec_path: Path, capture_root: Path) -> tuple[dict, dict, dict, lis
     if not isinstance(spec["captures"], list) or len(spec["captures"]) > MAX_CAPTURES:
         raise CommunityKnowledgeBuildError("CAPTURE_COUNT_LIMIT")
     sources = [{"path": str(spec_path), "sha256": _sha(raw_spec), "bytes": len(raw_spec), "role": "capture_manifest"}]
-    # These helpers are the store owner's canonical record contract.
+    # 저장소 관리 모듈이 정한 표준 레코드 규칙을 사용한다.
     from .community_knowledge import candidate_id_for, row_content_sha256
     rows = {"candidate_ledger": [], "work_alias_registry": [], "community_lexicon": []}
     inventory, capture_inventory, files, seen = [], [], {}, set()
@@ -246,7 +245,7 @@ def _prepare(spec_path: Path, capture_root: Path) -> tuple[dict, dict, dict, lis
                      all(rights[flag] is True for flag in ("collection", "retention", "derived_index", "quotation")))
         if not rights_ok:
             status.update(disposition="EXCLUDED_RIGHTS", reason_codes=["RIGHTS_REVOKED" if rights["status"] == "REVOKED" or rights["takedown_status"] in {"REQUESTED", "REMOVED"} else "RIGHTS_UNKNOWN_OR_NOT_PERMITTED"])
-            # No raw payload, definition, or derivative is copied for excluded rights.
+            # 권한 범위에서 제외한 자료는 원문, 정의, 파생물을 모두 복사하지 않는다.
             continue
         unknown_time = False
         for key in ("source_published_at", "source_modified_at", "captured_at", "available_at"):
@@ -383,7 +382,7 @@ def build_snapshot(local_capture_manifest: str | Path, output_directory: str | P
         manifest["files"]["source_inventory"] = {"path": "source_inventory.json", "sha256": _sha(files["source_inventory.json"]), "source_count": len(source_inventory["sources"])}
         manifest_raw = _json_bytes(manifest) + b"\n"
         manifest_sha = _sha(manifest_raw)
-        # Validate an explicitly provisional name; manifest.json is the final marker.
+        # 임시 이름을 명시적으로 검증한다. manifest.json은 작업 완료를 나타낸다.
         provisional = stage / "manifest.provisional.json"
         _write_new(provisional, manifest_raw)
         frozen = load_snapshot(provisional, expected_sha256=manifest_sha)
@@ -407,7 +406,7 @@ def build_snapshot(local_capture_manifest: str | Path, output_directory: str | P
     except Exception as exc:
         failure = {"schema_version": "community_knowledge_build_failure_v1", "status": "FAILED_NOT_PUBLISHED",
                    "code": getattr(exc, "code", type(exc).__name__), "intended_output": str(output), "snapshot_published": False}
-        # Remove only our marker, never recursively delete anything or touch inputs.
+        # 직접 만든 표식만 제거한다. 재귀 삭제나 입력 변경은 허용하지 않는다.
         marker = stage / "manifest.json"
         if marker.is_file() and not marker.is_symlink():
             marker.unlink()

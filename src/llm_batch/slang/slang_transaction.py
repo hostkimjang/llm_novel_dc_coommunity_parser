@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 import uuid
 
 from ..ledger.framed_wal import _exclusive_file_lock

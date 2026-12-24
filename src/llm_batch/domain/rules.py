@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from .models import Evidence, Inference, NovelIdentity, OutputItem, SlangInsight
 
@@ -45,6 +46,49 @@ EVIDENCE_GRADE_MAP = {
 URL_PATTERN = re.compile(r"(https?://[^\s)]+)")
 # 커뮤니티 밈/문장 속 [단어]를 제목으로 오인하지 않도록, "댓글 전체가 [제목]인 경우"만 제목으로 취급.
 TITLE_ONLY_PATTERN = re.compile(r"^\s*\[([^\[\]]{2,60})\]\s*$")
+
+# 검색 결과 URL에 붙어 오는 추적용 쿼리. 작품을 가리키는 데 쓰이지 않으므로 URL이 검색 근거로 들어올 때 지운다.
+# utm_*·fbclid·gclid는 어느 사이트에서나 유입 추적값이다. sid는 노벨피아의 배너·유입 추적값
+# (?sid=bnr_novel_233173, ?sid=main5)이지만 다른 사이트에서는 식별자일 수 있어 노벨피아에만 적용한다.
+# promotion_gate.TRACKING_QUERY_KEYS는 URL을 비교할 때만 쓰여 범위가 더 넓다. 여기서는 실제로 가져오고
+# 공개할 URL 자체를 바꾸므로 추적값이 확실한 키만 지운다.
+_TRACKING_QUERY_KEYS = frozenset({"fbclid", "gclid"})
+_HOST_TRACKING_QUERY_KEYS: Tuple[Tuple[str, frozenset], ...] = (
+    ("novelpia.com", frozenset({"sid"})),
+)
+
+
+def strip_tracking_query(url: Any) -> Any:
+    """URL에서 추적용 쿼리만 지운다.
+
+    지울 쿼리가 없거나 문자열이 아니면 입력을 그대로 돌려준다. 남는 쿼리는 순서와 인코딩을 바꾸지 않고
+    fragment도 그대로 둔다.
+    """
+    if not isinstance(url, str) or "?" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return url
+    if parts.scheme.lower() not in {"http", "https"} or not parts.query:
+        return url
+    host_keys = frozenset().union(*(
+        keys for domain, keys in _HOST_TRACKING_QUERY_KEYS
+        if host == domain or host.endswith("." + domain)
+    ))
+    kept: List[str] = []
+    removed = False
+    for segment in parts.query.split("&"):
+        key = unquote_plus(segment.partition("=")[0]).strip().lower()
+        if key.startswith("utm_") or key in _TRACKING_QUERY_KEYS or key in host_keys:
+            removed = True
+        elif segment:
+            kept.append(segment)
+    if not removed:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "&".join(kept), parts.fragment))
+
 
 NOVEL_SITES = (
     "novelpia.com",
@@ -269,7 +313,7 @@ GENRE_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 
 # ── 장르 아키타입 용어 (작품 제목이 아니라 장르 내 역할/속성 용어) ──
 # 이 용어들이 key_terms에 있으면 소설 제목 후보에서 제외해야 함
-# ⚠️ 여기에 없는 "X물" 패턴도 is_genre_물_pattern()으로 자동 감지됨
+# 여기에 없는 "X물" 패턴도 is_genre_물_pattern()으로 자동 감지됨
 GENRE_ARCHETYPE_TERMS: Tuple[str, ...] = (
     # ── 캐릭터 역할/속성 ──
     "초대남", "금태양", "거근쇼타", "거근", "쇼타",

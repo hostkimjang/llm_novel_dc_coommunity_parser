@@ -28,6 +28,7 @@ from ..grounding.source_title_hypothesis import (
 from ..grounding.candidate_generation import record_candidate_stage_receipt
 from ..grounding.candidate_audit import _canonical_munpia_detail_url
 from ..promotion_gate import _supported_official_work_url
+from ..domain.confidence import confidence_is, confidence_rank, expert_confidence_label
 from ..domain.rules import (
     OFFICIAL_PLATFORMS, GENRE_KEYWORDS, GENRE_ARCHETYPE_TERMS,
     PLATFORM_ABBREVIATIONS, PLATFORM_FEATURE_TERMS, ASSOCIATION_PATTERNS,
@@ -35,7 +36,7 @@ from ..domain.rules import (
 )
 from .utils import (
     parse_json_with_think_removal, _ts,
-    _norm_domain_text, _detect_domain_groups, _has_domain_conflict_for_mapping,
+    _norm_domain_text, _has_domain_conflict_for_mapping,
     get_kiwi,
 )
 import re as _re
@@ -90,7 +91,7 @@ def is_official_work_detail_search_url(url: Any) -> bool:
             and re.search(r"(?:^|&)productNo=[1-9][0-9]*(?:&|$)", parsed.query)
         )
     if host in {"page.kakao.com", "kakao.page"}:
-        return True  # The shared contract has already checked Kakao's route.
+        return True  # 카카오 URL 경로는 공통 규칙으로 이미 확인했다.
     if host in {"ridibooks.com", "www.ridibooks.com"}:
         return bool(re.fullmatch(r"/books/[1-9][0-9]*/?", path))
     if host in {"joara.com", "www.joara.com"}:
@@ -303,7 +304,7 @@ def abbreviation_match_score(abbr: str, candidate_title: str) -> float:
     if not abbr or not candidate_title:
         return 0.0
 
-    # 🆕 조사 제거: '망겜성은' → '망겜성', '해리포터가' → '해리포터' 등
+    # 조사 제거: '망겜성은' → '망겜성', '해리포터가' → '해리포터' 등
     # 조사 포함/제거 양쪽을 모두 시도해 최고 점수를 반환한다.
     abbr_stripped = _strip_korean_particles(abbr.strip())
     if abbr_stripped != abbr.strip() and abbr_stripped:
@@ -324,7 +325,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
     if not abbr_syllables:
         return 0.0
 
-    # 🔧 영문자 첫글자 → 한글 매핑 (K-문화의 제왕 → 케문제 등)
+    # 영문자 첫글자 → 한글 매핑 (K-문화의 제왕 → 케문제 등)
     _ALPHA_TO_KOR: dict[str, str] = {
         'K': '케', 'k': '케',
         'S': '에스', 's': '에스',
@@ -333,7 +334,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
 
     scores: list[float] = []
 
-    # 🚨 Verbatim 차단: 약어가 그대로 제목에 들어있으면 "디코딩"이 아님
+    # Verbatim 차단: 약어가 그대로 제목에 들어있으면 "디코딩"이 아님
     # 예: "즉사무림" → "즉사무림 소년심사재강호" = 커뮤니티 글제목 (약칭 그대로 + 다른 텍스트)
     # 약어가 제목에 변환없이 나타나면, 그건 디코딩된 게 아님 → early return
     abbr_joined = "".join(abbr_syllables)
@@ -343,7 +344,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
         return 0.3      # 커뮤니티 글제목 패턴 (약칭+다른텍스트)
 
     # --- 패턴 A: 음절추출형 (각 음절 = 제목 내 각 단어의 첫 음절) ---
-    # 🔧 "K-문화의" → ["K", "문화의"] 분리 (영문+하이픈+한글 결합 토큰)
+    # "K-문화의" → ["K", "문화의"] 분리 (영문+하이픈+한글 결합 토큰)
     import re as _re_local
     _raw_words = title_clean.split()
     title_words: list[str] = []
@@ -352,7 +353,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
         parts = _re_local.split(r'(?<=[A-Za-z0-9])[-](?=[가-힣])', rw)
         title_words.extend(parts)
 
-    # 🔧 반복 약어 패턴 대응: "좋아좋아좋아" 같은 단어를 반복 단위로 분할
+    # 반복 약어 패턴 대응: "좋아좋아좋아" 같은 단어를 반복 단위로 분할
     # "마좋좋좋" → ["마","좋","좋","좋"] vs ["마법","좋아좋아좋아"] → 2 < 4 실패 방지
     if len(title_words) < len(abbr_syllables) and len(abbr_syllables) >= 3:
         expanded_words: list[str] = []
@@ -394,7 +395,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
                     match_count += 1
                     found = True
                     break
-                # 🔧 영문 시작 단어: 알파벳 → 한글 발음 매칭
+                # 영문 시작 단어: 알파벳 → 한글 발음 매칭
                 if word and word[0].isascii() and word[0].isalpha():
                     mapped = _ALPHA_TO_KOR.get(word[0])
                     if mapped and mapped[0] == syl:
@@ -466,7 +467,7 @@ def _abbreviation_match_score_inner(abbr_clean: str, candidate_title: str) -> fl
 
     best_score = max(scores) if scores else 0.0
 
-    # 🛡️ 도메인 충돌 가드:
+    # 도메인 충돌 가드:
     # 약어의 세계관 신호와 후보 제목의 세계관 신호가 정면 충돌하면
     # 강한 점수 캡을 적용해 후속 단계에서 탈락하도록 유도한다.
     if _has_domain_conflict_for_mapping(abbr_clean, title_clean):
@@ -614,7 +615,7 @@ def is_snippet_artifact_title_expansion(abbrev: Any, full: Any) -> bool:
 
 class DecoderExpert:
     """
-    🔤 Decoder - Korean Slang Decoder
+    Decoder - Korean Slang Decoder
     
     Responsibilities:
     - Morphological analysis of abbreviations
@@ -626,7 +627,7 @@ class DecoderExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Decoder"
-        self.emoji = "🔤"
+        self.emoji = "DEC"
         # Kiwi 형태소 분석기 (프로세스 전역 싱글톤)
         self._kiwi = get_kiwi()
 
@@ -772,7 +773,7 @@ class DecoderExpert:
         
         post_id = gatekeeper_result.get("_post_id", "?")
         
-        # Quick check: if no key terms, nothing to decode
+        # 핵심 용어가 없으면 해독할 필요가 없다.
         key_terms = gatekeeper_result.get("key_terms", [])
         if not key_terms:
             if (community_consumption is not None and not community_consumption.get("prompt_included_calls")
@@ -781,9 +782,9 @@ class DecoderExpert:
             print(f"[{_ts()}][{self.emoji}] {self.name} 스킵: key_terms 없음", file=sys.stderr)
             return self._empty_result("key_terms 없음")
         
-        # 🆕 Gatekeeper possible_titles를 key_terms에 병합
+        # Gatekeeper possible_titles를 key_terms에 병합
         # 복합어(예: '즉사무림이유백')가 key_terms에 없어도 해독 대상에 포함
-        # ⚠️ OPT: n-gram 쓰레기 유입 방지 — 엄격한 품질 필터링
+        # OPT: n-gram 쓰레기 유입 방지 — 엄격한 품질 필터링
         _gk_entities = gatekeeper_result.get("detected_entities") or {}
         _gk_possible = _gk_entities.get("possible_titles") or [] if isinstance(_gk_entities, dict) else []
         existing_terms_set = set(key_terms)
@@ -796,7 +797,7 @@ class DecoderExpert:
             if not isinstance(pt, str):
                 continue
             pt_clean = pt.strip()
-            # 🆕 괄호/구두점을 먼저 제거하여 "아생갤)" → "아생갤" 로 복원
+            # 괄호/구두점을 먼저 제거하여 "아생갤)" → "아생갤" 로 복원
             # 커뮤니티에서 "갤)" "갤]" 형식으로 약칭 뒤에 닫는 괄호를 붙이는 패턴이 흔함
             import re as _re_pt
             pt_stripped = _re_pt.sub(r'[)\]>!?.,;:\-~]+$', '', pt_clean)  # 후행 구두점 제거
@@ -808,7 +809,7 @@ class DecoderExpert:
             if len(pt_clean) < 3:
                 continue
             # 공백/탭 포함 → n-gram 쓰레기 → key_terms에는 넣지 않음
-            # 🔧 괄호는 위에서 이미 제거했으므로 여기서는 공백/탭만 체크
+            # 괄호는 위에서 이미 제거했으므로 여기서는 공백/탭만 체크
             if any(c in pt_clean for c in ' \t'):
                 continue
             # 한글 2음절 이상 포함 요구
@@ -839,17 +840,17 @@ class DecoderExpert:
                 key_terms.append(pt_clean)
                 existing_terms_set.add(pt_clean)
         
-        # 🆕 P0-4 v2: 축약어 경계 분리 전처리 (Kiwi + GK entity 기반)
+        # P0-4 v2: 축약어 경계 분리 전처리 (Kiwi + GK entity 기반)
         tagged_terms = self._try_split_abbreviation_boundary(key_terms, gatekeeper_result)
 
-        # 🆕 P1-2: 초성 비속어 포함 term 필터링
+        # P1-2: 초성 비속어 포함 term 필터링
         # "이ㅅㄲ" = "이 새끼" 같은 욕설을 작품 약어로 오해석하는 것을 방지
         _filtered_tagged = []
         for _tt, _tp in tagged_terms:
             _has_prof, _prof_exp = contains_chosung_profanity(_tt)
             if _has_prof:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🚫 key_term 제외(초성 비속어): "
+                    f"[{_ts()}][{self.emoji}] key_term 제외(초성 비속어): "
                     f"'{_tt}' → '{_prof_exp}'",
                     file=sys.stderr,
                 )
@@ -857,7 +858,7 @@ class DecoderExpert:
             _filtered_tagged.append((_tt, _tp))
         tagged_terms = _filtered_tagged
         
-        # 🆕 P1-4: 반복 패턴 확장 전처리 (priority 2로 태그)
+        # P1-4: 반복 패턴 확장 전처리 (priority 2로 태그)
         plain_for_rep = [t for t, _ in tagged_terms]
         rep_expanded = self._expand_repetition_patterns(plain_for_rep)
         # 반복 패턴에서 새로 추가된 term에 priority 2 부여
@@ -867,9 +868,9 @@ class DecoderExpert:
                 tagged_terms.append((rt, 2))
                 existing_set.add(rt)
         
-        # 🆕 OPT-3: 우선순위 기반 토큰 관리
+        # OPT-3: 우선순위 기반 토큰 관리
         # priority 0 = GK 원본 key_terms (최우선)
-        # priority 1 = GK possible_titles
+        # 우선순위 1은 Gatekeeper의 possible_titles
         # priority 2 = 분리/확장 후보 (가장 낮음)
         MAX_EXPANDED_TERMS = 12  # 원본 보존 위해 10→12로 소폭 확대
         if len(tagged_terms) > MAX_EXPANDED_TERMS:
@@ -878,7 +879,7 @@ class DecoderExpert:
             dropped = tagged_terms[MAX_EXPANDED_TERMS:]
             tagged_terms = tagged_terms[:MAX_EXPANDED_TERMS]
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ 토큰 수 제한: "
+                f"[{_ts()}][{self.emoji}] [WARN] 토큰 수 제한: "
                 f"{len(tagged_terms) + len(dropped)}개 → {MAX_EXPANDED_TERMS}개 "
                 f"(dropped: {[t for t, _ in dropped]})",
                 file=sys.stderr,
@@ -888,9 +889,9 @@ class DecoderExpert:
         # NEW: Check session knowledge first (최우선)
         session_matches = self._check_session_knowledge(key_terms, session_knowledge)
         if session_matches:
-            print(f"[{_ts()}][{self.emoji}] 🎯 세션 지식 매칭: {len(session_matches)}건", file=sys.stderr)
+            print(f"[{_ts()}][{self.emoji}] 세션 지식 매칭: {len(session_matches)}건", file=sys.stderr)
         
-        # Check dictionary first for direct matches
+        # 사전에 정확히 일치하는 항목이 있는지 먼저 확인한다.
         dict_matches = self._check_dictionary(key_terms, slang_dictionary)
         
         # ── 검색 결과 콘텐츠 트리밍 후 전달 ──
@@ -910,12 +911,12 @@ class DecoderExpert:
         print(f"[{_ts()}][{self.emoji}] 검색 결과 트리밍 전달: {len(search_results)}건, "
               f"sr_json={len(_sr_json):,}자, gk={len(_gk_json):,}자, dict={len(_dict_json):,}자", file=sys.stderr)
         
-        # Format prompt
+        # 프롬프트 구성
         context_section = ""
         if conversation_context:
             context_section = f"\n\n=== CONVERSATION HISTORY ===\n{conversation_context}\n"
         
-        # NEW: Add session knowledge section
+        # 세션에서 수집한 정보 추가
         session_section = ""
         if session_knowledge.get("resolved_slang"):
             session_section = f"\n\n=== SESSION KNOWLEDGE (이미 학습된 용어) ===\n"
@@ -1414,9 +1415,16 @@ class DecoderExpert:
                 user_prompt += (
                     "위 삭제된 작품과 유사한 제목의 다른 활성 작품을 우선 선택하세요.\n\n"
                 )
+            # 문피아 상세의 저자 근거(author_byline)는 source_text에 페이지 HTML 전체(약 19만~26만 자)를 담는다.
+            # 원문은 근거를 다시 확인할 때만 쓰고, 모델에는 오케스트레이터와 같은 요약(위치·지문·상태)만 넘긴다.
+            # 다른 값도 길이를 묶어 페이지 하나가 프롬프트를 모델 한도 너머로 키우지 못하게 한다.
+            from ..grounding.munpia_author_byline import model_facing_author_metadata
+            _fetched_field_limit = 1500
             for fi in ctx.fetched_page_info[:5]:
                 url = fi.get("url", "")
-                structured = fi.get("structured_info", {})
+                structured = model_facing_author_metadata(fi.get("structured_info") or {})
+                if not isinstance(structured, dict):
+                    structured = {}
                 preview = fi.get("text_preview", "")
                 _pt = structured.get("page_type", "unknown")
                 user_prompt += f"--- 크롤링 페이지 ---\n"
@@ -1438,7 +1446,13 @@ class DecoderExpert:
                 if structured:
                     for k, v in structured.items():
                         if v and k not in ("text_preview", "page_type", "fetch_method"):
-                            user_prompt += f"  {k}: {v}\n"
+                            value_text = str(v)
+                            if len(value_text) > _fetched_field_limit:
+                                value_text = (
+                                    value_text[:_fetched_field_limit]
+                                    + f"…(이하 {len(value_text) - _fetched_field_limit:,}자 생략)"
+                                )
+                            user_prompt += f"  {k}: {value_text}\n"
                 if preview:
                     user_prompt += f"   크롤링 본문:\n{preview[:1500]}\n"
                 user_prompt += "\n"
@@ -1460,8 +1474,8 @@ class DecoderExpert:
             )
             elapsed = time.time() - start_time
             
-            # Merge dictionary matches with LLM result
-            # 🔥 ctx 전달: 사전값도 검색 결과로 교정 가능하도록
+            # 사전 일치 항목과 모델 응답 병합
+            # ctx 전달: 사전값도 검색 결과로 교정 가능하도록
             result = self._merge_dict_matches(result, dict_matches, ctx)
             result = self._sanitize_decoded_term_payload(result)
             # 사전 항목끼리 비슷한 말로 잘못 치환하는 것을 방지
@@ -1488,86 +1502,85 @@ class DecoderExpert:
                 if promoted_any:
                     result["overall_confidence"] = "high"
             
-            # 🔥 decoded_terms 타입 안전 정제: LLM이 깨진 JSON을 반환하면
+            # decoded_terms 타입 안전 정제: LLM이 깨진 JSON을 반환하면
             # decoded_terms에 dict가 아닌 str 등이 섞일 수 있음 → 제거
             raw_terms = result.get("decoded_terms", [])
             if raw_terms:
                 cleaned = [t for t in raw_terms if isinstance(t, dict)]
                 if len(cleaned) < len(raw_terms):
-                    print(f"[{_ts()}][{self.emoji}] ⚠️ decoded_terms 타입 정제: "
+                    print(f"[{_ts()}][{self.emoji}] [WARN] decoded_terms 타입 정제: "
                           f"{len(raw_terms)}건 → {len(cleaned)}건 (비-dict 항목 제거)",
                           file=sys.stderr)
                     result["decoded_terms"] = cleaned
             
-            # 제안 2: Decoder의 신뢰도를 ctx에 저장
+            # 제안 2: Decoder가 스스로 매긴 confidence 라벨을 ctx에 저장
             if ctx:
-                confidence_str = result.get("overall_confidence", "medium")
-                confidence_map = {"high": 0.85, "max": 0.95, "medium": 0.6, "low": 0.3, "none": 0.0}
-                ctx.expert_confidence["decoder"] = confidence_map.get(confidence_str, 0.6)
+                ctx.expert_confidence["decoder"] = expert_confidence_label(
+                    result.get("overall_confidence"), default="medium"
+                )
             
-            # 🔥 커뮤니티 제목 방어: LLM이 dcinside/arca 게시글 제목을 공식 제목으로 착각한 경우 교정
+            # 커뮤니티 제목 방어: LLM이 dcinside/arca 게시글 제목을 공식 제목으로 착각한 경우 교정
             if ctx:
                 result = self._guard_community_title(result, ctx)
             
-            # 🔥 플랫폼 URL 기반 제목 교정: candidate URL의 공식 제목과 불일치 시 교정
+            # 플랫폼 URL 기반 제목 교정: candidate URL의 공식 제목과 불일치 시 교정
             if ctx:
                 result = self._correct_title_from_platform_url(result, ctx)
             
-            # 🔥 플랫폼 기능 가드: 노피아+콘/뱃지 조합이면 meta 강제 (소설 아님)
+            # 플랫폼 기능 가드: 노피아+콘/뱃지 조합이면 meta 강제 (소설 아님)
             if ctx:
                 result = self._guard_platform_feature_as_title(result, ctx)
             
-            # 🔥 연상 패턴 가드: "X이란 단어가 떠올랐" → X는 제목 아님
+            # 연상 패턴 가드: "X이란 단어가 떠올랐" → X는 제목 아님
             if ctx:
                 result = self._guard_association_pattern(result, ctx)
             
-            # 🔥 장르 교차검증: 본문 장르와 후보 작품 장르 불일치 시 confidence 하향
+            # 장르 교차검증: 본문 장르와 후보 작품 장르 불일치 시 confidence 하향
             if ctx:
                 result = self._validate_genre_cross_match(result, ctx)
             
-            # 🔥 작가명=약칭 rescue: is_author_name인데 검색 결과에서 작품 약칭 증거 발견 시 전환
+            # 작가명=약칭 rescue: is_author_name인데 검색 결과에서 작품 약칭 증거 발견 시 전환
             if ctx:
                 result = self._rescue_author_as_work_abbreviation(result, ctx)
             
-            # 🔥 작가 토론 감지: 다중 작가 비교/품평 게시글 → 작품 매칭 차단
+            # 작가 토론 감지: 다중 작가 비교/품평 게시글 → 작품 매칭 차단
             if ctx:
                 result = self._detect_author_discussion(result, ctx)
             
-            # 🔥 형태소 매칭 검증: 축약어의 형태소가 후보 제목에 실제 포함되는지 확인
+            # 형태소 매칭 검증: 축약어의 형태소가 후보 제목에 실제 포함되는지 확인
             if ctx:
                 result = self._validate_morpheme_in_title(result, ctx)
             
-            # 🔥 작가+신작 안전처리: 작가는 식별했지만 제목이 장르 용어/아키타입인 경우 차단
+            # 작가+신작 안전처리: 작가는 식별했지만 제목이 장르 용어/아키타입인 경우 차단
             if ctx:
                 result = self._guard_archetype_as_title(result, ctx)
             
-            # 🔥 Discourse 역방향 Override: non-novel 도메인(high)이면 Decoder 신뢰도 강제 하향
+            # Discourse 역방향 Override: non-novel 도메인(high)이면 Decoder 신뢰도 강제 하향
             if ctx and getattr(ctx, 'discourse_warning', None):
                 result = self._apply_discourse_warning(result, ctx)
             
-            # 🔥 본문 증거 검증: best_match가 있지만 본문에 작품 관련 증거가 전혀 없으면 confidence 하향
+            # 본문 증거 검증: best_match가 있지만 본문에 작품 관련 증거가 전혀 없으면 confidence 하향
             if ctx:
                 result = self._guard_no_body_evidence(result, gatekeeper_result, ctx)
             
-            # 🆕 다중해석 자동 승격 (Multi-Interp Auto-Promotion)
+            # 다중해석 자동 승격 (Multi-Interp Auto-Promotion)
             # best_match.title이 null이지만 interpretations에 novel_title + context_fit=high가 있으면
             # → best_match를 자동으로 승격 (Decoder가 결론을 내지 못한 것을 보충)
             result = self._auto_promote_high_fit_interpretation(result, ctx)
 
-            # 🔥 커뮤니티 약칭 브리지 보류:
+            # 커뮤니티 약칭 브리지 보류:
             # 공식 제목 브리지가 아직 안 붙은 상태에서 장르 일반화 후보로 굳는 것을 막는다.
             if ctx:
                 result = self._guard_alias_bridge_pending(result, ctx, gatekeeper_result)
 
-            # 🔥 약한 테마/캐릭터 연상으로 인한 작품명 환각 차단:
+            # 약한 테마/캐릭터 연상으로 인한 작품명 환각 차단:
             # 약칭-정식명 연결 근거가 없는데, 줄거리 문구/캐릭터명만으로 unrelated title을
             # 올리는 경로를 막는다. (예: 망겜힐 -> 빌런 플레이어의 세계 정상화)
             if ctx:
                 result = self._guard_weak_thematic_title_inference(result, ctx, gatekeeper_result)
 
-            # A short-post prefill can separate a work alias from a reaction
-            # clause, but the Decoder LLM still sees the original post title.
-            # Keep that raw sentence for context without making it a work.
+            # 짧은 글을 미리 분석할 때 약칭과 감상을 분리해도 Decoder에는 게시글 원제가 전달된다.
+            # 원문은 맥락을 파악하는 데만 쓰고 문장 전체를 작품명으로 등록하지 않는다.
             if ctx:
                 result = self._guard_short_post_reaction_title_self_match(
                     result, ctx, gatekeeper_result,
@@ -1580,7 +1593,7 @@ class DecoderExpert:
                   f"best_match={best}, confidence={result.get('overall_confidence')}", 
                   file=sys.stderr)
             
-            # ⭐ suspected_titles 초기 생성 (Decoder가 첫 번째로 생성)
+            # suspected_titles 초기 생성 (Decoder가 첫 번째로 생성)
             if ctx:
                 self._init_suspected_titles(result, ctx)
                 held_surface = str(result.get("_short_post_reaction_title_held") or "")
@@ -1769,7 +1782,7 @@ class DecoderExpert:
                 _official_title = info.get("official_title")
                 if _has_domain_conflict_for_mapping(term, _official_title):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 session_knowledge 매핑 스킵(도메인 충돌): "
+                        f"[{_ts()}][{self.emoji}] session_knowledge 매핑 스킵(도메인 충돌): "
                         f"'{term}' -> '{_official_title}'",
                         file=sys.stderr,
                     )
@@ -1828,7 +1841,7 @@ class DecoderExpert:
         self, terms: List[str], gatekeeper_result: Dict[str, Any] | None = None,
     ) -> List[tuple]:
         """
-        🆕 P0-4 v2: 축약어 경계 분리 알고리즘 (Kiwi + GK entity 기반)
+        P0-4 v2: 축약어 경계 분리 알고리즘 (Kiwi + GK entity 기반)
 
         반환값: [(term_str, priority)] 리스트
           priority: 0 = GK 원본, 1 = GK possible_title, 2 = 분리 후보
@@ -1867,7 +1880,7 @@ class DecoderExpert:
             if self._is_likely_foreign_transcription(term_clean):
                 expanded.append((term_clean, 0))
                 print(
-                    f"[{_ts()}][{self.emoji}] 🌐 외래어 감지 스킵: '{term_clean}'",
+                    f"[{_ts()}][{self.emoji}] 외래어 감지 스킵: '{term_clean}'",
                     file=sys.stderr,
                 )
                 continue
@@ -1887,7 +1900,7 @@ class DecoderExpert:
                         expanded.append((char_name, 2))
                         split_found = True
                         print(
-                            f"[{_ts()}][{self.emoji}] 🎯 GK캐릭터 분리: "
+                            f"[{_ts()}][{self.emoji}] GK캐릭터 분리: "
                             f"'{term_clean}' → '{abbrev_part}' + '{char_name}'",
                             file=sys.stderr,
                         )
@@ -1934,7 +1947,7 @@ class DecoderExpert:
                             split_found = True
                             tag_info = [f'{t.form}/{t.tag}' for t in tokens]
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔬 Kiwi 경계 분리: "
+                                f"[{_ts()}][{self.emoji}] Kiwi 경계 분리: "
                                 f"'{term_clean}' → '{abbrev_part}' + '{remainder}' "
                                 f"(형태소: {tag_info})",
                                 file=sys.stderr,
@@ -1959,14 +1972,14 @@ class DecoderExpert:
                                     expanded.append((remainder, 2))
                                     split_found = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔬 Kiwi 명사경계 분리: "
+                                        f"[{_ts()}][{self.emoji}] Kiwi 명사경계 분리: "
                                         f"'{term_clean}' → '{abbrev_part}' + '{remainder}'",
                                         file=sys.stderr,
                                     )
 
                 except Exception as e:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ Kiwi 분리 실패: '{term_clean}' → {e}",
+                        f"[{_ts()}][{self.emoji}] [WARN] Kiwi 분리 실패: '{term_clean}' → {e}",
                         file=sys.stderr,
                     )
 
@@ -1989,7 +2002,7 @@ class DecoderExpert:
                         if len(char_name) >= 3:
                             expanded.append((char_name, 2))
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔀 폴백 분리: '{term_clean}' "
+                        f"[{_ts()}][{self.emoji}] 폴백 분리: '{term_clean}' "
                         f"({syllable_count}음절) → {len(fallback_candidates)}개 후보",
                         file=sys.stderr,
                     )
@@ -2005,7 +2018,7 @@ class DecoderExpert:
     
     def _expand_repetition_patterns(self, terms: List[str]) -> List[str]:
         """
-        🆕 P1-4: 반복 패턴 확장 알고리즘
+        P1-4: 반복 패턴 확장 알고리즘
         
         [음절반복] → [단어 반복] 확장
         
@@ -2085,7 +2098,7 @@ class DecoderExpert:
                         base_part = term_clean[0] + term_clean[1]
                         expanded_terms.append(base_part)
                 
-                print(f"[{_ts()}][{self.emoji}] 🔁 반복 패턴 감지: '{term_clean}' ({syllable_count}음절) → {len(expanded_clean)}자 확장", 
+                print(f"[{_ts()}][{self.emoji}] 반복 패턴 감지: '{term_clean}' ({syllable_count}음절) → {len(expanded_clean)}자 확장",
                       file=sys.stderr)
         
         return list(set(expanded_terms))  # 중복 제거
@@ -2099,10 +2112,10 @@ class DecoderExpert:
         matches = {}
         for term in terms:
             term_lower = term.lower().strip()
-            # Direct match
+            # 원문 그대로 대조
             if term_lower in slang_dict:
                 matches[term] = slang_dict[term_lower]
-            # Check without spaces
+            # 공백을 제거하고 대조
             term_nospace = term_lower.replace(" ", "")
             if term_nospace in slang_dict:
                 matches[term] = slang_dict[term_nospace]
@@ -2122,7 +2135,7 @@ class DecoderExpert:
         if not dict_matches:
             return result
         
-        # 🔥 검색 결과에서 공식 제목 추출 (사전값 교정용)
+        # 검색 결과에서 공식 제목 추출 (사전값 교정용)
         official_titles = []
         if ctx:
             official_titles = self._extract_official_titles_from_search(ctx)
@@ -2135,18 +2148,17 @@ class DecoderExpert:
             decoded_terms = [d for d in decoded_terms if isinstance(d, dict)]
         
         for term, title in dict_matches.items():
-            # 🔥 사전값을 검색 결과의 공식 제목으로 교정
+            # 사전값을 검색 결과의 공식 제목으로 교정
             corrected_title = self._correct_title_with_search_result(title, official_titles)
             if corrected_title != title:
-                print(f"[{_ts()}][{self.emoji}] ⚠️ 사전값 교정: '{title}' → '{corrected_title}' (검색 결과 기반)", file=sys.stderr)
+                print(f"[{_ts()}][{self.emoji}] [WARN] 사전값 교정: '{title}' → '{corrected_title}' (검색 결과 기반)", file=sys.stderr)
                 title = corrected_title
             
-            # Find existing entry or create new
+            # 기존 항목을 찾고 없으면 만든다.
             existing = next((d for d in decoded_terms if d.get("original") == term), None)
             
             if existing:
-                # Add dictionary match as a reviewable hint. Do not override
-                # best_match; independent search/post evidence must promote it.
+                # 사전 일치 항목은 검토 후보로만 추가한다. best_match를 바꾸려면 별도의 검색 결과나 게시글 근거가 필요하다.
                 existing["candidates"].insert(0, {
                     "official_title": title,
                     "url": None,
@@ -2219,9 +2231,8 @@ class DecoderExpert:
         ):
             return result
 
-        # A search result's title is only an exception when its URL has a
-        # platform-owned host and a work-detail route. It is still a search
-        # claim, not proof that the page was freshly fetched and verified.
+        # 플랫폼 소유 호스트와 작품 상세 경로를 모두 확인한 검색 결과에만 제목 예외를 허용한다.
+        # 검색 결과만으로는 이번에 상세 페이지를 직접 읽고 검증했는지 알 수 없다.
         from urllib.parse import parse_qsl, urlparse
 
         for official in self._extract_official_titles_from_search(ctx):
@@ -2309,9 +2320,8 @@ class DecoderExpert:
             result["_short_post_raw_llm_overall_best_match"] = dict(overall)
             result["overall_best_match"] = {"title": None, "confidence": "none"}
             held = True
-        # The post title is a reaction sentence for this pass even when the
-        # current LLM only returns a canonical work. Prior iterations may
-        # still have carried that sentence into suspected_titles.
+        # 이번에는 모델이 정식 작품명만 반환해도 이전 반복에서 감상 문장 전체가
+        # suspected_titles에 들어갔을 수 있다. 게시글 제목은 이번 판정에서 감상문으로 취급한다.
         result["_short_post_reaction_title_held"] = post_title
         if held:
             if not any(
@@ -2322,7 +2332,7 @@ class DecoderExpert:
             ):
                 result["overall_confidence"] = "none"
             print(
-                f"[{_ts()}][{self.emoji}] 🧹 short-post 반응 문장 작품 후보 보류: '{post_title}'",
+                f"[{_ts()}][{self.emoji}] short-post 반응 문장 작품 후보 보류: '{post_title}'",
                 file=sys.stderr,
             )
         return result
@@ -2371,7 +2381,7 @@ class DecoderExpert:
 
         if removed_terms or removed_candidates or removed_interpretations:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ decoder payload 정제: "
+                f"[{_ts()}][{self.emoji}] [WARN] decoder payload 정제: "
                 f"terms -{removed_terms}, candidates -{removed_candidates}, "
                 f"interpretations -{removed_interpretations}",
                 file=sys.stderr,
@@ -2530,7 +2540,7 @@ class DecoderExpert:
 
         if removed_total > 0:
             print(
-                f"[{_ts()}][{self.emoji}] 🧹 사전 유사치환 오인 제거: {removed_total}건",
+                f"[{_ts()}][{self.emoji}] 사전 유사치환 오인 제거: {removed_total}건",
                 file=sys.stderr,
             )
 
@@ -2707,17 +2717,17 @@ class DecoderExpert:
     
     def _init_suspected_titles(self, result: Dict[str, Any], ctx: Any) -> None:
         """
-        ⭐ suspected_titles 초기 생성 (Decoder가 첫 번째로 생성)
+        suspected_titles 초기 생성 (Decoder가 첫 번째로 생성)
         Verifier, Critic이 이 목록을 참조하고 수정할 수 있음
         
-        🔥 CRITICAL: 검색 결과에서 공식 플랫폼(novelpia, namu.wiki, munpia)의
+        CRITICAL: 검색 결과에서 공식 플랫폼(novelpia, namu.wiki, munpia)의
         정확한 제목을 추출하여 LLM 생성 제목을 교정해야 함!
         """
         suspected = []
         decoded_terms = result.get("decoded_terms", [])
         decoded_terms = [t for t in decoded_terms if isinstance(t, dict)]
         
-        # 🔥 Step 0: 검색 결과에서 공식 플랫폼의 정확한 제목 추출
+        # Step 0: 검색 결과에서 공식 플랫폼의 정확한 제목 추출
         official_titles_from_search = self._extract_official_titles_from_search(ctx)
         _decoded_original_norms = [
             _re.sub(r"[^\uac00-\ud7a3A-Za-z0-9]", "", str(t.get("original", ""))).lower()
@@ -2778,7 +2788,7 @@ class DecoderExpert:
             best_title = self._correct_title_with_search_result(best_title, official_titles_from_search)
             if _looks_short_fragment_term(term, best_title):
                 print(
-                    f"[{_ts()}][{self.emoji}] ⏭️ suspected 단일어 파편 스킵: "
+                    f"[{_ts()}][{self.emoji}] suspected 단일어 파편 스킵: "
                     f"term='{term.get('original', '')}', title='{best_title}'",
                     file=sys.stderr,
                 )
@@ -2794,11 +2804,11 @@ class DecoderExpert:
                 if not title:
                     continue
                 
-                # 🔥 CRITICAL: LLM 생성 제목을 검색 결과의 공식 제목과 비교하여 교정
+                # CRITICAL: LLM 생성 제목을 검색 결과의 공식 제목과 비교하여 교정
                 title = self._correct_title_with_search_result(title, official_titles_from_search)
                 if _looks_short_fragment_term(term, title):
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ candidate 단일어 파편 스킵: "
+                        f"[{_ts()}][{self.emoji}] candidate 단일어 파편 스킵: "
                         f"term='{term.get('original', '')}', cand='{title}'",
                         file=sys.stderr,
                     )
@@ -2808,7 +2818,7 @@ class DecoderExpert:
                     cand_score = abbreviation_match_score(term.get("original", ""), title)
                     if cand_score < 0.45:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⏭️ suspected 후보 스킵(정합성 부족): "
+                            f"[{_ts()}][{self.emoji}] suspected 후보 스킵(정합성 부족): "
                             f"term='{term.get('original', '')}', cand='{title}' "
                             f"(best='{best_title}', score={cand_score:.2f})",
                             file=sys.stderr,
@@ -2831,17 +2841,17 @@ class DecoderExpert:
                     "status": "suspected",  # suspected → verified → confirmed
                 })
         
-        # 🆕 interpretations에서 작가명 약칭(author_abbreviation) 해석 활용
+        # interpretations에서 작가명 약칭(author_abbreviation) 해석 활용
         # LLM이 interpretations에 author_abbreviation 해석을 기록한 경우,
         # 해당 작가의 작품을 검색 결과에서 찾아 suspected_titles에 추가
         for term in decoded_terms:
             if not term or not isinstance(term, dict):
                 continue
             
-            # 🔥 아키타입 차단된 term이면 multi-interp도 건너뜀
+            # 아키타입 차단된 term이면 multi-interp도 건너뜀
             # _guard_archetype_as_title에서 confidence="none"으로 설정된 경우
             best_match_for_term = term.get("best_match") or {}
-            if best_match_for_term.get("confidence") == "none":
+            if confidence_is(best_match_for_term.get("confidence"), "none"):
                 original_term = term.get("original", "")
                 if original_term.strip() in GENRE_ARCHETYPE_TERMS:
                     continue
@@ -2862,7 +2872,7 @@ class DecoderExpert:
                     if interp_value not in ctx._multi_interp_authors:
                         ctx._multi_interp_authors.append(interp_value)
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧠 다중해석: '{term.get('original')}' → "
+                            f"[{_ts()}][{self.emoji}] 다중해석: '{term.get('original')}' → "
                             f"작가 '{interp_value}' (fit={context_fit})",
                             file=sys.stderr,
                         )
@@ -2880,7 +2890,7 @@ class DecoderExpert:
                     _in_known = bool(_orig_norm and _known_map.get(_orig_norm) == _interp_norm)
                     if interp_score < 0.35 and not _in_known:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⏭️ 다중해석 suspected 스킵: "
+                            f"[{_ts()}][{self.emoji}] 다중해석 suspected 스킵: "
                             f"'{term.get('original')}' → '{interp_value}' "
                             f"(score={interp_score:.2f})",
                             file=sys.stderr,
@@ -2896,7 +2906,7 @@ class DecoderExpert:
                             "status": "suspected",
                         })
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧠 다중해석: '{term.get('original')}' → "
+                            f"[{_ts()}][{self.emoji}] 다중해석: '{term.get('original')}' → "
                             f"작품 '{interp_value}' (fit={context_fit})",
                             file=sys.stderr,
                         )
@@ -2904,10 +2914,10 @@ class DecoderExpert:
         # ctx에 저장 (기존 것과 병합)
         existing = getattr(ctx, "suspected_titles", []) or []
         
-        # 🆕 decoded_terms에서 제목을 못 찾았지만 _resolved_mappings에 매핑이 있으면 보충
+        # decoded_terms에서 제목을 못 찾았지만 _resolved_mappings에 매핑이 있으면 보충
         # 핵심: LLM이 이미 해독된 약칭을 decoded_terms에 반복하지 않는 경우 대비
         #
-        # 🛡️ Genre Discussion Guard:
+        # 장르 일반론을 작품명으로 오인하지 않도록 검사한다.
         # snippet_analyzer가 genre_discussion으로 판정 + decoder LLM도 best_match=None이면
         # _resolved_mappings 폴백으로 제목을 승격시키지 않는다.
         # (장르 클리셰 용어가 우연히 작품 제목에 포함된 경우 false positive 방지)
@@ -2927,7 +2937,7 @@ class DecoderExpert:
             ):
                 _genre_discussion_block = True
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ genre_discussion 감지 + decoder null → "
+                    f"[{_ts()}][{self.emoji}] genre_discussion 감지 + decoder null → "
                     f"_resolved_mappings 폴백 차단 (discourse_warning='{_dw[:60]}', "
                     f"snippet_cat='{_snippet_cat}', snippet_intent='{_snippet_intent}')",
                     file=sys.stderr,
@@ -2958,7 +2968,7 @@ class DecoderExpert:
                         if a_norm and f_norm:
                             snippet_abbrev_source[(a_norm, f_norm)] = str(ah.get("source", "") or "")
                 
-                # 🔧 Fix F: 제목 후보로 적합하지 않은 매핑 필터링
+                # Fix F: 제목 후보로 적합하지 않은 매핑 필터링
                 # _resolved_mappings는 증거 기반 맥락 추론용이므로
                 # 일반 명사, 욕설, 사전 항목 등이 포함될 수 있음
                 _TITLE_BLOCKLIST_PATTERNS = {
@@ -2977,7 +2987,7 @@ class DecoderExpert:
                     full_norm = _norm(full_title)
                     corrected_norm = _norm(corrected)
                     
-                    # 🔧 Fix F: 제목 후보 품질 검증
+                    # Fix F: 제목 후보 품질 검증
                     _skip = False
                     # 1) 약칭과 동일(자기참조) → 스킵
                     if corrected.strip() == abbrev.strip():
@@ -2995,7 +3005,7 @@ class DecoderExpert:
                     if _skip:
                         continue
 
-                    # 🔒 공식/근거 기반 매핑만 suspected_titles에 반영
+                    # 공식/근거 기반 매핑만 suspected_titles에 반영
                     # - KNOWN_ABBREVIATIONS 직접 매핑
                     # - 공식 플랫폼 검색 제목과 일치
                     # - snippet_hints의 공식 소스(url_fetch_platform/platform_title/author_bridge)
@@ -3017,7 +3027,7 @@ class DecoderExpert:
                     )
                     if not (known_match_has_anchor or official_match or source_is_official):
                         print(
-                            f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 스킵(공식근거 부족): "
+                            f"[{_ts()}][{self.emoji}] resolved_mapping 스킵(공식근거 부족): "
                             f"'{abbrev}' → '{corrected}'",
                             file=sys.stderr,
                         )
@@ -3035,7 +3045,7 @@ class DecoderExpert:
                 
                 if suspected:
                     print(
-                        f"[{_ts()}][{self.emoji}] 📋 resolved_mappings 폴백: "
+                        f"[{_ts()}][{self.emoji}] resolved_mappings 폴백: "
                         f"decoded_terms 비어있음 → _resolved_mappings에서 {len(suspected)}건 보충",
                         file=sys.stderr,
                     )
@@ -3074,7 +3084,7 @@ class DecoderExpert:
         ctx.suspected_titles = existing + suspected[:5]  # 최대 5개
         
         if suspected:
-            print(f"[{_ts()}][{self.emoji}] 📋 suspected_titles 초기화: {len(suspected)}건", file=sys.stderr)
+            print(f"[{_ts()}][{self.emoji}] suspected_titles 초기화: {len(suspected)}건", file=sys.stderr)
             for i, st in enumerate(suspected[:5], 1):
                 title = st.get('title', 'N/A')
                 conf = st.get('confidence', 'N/A')
@@ -3083,7 +3093,7 @@ class DecoderExpert:
     
     def _guard_community_title(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 커뮤니티 제목 방어 후처리
+        커뮤니티 제목 방어 후처리
         
         LLM이 best_match.title로 반환한 제목이 검색 결과에서
         커뮤니티 URL(dcinside, arca.live, fmkorea 등)에서만 나온 경우:
@@ -3181,7 +3191,7 @@ class DecoderExpert:
                     and original_in_post_title
                 )
 
-                # 🆕 복합어 보정: morphemes에서 제목 부분만 추출
+                # 복합어 보정: morphemes에서 제목 부분만 추출
                 # 단, 제목 앵커로 직접 등장한 약칭은 원문 보존(과차단 방지)
                 effective_term = original_term
                 morphs = term.get("morphemes") or []
@@ -3203,7 +3213,7 @@ class DecoderExpert:
                         best_alt_score = score
                         best_alt = alt
                 
-                # 🔥 Fallback: 약칭 bigram 매칭 실패 시 LLM 제목 vs 공식 제목 유사도 비교
+                # Fallback: 약칭 bigram 매칭 실패 시 LLM 제목 vs 공식 제목 유사도 비교
                 if (not best_alt or best_alt_score < 0.3) and content_only_titles:
                     for alt in content_only_titles:
                         alt_title = alt["title"]
@@ -3212,7 +3222,7 @@ class DecoderExpert:
                             best_alt_score = sim
                             best_alt = alt
                 
-                # 🔥 Fallback 2: 전체 공식 제목 (content_field 이외)과도 비교
+                # Fallback 2: 전체 공식 제목 (content_field 이외)과도 비교
                 if (not best_alt or best_alt_score < 0.3):
                     all_officials = self._extract_official_titles_from_search(ctx)
                     for alt in all_officials:
@@ -3232,7 +3242,7 @@ class DecoderExpert:
                     # 더 낮은 점수의 대체 제목으로 덮어쓰지 않는다.
                     if current_abbr_score >= 0.55 and (best_alt_score + 0.05) < current_abbr_score:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⏭️ 커뮤니티 제목 교정 스킵: "
+                            f"[{_ts()}][{self.emoji}] 커뮤니티 제목 교정 스킵: "
                             f"현재 정합도 유지('{title}', cur={current_abbr_score:.2f} > alt={best_alt_score:.2f})",
                             file=sys.stderr,
                         )
@@ -3255,7 +3265,7 @@ class DecoderExpert:
                     })
                     term["candidates"] = candidates
                     
-                    print(f"[{_ts()}][{self.emoji}] 🛡️ 커뮤니티 제목 방어: '{old_title}' → '{new_title}' "
+                    print(f"[{_ts()}][{self.emoji}] 커뮤니티 제목 방어: '{old_title}' → '{new_title}' "
                           f"(community_only=True, alt_score={best_alt_score:.2f}, platform={best_alt.get('platform')})",
                           file=sys.stderr)
                     changed = True
@@ -3283,7 +3293,7 @@ class DecoderExpert:
                                 filtered.append(cand)
                             term["candidates"] = filtered
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 문장형 제목 제거: '{old_title}' "
+                            f"[{_ts()}][{self.emoji}] 문장형 제목 제거: '{old_title}' "
                             f"(community_only=True, sentence_like=True, abbr_score={_abbr_score:.2f})",
                             file=sys.stderr,
                         )
@@ -3307,14 +3317,14 @@ class DecoderExpert:
                                 filtered.append(cand)
                             term["candidates"] = filtered
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 커뮤니티 제목 제거: '{old_title}' "
+                            f"[{_ts()}][{self.emoji}] 커뮤니티 제목 제거: '{old_title}' "
                             f"(community_only=True, abbr_score={_abbr_score:.2f}, 공식 플랫폼 근거 없음)",
                             file=sys.stderr,
                         )
                         changed = True
-                    elif best_match.get("confidence") in ("high", "medium"):
+                    elif confidence_is(best_match.get("confidence"), "high", "medium"):
                         best_match["confidence"] = "low"
-                        print(f"[{_ts()}][{self.emoji}] ⚠️ 커뮤니티 제목 의심: '{title}' → confidence=low "
+                        print(f"[{_ts()}][{self.emoji}] [WARN] 커뮤니티 제목 의심: '{title}' → confidence=low "
                               f"(커뮤니티 URL에서만 발견됨, 공식 플랫폼 증거 없음, abbr_score={_abbr_score:.2f})",
                               file=sys.stderr)
                         changed = True
@@ -3378,7 +3388,7 @@ class DecoderExpert:
 
     def _correct_title_from_platform_url(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 플랫폼 URL 기반 제목 교정
+        플랫폼 URL 기반 제목 교정
         
         Decoder LLM이 candidate URL은 공식 플랫폼(novelpia, munpia 등)으로 올바르게
         설정했지만, 제목은 커뮤니티 리뷰 제목을 채택한 경우를 교정.
@@ -3422,7 +3432,7 @@ class DecoderExpert:
                     path = sr_url.split("/w/")[-1].split("?")[0]
                     decoded = urllib.parse.unquote(path)
                     decoded = re.sub(r'\s*\(r\d+\s*판\)$', '', decoded)
-                    # 🆕 하위 페이지 필터: '/등장인물' 등 제거
+                    # 하위 페이지 필터: '/등장인물' 등 제거
                     if "/" in decoded:
                         decoded = decoded.split("/")[0]
                     if 2 <= len(decoded) <= 50:
@@ -3467,7 +3477,7 @@ class DecoderExpert:
                 if official_title == bm_title:
                     continue
 
-                # 🆕 BUG-C 방어: 파생작/2차창작 URL 교정 거부
+                # BUG-C 방어: 파생작/2차창작 URL 교정 거부
                 # 노벨피아 등에서 [원작약칭] 제목 패턴은 해당 원작의 팬픽/스핀오프
                 # 예: "[망겜성] 여자가 되다." = 원작 "망겜의 성기사"의 2차창작
                 _deriv_m = re.match(
@@ -3488,7 +3498,7 @@ class DecoderExpert:
                             ).ratio() >= 0.7
                         ):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 파생작(2차창작) URL 교정 거부: "
+                                f"[{_ts()}][{self.emoji}] 파생작(2차창작) URL 교정 거부: "
                                 f"'{official_title}' (tag='{_bracket_tag}' "
                                 f"≈ term='{_original_term}') — 원작 아님",
                                 file=sys.stderr,
@@ -3517,7 +3527,7 @@ class DecoderExpert:
                 )
                 
                 if sim >= 0.25 or shared_ratio >= 0.4:
-                    # 🆕 BUG-A 방어: 약어 스코어 역검증
+                    # BUG-A 방어: 약어 스코어 역검증
                     # 현재 제목의 약어 매칭이 교정 후보보다 높으면 교정 거부
                     # (예: "즉사무림" → "즉사기 들고 무림에 떨어지다"(0.9) vs "즉사기 들고 게임 속으로"(0.0))
                     original_term = term.get("original", "")
@@ -3528,7 +3538,7 @@ class DecoderExpert:
                         new_abbr_score = _abbr_alignment_guard_score(original_term, official_title)
                         if old_abbr_score > new_abbr_score + 0.1:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 플랫폼 URL 제목 교정 거부: "
+                                f"[{_ts()}][{self.emoji}] 플랫폼 URL 제목 교정 거부: "
                                 f"'{bm_title}'(abbr={old_abbr_score:.2f}) → '{official_title}'(abbr={new_abbr_score:.2f}) "
                                 f"약어 스코어 역전 → 교정 안함",
                                 file=sys.stderr,
@@ -3538,7 +3548,7 @@ class DecoderExpert:
                         # 도메인 신호 충돌(예: 무림 약어 → 게임 제목) 차단
                         if _has_domain_conflict_for_mapping(original_term, official_title):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 플랫폼 URL 제목 교정 거부(도메인 충돌): "
+                                f"[{_ts()}][{self.emoji}] 플랫폼 URL 제목 교정 거부(도메인 충돌): "
                                 f"'{original_term}' → '{official_title}'",
                                 file=sys.stderr,
                             )
@@ -3549,11 +3559,11 @@ class DecoderExpert:
                     cand["official_novel_title"] = official_title
                     
                     # confidence 유지 또는 상향
-                    if best.get("confidence") in ("low", "none"):
+                    if confidence_is(best.get("confidence"), "low", "none"):
                         best["confidence"] = "medium"
                     
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 플랫폼 URL 제목 교정: "
+                        f"[{_ts()}][{self.emoji}] 플랫폼 URL 제목 교정: "
                         f"'{old_title}' → '{official_title}' "
                         f"(url={cand_url}, sim={sim:.2f}, shared={shared_ratio:.2f})",
                         file=sys.stderr,
@@ -3570,9 +3580,9 @@ class DecoderExpert:
                 bm = term.get("best_match") or {}
                 c = bm.get("confidence", "none")
                 confs.append(c)
-            if "high" in confs:
+            if any(confidence_is(c, "high") for c in confs):
                 result["overall_confidence"] = "high"
-            elif "medium" in confs:
+            elif any(confidence_is(c, "medium") for c in confs):
                 result["overall_confidence"] = "medium"
             self._align_notes_after_title_correction(result, note_corrections)
         
@@ -3580,7 +3590,7 @@ class DecoderExpert:
     
     def _validate_genre_cross_match(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 장르 교차검증: 게시글 본문의 장르와 후보 작품의 장르가 다르면 차단
+        장르 교차검증: 게시글 본문의 장르와 후보 작품의 장르가 다르면 차단
         
         예: 본문에 "마왕, 대마법사, 용사, 도적단" → fantasy
             후보 작품 "초대남 B" → romance
@@ -3622,7 +3632,7 @@ class DecoderExpert:
             
             best_match = term.get("best_match") or {}
             title = best_match.get("title")
-            if not title or best_match.get("confidence") in ("none", "low"):
+            if not title or confidence_is(best_match.get("confidence"), "none", "low"):
                 continue
             
             # 후보 작품의 장르 추출: candidates의 genre_match 또는 검색 결과에서
@@ -3657,10 +3667,10 @@ class DecoderExpert:
                 best_match["confidence"] = "low"
                 
                 # overall_confidence도 하향
-                if result.get("overall_confidence") in ("high", "medium"):
+                if confidence_is(result.get("overall_confidence"), "high", "medium"):
                     result["overall_confidence"] = "low"
                 
-                print(f"[{_ts()}][{self.emoji}] 🚨 장르 교차검증 실패: "
+                print(f"[{_ts()}][{self.emoji}] [WARN] 장르 교차검증 실패: "
                       f"'{title}' 장르={candidate_genres} vs 본문 장르={post_genre}"
                       f"(hits={post_genre_hits}) → confidence={old_conf}→low",
                       file=sys.stderr)
@@ -3668,7 +3678,7 @@ class DecoderExpert:
         return result
 
     # ────────────────────────────────────────────────────────────
-    # 🆕 검색 증거 기반 일반 어휘 탐지  (Generic — 하드코딩 아님)
+    # 검색 증거 기반 일반 어휘 탐지  (Generic — 하드코딩 아님)
     # ────────────────────────────────────────────────────────────
     def _detect_common_word_from_search(
         self,
@@ -3677,7 +3687,7 @@ class DecoderExpert:
         ctx: Any = None,
     ) -> str | None:
         """
-        🔤 Gatekeeper가 캐릭터명/작품명 후보로 식별한 용어가 실제로는
+        Gatekeeper가 캐릭터명/작품명 후보로 식별한 용어가 실제로는
         일반 어휘(감탄사·대명사·조사 등)인지 검색 결과에서 확인.
 
         확인 방법:
@@ -3798,7 +3808,7 @@ class DecoderExpert:
 
     def _validate_morpheme_in_title(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 약어-제목 매칭 검증 (코드 레벨 + LLM morphemes 병행)
+        약어-제목 매칭 검증 (코드 레벨 + LLM morphemes 병행)
 
         1단계: abbreviation_match_score()로 약어↔현재 후보 스코어 계산
         2단계: 스코어가 낮으면 검색 결과에서 더 높은 스코어의 후보 탐색
@@ -3822,7 +3832,7 @@ class DecoderExpert:
             sr_title = sr.get("title", "")
             sr_content = sr.get("content", "") or sr.get("snippet", "")
             if sr_title:
-                # 🆕 BUG-B 방어: 검색결과 제목에서 사이트명/게시판 접두어 정제
+                # BUG-B 방어: 검색결과 제목에서 사이트명/게시판 접두어 정제
                 # "블라인드 | 웹소설 종토방: 오늘도요 - 즉사기 들고 무림에 떨어지다"
                 # → "즉사기 들고 무림에 떨어지다" 등으로 분리하여 추가
                 cleaned_titles = self._clean_search_result_title(sr_title)
@@ -3889,7 +3899,7 @@ class DecoderExpert:
             )
             if _looks_like_speculative_expansion:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧹 speculative GK 제목 보류: "
+                    f"[{_ts()}][{self.emoji}] speculative GK 제목 보류: "
                     f"'{gk_title}' (raw alias 우선)",
                     file=sys.stderr,
                 )
@@ -3898,14 +3908,14 @@ class DecoderExpert:
             if _is_comment_only and comment_secondary_mode:
                 comment_secondary_examples.append(gk_title)
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧭 comment-only 제목 후보 secondary 분리: "
+                    f"[{_ts()}][{self.emoji}] comment-only 제목 후보 secondary 분리: "
                     f"'{gk_title}' (genre/reco/compare context)",
                     file=sys.stderr,
                 )
                 continue
             if _is_comment_only and _gk_norm not in _official_norms:
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚖️ comment-only 후보 보류: "
+                    f"[{_ts()}][{self.emoji}] comment-only 후보 보류: "
                     f"'{gk_title}' (post_main 미등장 + 공식 근거 없음)",
                     file=sys.stderr,
                 )
@@ -3913,12 +3923,12 @@ class DecoderExpert:
             raw_title_pool.append(gk_title)
         if gk_possible:
             print(
-                f"[{_ts()}][{self.emoji}] 📥 Gatekeeper possible_titles → title_pool: "
+                f"[{_ts()}][{self.emoji}] Gatekeeper possible_titles → title_pool: "
                 f"{gk_possible}",
                 file=sys.stderr,
             )
 
-        # ── 🆕 snippet_analyzer 줄임 매핑의 full 제목을 title_pool에 통합 ──
+        # ── snippet_analyzer 줄임 매핑의 full 제목을 title_pool에 통합 ──
         # snippet_analyzer가 "즉사무림 → 즉사기 들고 무림에 떨어지다" 매핑을 생성했으면
         # 해당 정식 제목을 title_pool에 추가하여 약어 가드 2단계에서 교정 후보로 사용
         _snippet_hints = getattr(ctx, 'snippet_hints', None) or {}
@@ -3943,7 +3953,7 @@ class DecoderExpert:
                 seen_titles.add(t_stripped)
                 title_pool.append(t_stripped)
 
-        # 🆕 제목 key_term → anchor_type 보정
+        # 제목 key_term → anchor_type 보정
         # 게시글 제목에 존재하는 key_term이 search_only로 표시된 경우 title_mention으로 보정
         # 예: "즉사무림"은 게시글 제목 "스포) 즉사무림 예상된 전개긴하지만"에 직접 존재
         #     → is_grounded=false, anchor_type=search_only는 잘못됨 → title_mention으로 보정
@@ -3966,7 +3976,7 @@ class DecoderExpert:
                     grounding["is_grounded"] = True
                     grounding["anchor_evidence"] = f"게시글 제목에 '{term.get('original')}' 직접 존재"
                     print(
-                        f"[{_ts()}][{self.emoji}] 🏷️ anchor_type 보정: "
+                        f"[{_ts()}][{self.emoji}] anchor_type 보정: "
                         f"'{term.get('original')}' search_only → title_mention "
                         f"(게시글 제목에 포함)",
                         file=sys.stderr,
@@ -3982,7 +3992,7 @@ class DecoderExpert:
             if not original or len(original) < 2:
                 continue
 
-            # 🆕 interpretations에 author_name이 high fit으로 있으면 약어 가드 스킵
+            # interpretations에 author_name이 high fit으로 있으면 약어 가드 스킵
             # LLM이 is_author_name=false로 설정했지만 interpretations에 작가명 해석이 있는 모순 방어
             # 예: "뇌조" → interpretations에 type="author_name", context_fit="high" 있는데
             #     is_author_name=false + best_match.title="미국 레트로 소설가가 되었다" → score=0.00
@@ -3994,7 +4004,7 @@ class DecoderExpert:
                 if isinstance(i, dict)
             )
             if _has_author_interp:
-                # 🔧 FIX: 작가명 해석이 있더라도, 약어↔제목 형태소가 극단적 불일치이고
+                # FIX: 작가명 해석이 있더라도, 약어↔제목 형태소가 극단적 불일치이고
                 # title_pool에 형태소가 완전 매칭되는 경쟁 후보가 있으면 스킵하지 않음
                 # 예: '즉사무림' → interpretations에 author_name "즉사무림작가" (medium)
                 #     하지만 best_match.title="즉사기 들고 게임 속으로" (score=0.00, 무림 없음)
@@ -4011,7 +4021,7 @@ class DecoderExpert:
                 
                 # 형태소도 OK이고 약어 스코어 ≥ 0.5이면 → 원래대로 스킵 (작가→대표작 매핑)
                 if _abbr_score_for_skip >= 0.5 or (_morpheme_ok_for_skip and _abbr_score_for_skip >= 0.3):
-                    # 🆕 BUG-C 방어: snippet_analyzer가 더 우수한 매핑을 제공하면 스킵하지 않음
+                    # BUG-C 방어: snippet_analyzer가 더 우수한 매핑을 제공하면 스킵하지 않음
                     # 예: "망겜성" → Decoder="망겜성이 생각나는 게임이 현실이 된 소설"(0.30)
                     #     snippet="망겜의 성기사"(0.85) → 가드 진행하여 교정
                     _snippet_better = False
@@ -4026,7 +4036,7 @@ class DecoderExpert:
                             if _am_score > _abbr_score_for_skip + 0.15:
                                 _snippet_better = True
                                 print(
-                                    f"[{_ts()}][{self.emoji}] ⚠️ snippet 매핑이 더 우수: "
+                                    f"[{_ts()}][{self.emoji}] [WARN] snippet 매핑이 더 우수: "
                                     f"'{original}' → snippet='{_am_full}'(score={_am_score:.2f}) "
                                     f"vs decoder='{_cur_title_for_skip}'(score={_abbr_score_for_skip:.2f}) "
                                     f"→ 약어 가드 진행",
@@ -4042,7 +4052,7 @@ class DecoderExpert:
                             if _ctx_am_score > _abbr_score_for_skip + 0.15:
                                 _snippet_better = True
                                 print(
-                                    f"[{_ts()}][{self.emoji}] ⚠️ ctx 약칭 매핑이 더 우수: "
+                                    f"[{_ts()}][{self.emoji}] [WARN] ctx 약칭 매핑이 더 우수: "
                                     f"'{original}' → ctx='{_ctx_full}'(score={_ctx_am_score:.2f}) "
                                     f"vs decoder='{_cur_title_for_skip}'(score={_abbr_score_for_skip:.2f}) "
                                     f"→ 약어 가드 진행",
@@ -4050,7 +4060,7 @@ class DecoderExpert:
                                 )
                     if not _snippet_better:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ 작가명 해석 존재 '{original}' → 약어 가드 스킵 "
+                            f"[{_ts()}][{self.emoji}] 작가명 해석 존재 '{original}' → 약어 가드 스킵 "
                             f"(is_author_name=false이지만 interpretations에 author_name 있음, "
                             f"score={_abbr_score_for_skip:.2f})",
                             file=sys.stderr,
@@ -4058,11 +4068,11 @@ class DecoderExpert:
                         continue
                 else:
                     # 형태소 불일치 + 약어 스코어 극단적 저조
-                    # 🆕 FIX: 작가명→대표작 매핑이 snippet_analyzer로 검증된 경우 스킵
+                    # FIX: 작가명→대표작 매핑이 snippet_analyzer로 검증된 경우 스킵
                     # 예: "뇌조"(작가) → "미국 레트로 소설가가 되었다"(대표작)
                     #     abbreviation_match_score = 0.00 (당연 — 작가명≠작품약칭)
                     #     약어 가드가 "뇌석 조각상"(원신) score=1.00으로 교정하는 것을 방지
-                    # 🛡️ 단, 다른 decoded_term도 작가명이면 작가 비교 글 → 스킵하지 않음
+                    # 단, 다른 decoded_term도 작가명이면 작가 비교 글 → 스킵하지 않음
                     _snippet_validated_author = False
                     _sh_local = getattr(ctx, 'snippet_hints', None) or {}
                     for _ah_src in ('abbreviation_hints', 'abbreviation_mappings'):
@@ -4077,7 +4087,7 @@ class DecoderExpert:
                         if _snippet_validated_author:
                             break
 
-                    # 🛡️ 다중 작가 감지 시 스킵 금지
+                    # 다중 작가 감지 시 스킵 금지
                     # "개돌도 후반 말아먹긴했지만 목마도 써라" → 작가 비교 글
                     # 작가가 2명 이상인데 특정 대표작 하나에 매칭하면 FP
                     if _snippet_validated_author:
@@ -4099,7 +4109,7 @@ class DecoderExpert:
                         if _other_author_count >= 1:
                             _snippet_validated_author = False
                             print(
-                                f"[{_ts()}][{self.emoji}] ⚠️ 작가명→대표작 매핑이지만 "
+                                f"[{_ts()}][{self.emoji}] [WARN] 작가명→대표작 매핑이지만 "
                                 f"다중 작가 감지({_other_author_count + 1}명) → "
                                 f"'{original}' 약어 가드 진행 (작가 비교 글 가능성)",
                                 file=sys.stderr,
@@ -4107,14 +4117,14 @@ class DecoderExpert:
 
                     if _snippet_validated_author:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ 작가명→대표작 매핑 검증됨: "
+                            f"[{_ts()}][{self.emoji}] 작가명→대표작 매핑 검증됨: "
                             f"'{original}' → '{_cur_title_for_skip}' "
                             f"(snippet_analyzer 확인, 약어 가드 스킵)",
                             file=sys.stderr,
                         )
                         continue
 
-                    # 🆕 FIX: interpretations에 work_abbreviation 해석이 없으면 순수 작가명
+                    # FIX: interpretations에 work_abbreviation 해석이 없으면 순수 작가명
                     # → 약어 비교 자체가 무의미 (작가명은 작품 제목의 음절 축약이 아님)
                     _has_work_abbr_interp = any(
                         (i.get("type") in (
@@ -4126,7 +4136,7 @@ class DecoderExpert:
                     )
                     if not _has_work_abbr_interp:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ 순수 작가명 해석 (work_abbreviation 없음): "
+                            f"[{_ts()}][{self.emoji}] 순수 작가명 해석 (work_abbreviation 없음): "
                             f"'{original}' → 약어 가드 스킵",
                             file=sys.stderr,
                         )
@@ -4134,13 +4144,13 @@ class DecoderExpert:
 
                     # 경쟁 work_abbreviation 해석 존재 → 교정 기회 유지
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ 작가명+작품약칭 혼합 해석: "
+                        f"[{_ts()}][{self.emoji}] [WARN] 작가명+작품약칭 혼합 해석: "
                         f"'{original}' → '{_cur_title_for_skip}' (score={_abbr_score_for_skip:.2f}, "
                         f"morpheme_ok={_morpheme_ok_for_skip}) → 약어 가드 진행 (교정 기회 유지)",
                         file=sys.stderr,
                     )
 
-            # 🆕 캐릭터명은 약어 가드 대상이 아님 — 스킵
+            # 캐릭터명은 약어 가드 대상이 아님 — 스킵
             # Decoder가 anchor_type="character_mention"으로 식별한 term은
             # 제목 약어가 아니라 캐릭터 이름이므로 abbreviation_match_score 검증 불필요
             grounding_info = term.get("grounding") or {}
@@ -4179,7 +4189,7 @@ class DecoderExpert:
             if is_character_term and _primary_type_for_skip in _work_interp_types_for_skip:
                 is_character_term = False
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ 캐릭터 앵커 우회 취소: "
+                    f"[{_ts()}][{self.emoji}] [WARN] 캐릭터 앵커 우회 취소: "
                     f"'{original}'은 anchor_type=character_mention 이지만 "
                     f"primary_interpretation={_primary_type_for_skip} → 약어 가드 정상 진행",
                     file=sys.stderr,
@@ -4187,7 +4197,7 @@ class DecoderExpert:
             elif is_character_term and _is_title_candidate_for_skip and self._is_low_specificity_mapping_abbrev(original):
                 is_character_term = False
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ 캐릭터 앵커 우회 취소: "
+                    f"[{_ts()}][{self.emoji}] [WARN] 캐릭터 앵커 우회 취소: "
                     f"'{original}'은 Gatekeeper title 후보이자 저특이 약칭 → 약어 가드 정상 진행",
                     file=sys.stderr,
                 )
@@ -4199,11 +4209,11 @@ class DecoderExpert:
             ):
                 is_character_term = False
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ 캐릭터 앵커 우회 취소: "
+                    f"[{_ts()}][{self.emoji}] [WARN] 캐릭터 앵커 우회 취소: "
                     f"'{original}'은 조사 제거형 '{_original_base_for_skip}' 기준 저특이 약칭 → 약어 가드 정상 진행",
                     file=sys.stderr,
                 )
-            # 🆕 검색 증거 기반 일반 어휘 필터 (Generic):
+            # 검색 증거 기반 일반 어휘 필터 (Generic):
             # Gatekeeper가 캐릭터명으로 분류했더라도, 검색 결과의 참고 사이트
             # (namu.wiki 등)에서 해당 용어가 감탄사/대명사 등 일반 어휘로
             # 분류되면 캐릭터 바이패스를 취소하고 약어 가드를 정상 진행.
@@ -4214,13 +4224,13 @@ class DecoderExpert:
                 if _common_word_cat:
                     is_character_term = False
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔤 캐릭터→일반어휘 강등: "
+                        f"[{_ts()}][{self.emoji}] 캐릭터→일반어휘 강등: "
                         f"'{original}'은 검색 증거상 '{_common_word_cat}'로 분류됨 "
                         f"→ 약어 가드 정상 진행",
                         file=sys.stderr,
                     )
             if is_character_term:
-                # 🆕 Phase34.5: 커뮤니티 글제목 verbatim 오인 방어
+                # Phase34.5: 커뮤니티 글제목 verbatim 오인 방어
                 # anchor_type=character_mention이라도 약어가 제목에 그대로(verbatim) 포함되면
                 # LLM이 커뮤니티 글제목을 소설 제목으로 오인한 것
                 # → Rescue로 정식 제목 복원 시도
@@ -4235,7 +4245,7 @@ class DecoderExpert:
                         _cm_needs_rescue = True
                         _cm_score = abbreviation_match_score(original, _cm_title)
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 캐릭터명 '{original}' "
+                            f"[{_ts()}][{self.emoji}] [WARN] 캐릭터명 '{original}' "
                             f"verbatim 제목 감지: '{_cm_title}' (score={_cm_score:.2f}) "
                             f"→ Rescue 시도",
                             file=sys.stderr,
@@ -4260,7 +4270,7 @@ class DecoderExpert:
                             term["candidates"] = cands
                             changed = True
                             print(
-                                f"[{_ts()}][{self.emoji}] 🚀 Verbatim→Rescue 교정: "
+                                f"[{_ts()}][{self.emoji}] Verbatim→Rescue 교정: "
                                 f"'{original}' → '{rescue_title}' "
                                 f"(score={rescue_score:.2f}, src={rescue_src})",
                                 file=sys.stderr,
@@ -4279,14 +4289,14 @@ class DecoderExpert:
                                 })
                         else:
                             print(
-                                f"[{_ts()}][{self.emoji}] ℹ️ Verbatim rescue 실패: "
+                                f"[{_ts()}][{self.emoji}] Verbatim rescue 실패: "
                                 f"'{original}' (best rescue={rescue_title}, "
                                 f"score={rescue_score:.2f})",
                                 file=sys.stderr,
                             )
                 if not _cm_needs_rescue:
                     print(
-                        f"[{_ts()}][{self.emoji}] ℹ️ 캐릭터명 '{original}' → 약어 가드 스킵 "
+                        f"[{_ts()}][{self.emoji}] 캐릭터명 '{original}' → 약어 가드 스킵 "
                         f"(anchor_type={grounding_info.get('anchor_type')})",
                         file=sys.stderr,
                     )
@@ -4295,7 +4305,7 @@ class DecoderExpert:
             best_match = term.get("best_match") or {}
             current_title = best_match.get("title")
 
-            # ── 🆕 Rescue: LLM이 title=null을 반환한 경우, 검색 결과에서 자동 매칭 시도 ──
+            # ── Rescue: LLM이 title=null을 반환한 경우, 검색 결과에서 자동 매칭 시도 ──
             if not current_title:
                 if len(original) >= 3:
                     rescue_title, rescue_score, rescue_src = self._rescue_null_title(
@@ -4319,15 +4329,15 @@ class DecoderExpert:
                         current_title = rescue_title
                         changed = True
                         # overall_confidence도 상향 (null→rescue 성공)
-                        if result.get("overall_confidence") in ("none", "low"):
+                        if confidence_is(result.get("overall_confidence"), "none", "low"):
                             result["overall_confidence"] = "medium"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚀 Null→Rescue 매칭: "
+                            f"[{_ts()}][{self.emoji}] Null→Rescue 매칭: "
                             f"'{original}' → '{rescue_title}' "
                             f"(score={rescue_score:.2f}, src={rescue_src})",
                             file=sys.stderr,
                         )
-                        # 🆕 rescue 결과도 코드레벨 힌트로 저장
+                        # rescue 결과도 코드레벨 힌트로 저장
                         if ctx:
                             if not hasattr(ctx, 'code_level_hints'):
                                 ctx.code_level_hints = []
@@ -4360,7 +4370,7 @@ class DecoderExpert:
                     for m in morphemes
                 )
 
-                # 🆕 복합어 보정: original이 [제목부분 + 캐릭터/작가명]으로 구성된 경우
+                # 복합어 보정: original이 [제목부분 + 캐릭터/작가명]으로 구성된 경우
                 # morphemes 중 title에 포함되는 부분만 추출하여 스코어 재계산
                 # 예: original='즉사무림이유백', morphemes=['즉사무림','이유백'], title='즉사무림'
                 if current_score < 0.2:
@@ -4389,13 +4399,13 @@ class DecoderExpert:
                             # non_title_morphemes가 캐릭터/작가명인지 확인
                             morpheme_ok = True  # 제목 부분만 비교하므로 OK
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔀 복합어 보정: "
+                                f"[{_ts()}][{self.emoji}] 복합어 보정: "
                                 f"'{original}' → effective='{effective_abbr}' "
                                 f"(non_title={non_title_morphemes}, score={comp_score:.2f})",
                                 file=sys.stderr,
                             )
 
-            # 🆕 복합 제목 전처리: GK entities의 캐릭터/작가를 original에서 제거하여 순수 작품 키워드로 재시도
+            # 복합 제목 전처리: GK entities의 캐릭터/작가를 original에서 제거하여 순수 작품 키워드로 재시도
             # 예: "망겜성 황건욱 ts된거" → 황건욱(캐릭터) 제거 → "망겜성"으로 재매칭
             # 예: "즉사무림이유백" → 유백(작가) → morpheme "이유백" 확장 제거 → "즉사무림"
             if current_score < 0.5:
@@ -4405,7 +4415,7 @@ class DecoderExpert:
                 gk_authors = set(gk_ent_m.get("possible_authors") or [])
                 entities_to_remove = gk_chars | gk_authors
 
-                # 🆕 BUG-2: 공백 분리 복합어 보정 — GK가 캐릭터를 감지 못 해도 공백 기준 분리 시도
+                # BUG-2: 공백 분리 복합어 보정 — GK가 캐릭터를 감지 못 해도 공백 기준 분리 시도
                 # "망겜성 황건욱" → ["망겜성", "황건욱"] → 각 부분으로 점수 계산, 최선 선택
                 if " " in original and not entities_to_remove:
                     parts = original.split()
@@ -4424,7 +4434,7 @@ class DecoderExpert:
                                     best_part = part_clean
                         if best_part and best_part_score > current_score:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔀 공백분리 복합어 보정: "
+                                f"[{_ts()}][{self.emoji}] 공백분리 복합어 보정: "
                                 f"'{original}' → '{best_part}' "
                                 f"(score: {current_score:.2f}→{best_part_score:.2f})",
                                 file=sys.stderr,
@@ -4435,7 +4445,7 @@ class DecoderExpert:
                                 morpheme_ok = True
 
                 if entities_to_remove:
-                    # 🆕 morphemes 기반 entity 확장 제거:
+                    # morphemes 기반 entity 확장 제거:
                     # GK entity "유백"이 morpheme "이유백"에 포함되면, "이유백" 전체를 제거 대상에 추가
                     # 이유: "즉사무림이유백" → GK "유백" 제거 → "즉사무림이" (이 잔여 '이'가 매칭 방해)
                     #       morpheme ["즉사", "무림", "이유백"] 참조 → "이유백" 전체 제거 → "즉사무림" (정확)
@@ -4462,7 +4472,7 @@ class DecoderExpert:
                             abbreviation_match_score(stripped, current_title),
                             _leading_jamo_title_direct_score(stripped, current_title),
                         )
-                        # 🔧 entity 제거로 생성된 stripped는 2단계 탐색에서 중요하므로
+                        # entity 제거로 생성된 stripped는 2단계 탐색에서 중요하므로
                         # current_title에 대한 score 개선 여부와 무관하게 effective_original 채택
                         # (현재 제목이 이미 틀린 경우, 2단계 title_pool에서 올바른 매칭이 나올 수 있음)
                         if stripped_score >= current_score:
@@ -4471,7 +4481,7 @@ class DecoderExpert:
                                     e for e in sorted_entities if e in original
                                 )
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🔀 복합 제목 분리: "
+                                    f"[{_ts()}][{self.emoji}] 복합 제목 분리: "
                                     f"'{original}' → entity 제거 → '{stripped}' "
                                     f"(score: {current_score:.2f}→{stripped_score:.2f}, "
                                     f"removed={actually_removed})",
@@ -4482,7 +4492,7 @@ class DecoderExpert:
                             if stripped_score >= 0.8:
                                 morpheme_ok = True
                         
-                        # 🆕 progressive suffix trimming: stripped에서도 매칭 실패 시
+                        # progressive suffix trimming: stripped에서도 매칭 실패 시
                         # 끝에서 한 글자씩 제거하며 재시도 (잔여 조사 "이", "의" 등 제거)
                         if current_score < 0.5 and len(stripped) >= 3:
                             for trim_len in range(1, min(3, len(stripped) - 2)):
@@ -4495,7 +4505,7 @@ class DecoderExpert:
                                 )
                                 if trim_score > current_score:
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔀 suffix trim: "
+                                        f"[{_ts()}][{self.emoji}] suffix trim: "
                                         f"'{stripped}' → '{trimmed}' "
                                         f"(score: {current_score:.2f}→{trim_score:.2f})",
                                         file=sys.stderr,
@@ -4506,7 +4516,7 @@ class DecoderExpert:
                                         morpheme_ok = True
                                     break  # 가장 작은 trim으로 성공하면 중단
 
-            # 🆕 FIX: 약어와 제목이 정규화 기준으로 동일한 경우(예: "광마회귀"→"광마회귀"),
+            # FIX: 약어와 제목이 정규화 기준으로 동일한 경우(예: "광마회귀"→"광마회귀"),
             # abbreviation_match_score의 verbatim 차단(0.00) 때문에 잘못 강등되는 것을 막는다.
             # 단, 제목 앵커가 있거나 공식 검색 제목으로 확인된 경우에만 적용한다.
             _orig_norm_exact = _normalize_text_keep_jamo(original)
@@ -4564,7 +4574,7 @@ class DecoderExpert:
                     _old_score_exact = current_score
                     current_score = _target_score_exact
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 동일문자열 예외 가드: "
+                        f"[{_ts()}][{self.emoji}] 동일문자열 예외 가드: "
                         f"'{original}' → '{current_title}' "
                         f"(score {_old_score_exact:.2f}→{_target_score_exact:.2f}, "
                         f"anchor={_anchor_type_exact or 'none'}, official={_is_official_exact}, "
@@ -4575,14 +4585,14 @@ class DecoderExpert:
 
             # 현재 후보가 충분히 좋으면 스킵 (스코어는 항상 로그)
             print(
-                f"[{_ts()}][{self.emoji}] 📊 약어스코어: '{original}' → "
+                f"[{_ts()}][{self.emoji}] 약어스코어: '{original}' → "
                 f"'{current_title}' [score={current_score:.2f}, morpheme_ok={morpheme_ok}]",
                 file=sys.stderr,
             )
             if current_score >= 0.8 and morpheme_ok:
                 continue
 
-            # ── 🔒 아이디어 C: 명시적 약칭 증거 앵커 ──
+            # ── 아이디어 C: 명시적 약칭 증거 앵커 ──
             # 같은 검색 필드에서 현재 작품명과 원문 별칭의 명시 관계를 확인한다.
             from ..grounding.candidate_alias_relation import candidate_alias_relation
             has_explicit_alias = candidate_alias_relation(
@@ -4592,7 +4602,7 @@ class DecoderExpert:
             if has_explicit_alias:
                 # 현재 제목에만 연결된 후보 근거이며 공개·학습 권한은 아니다.
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔒 명시적 약칭 증거 발견: "
+                    f"[{_ts()}][{self.emoji}] 명시적 약칭 증거 발견: "
                     f"'{original}' = '{current_title}' → 약어 스코어 교정 스킵",
                     file=sys.stderr,
                 )
@@ -4605,7 +4615,7 @@ class DecoderExpert:
                 missing_info = f", morpheme누락={missing}"
 
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ 약어 매칭 낮음: '{original}' → "
+                f"[{_ts()}][{self.emoji}] [WARN] 약어 매칭 낮음: '{original}' → "
                 f"'{current_title}' (score={current_score:.2f}{missing_info})",
                 file=sys.stderr,
             )
@@ -4614,7 +4624,7 @@ class DecoderExpert:
             best_alt_score = current_score
             best_alt_source = None
 
-            # 🔧 아이디어 A-3: 커뮤니티 게시글 제목 출처 구분
+            # 아이디어 A-3: 커뮤니티 게시글 제목 출처 구분
             _COMMUNITY_DOMAINS = (
                 "ruliweb.com", "fmkorea.com", "dcinside.com",
                 "arca.live", "x.com", "twitter.com", "reddit.com",
@@ -4693,7 +4703,7 @@ class DecoderExpert:
                 if len(candidate) < 3 or len(candidate) > 40:
                     continue
 
-                # 🚫 커뮤니티 게시글 제목은 공식 제목 후보에서 제외
+                # 커뮤니티 게시글 제목은 공식 제목 후보에서 제외
                 if candidate in community_titles:
                     continue
 
@@ -4719,7 +4729,7 @@ class DecoderExpert:
                             break
 
             # ── 3단계: 교체 또는 confidence 하향 ──
-            # 🔧 현재 제목이 공식 플랫폼 출처면 교정 기준 강화
+            # 현재 제목이 공식 플랫폼 출처면 교정 기준 강화
             current_from_official = any(
                 _official_title_soft_matches(current_title, str(official.get("title") or ""))
                 for official in all_search_titles
@@ -4848,7 +4858,7 @@ class DecoderExpert:
                 and (not has_explicit_alias)
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ 공식제목 유지: "
+                    f"[{_ts()}][{self.emoji}] 공식제목 유지: "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(official_keyword_support=True, alt_source={best_alt_source or 'search_pool'})",
                     file=sys.stderr,
@@ -4861,7 +4871,7 @@ class DecoderExpert:
                 and (best_alt_source or "search_pool") == "search_pool"
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ 공식/위키 약칭 제목 유지: "
+                    f"[{_ts()}][{self.emoji}] 공식/위키 약칭 제목 유지: "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(official_support_count={current_official_support_count}, "
                     f"score={current_score:.2f}, morpheme_ok={morpheme_ok}, "
@@ -4877,7 +4887,7 @@ class DecoderExpert:
                 and current_wiki_support_count >= 1
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ canonical title 유지(파생작 교정 차단): "
+                    f"[{_ts()}][{self.emoji}] canonical title 유지(파생작 교정 차단): "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(current_official={current_official_support_count}, "
                     f"current_wiki={current_wiki_support_count}, "
@@ -4909,7 +4919,7 @@ class DecoderExpert:
                 )
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ 원작 canonical 제목 유지: "
+                    f"[{_ts()}][{self.emoji}] 원작 canonical 제목 유지: "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(current_official={current_official_support_count}, "
                     f"alt_official={best_alt_official_support_count}, "
@@ -4933,7 +4943,7 @@ class DecoderExpert:
                 and (not has_explicit_alias)
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ 공식 키워드와 연결된 제목 유지: "
+                    f"[{_ts()}][{self.emoji}] 공식 키워드와 연결된 제목 유지: "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(current_strength={current_support_strength:.1f}, "
                     f"alt_strength={best_alt_support_strength:.1f}, "
@@ -4964,7 +4974,7 @@ class DecoderExpert:
                 )
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ canonical support 우세 유지: "
+                    f"[{_ts()}][{self.emoji}] canonical support 우세 유지: "
                     f"'{current_title}' ←/→ '{best_alt_title}' "
                     f"(current_strength={current_support_strength:.1f}, "
                     f"alt_strength={best_alt_support_strength:.1f}, "
@@ -4995,7 +5005,7 @@ class DecoderExpert:
                             cand["url"] = None
 
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔧 약어 스코어 기반 제목 교정: "
+                    f"[{_ts()}][{self.emoji}] 약어 스코어 기반 제목 교정: "
                     f"'{old_title}'(score={current_score:.2f}) → "
                     f"'{best_alt_title}'(score={best_alt_score:.2f}) "
                     f"(source={best_alt_source})",
@@ -5003,7 +5013,7 @@ class DecoderExpert:
                 )
                 changed = True
 
-                # 🆕 코드레벨 힌트를 ctx에 저장 → Verifier/Arbiter가 참고
+                # 코드레벨 힌트를 ctx에 저장 → Verifier/Arbiter가 참고
                 if ctx:
                     if not hasattr(ctx, 'code_level_hints'):
                         ctx.code_level_hints = []
@@ -5018,11 +5028,11 @@ class DecoderExpert:
                         "reasoning": f"약어 '{effective_original}'의 각 음절이 '{best_alt_title}'의 단어 첫 글자와 순차 매칭됨 (score={best_alt_score:.2f})",
                     })
             elif current_score < 0.2 and not has_explicit_alias:
-                # 🛡️ 약어 스코어가 극단적으로 낮음(0.2 미만) → 할루시네이션 의심
+                # 약어 스코어가 극단적으로 낮음(0.2 미만) → 할루시네이션 의심
                 # 작가 필명을 작품명으로 매칭하는 등의 오류 방지
                 # morpheme_ok 여부와 무관하게 강제 하향/무효화
-                # ⚠️ 단, 검색 결과에 명시적 약칭 증거가 있으면 스킵
-                # 🆕 BUG-2: effective_original이 보정되어 높은 점수를 가지면 가드 우회
+                # 단, 검색 결과에 명시적 약칭 증거가 있으면 스킵
+                # BUG-2: effective_original이 보정되어 높은 점수를 가지면 가드 우회
                 effective_score = (
                     max(
                         abbreviation_match_score(effective_original, current_title),
@@ -5032,7 +5042,7 @@ class DecoderExpert:
                 )
                 if effective_score >= 0.5 or current_has_official_keyword_support:
                     print(
-                        f"[{_ts()}][{self.emoji}] ℹ️ 약어 가드 우회: "
+                        f"[{_ts()}][{self.emoji}] 약어 가드 우회: "
                         f"original '{original}' score={current_score:.2f} < 0.2이지만, "
                         f"effective '{effective_original}' score={effective_score:.2f}, "
                         f"official_keyword_support={current_has_official_keyword_support} "
@@ -5042,10 +5052,10 @@ class DecoderExpert:
                 else:
                     old_conf = best_match.get("confidence", "medium")
                     best_match["confidence"] = "low"
-                    if result.get("overall_confidence") in ("high", "medium"):
+                    if confidence_is(result.get("overall_confidence"), "high", "medium"):
                         result["overall_confidence"] = "low"
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 약어 스코어 극단적 저조 (score={current_score:.2f}): "
+                        f"[{_ts()}][{self.emoji}] 약어 스코어 극단적 저조 (score={current_score:.2f}): "
                         f"'{original}' → '{current_title}' → confidence: {old_conf}→low "
                         f"(할루시네이션 의심)",
                         file=sys.stderr,
@@ -5054,12 +5064,12 @@ class DecoderExpert:
             elif current_score < 0.5 and not morpheme_ok:
                 # 약어 스코어도 낮고 morpheme도 불일치 → confidence 하향
                 old_conf = best_match.get("confidence", "medium")
-                if old_conf == "high":
+                if confidence_is(old_conf, "high"):
                     best_match["confidence"] = "medium"
-                    if result.get("overall_confidence") == "high":
+                    if confidence_is(result.get("overall_confidence"), "high"):
                         result["overall_confidence"] = "medium"
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ 약어 스코어 낮음+morpheme 불일치 → "
+                        f"[{_ts()}][{self.emoji}] [WARN] 약어 스코어 낮음+morpheme 불일치 → "
                         f"confidence: {old_conf}→medium (대안 없음)",
                         file=sys.stderr,
                     )
@@ -5076,7 +5086,7 @@ class DecoderExpert:
         ctx: Any,
     ) -> tuple:
         """
-        🚀 LLM이 best_match.title=null을 반환한 경우, 검색 결과에서 코드 레벨로 자동 매칭.
+        LLM이 best_match.title=null을 반환한 경우, 검색 결과에서 코드 레벨로 자동 매칭.
 
         1) 공식 플랫폼(official_titles)에서 abbreviation_match_score가 가장 높은 제목
         2) 검색 결과 content에서 "문피아에 X란 소설" 패턴으로 추출된 제목
@@ -5086,7 +5096,7 @@ class DecoderExpert:
             (rescue_title, score, source) or (None, 0.0, None)
         """
         # ── 커뮤니티 은어 사전 (BUG-5, BUG-6) ──
-        # ⚠️ 소설 약칭과 혼동되는 용어(아생갤 등)는 KNOWN_ABBREVIATIONS로 이동
+        # 소설 약칭과 혼동되는 용어(아생갤 등)는 KNOWN_ABBREVIATIONS로 이동
         _COMMUNITY_SLANG = {
             "파딱", "완장", "고닉", "장붕이", "장붕", "장갤", "고로시", "탈갤",
             "뿜명어", "설레발", "무개념", "악플러", "겹채", "닭판",
@@ -5105,11 +5115,11 @@ class DecoderExpert:
             "영지", "영주", "재벌", "서바이벌", "리셋",
         }
 
-        # 🆕 BUG-5/6: 커뮤니티 은어는 Rescue 대상에서 제외
+        # BUG-5/6: 커뮤니티 은어는 Rescue 대상에서 제외
         original_clean = original.strip().replace(" ", "")
         if original_clean in _COMMUNITY_SLANG:
             print(
-                f"[{_ts()}][{self.emoji}] 🚫 Rescue 스킵: "
+                f"[{_ts()}][{self.emoji}] Rescue 스킵: "
                 f"'{original}'은 커뮤니티 은어 (COMMUNITY_SLANG)",
                 file=sys.stderr,
             )
@@ -5141,18 +5151,18 @@ class DecoderExpert:
 
         known_abbreviation_has_evidence = _has_known_abbreviation_evidence(known_title)
 
-        # 🆕 P1-2: 초성 비속어가 포함된 원본은 Rescue 대상에서 제외
+        # P1-2: 초성 비속어가 포함된 원본은 Rescue 대상에서 제외
         # "이ㅅㄲ" = "이 새끼" 같은 욕설을 작품 약어로 오해석하는 것을 방지
         _has_profanity, _profanity_expansion = contains_chosung_profanity(original_clean)
         if _has_profanity:
             print(
-                f"[{_ts()}][{self.emoji}] 🚫 Rescue 스킵: "
+                f"[{_ts()}][{self.emoji}] Rescue 스킵: "
                 f"'{original}' 에 초성 비속어 포함 ('{_profanity_expansion}')",
                 file=sys.stderr,
             )
             return (None, 0.0, None)
 
-        # ── 🆕 LLM 의도(Intent) 기반 Rescue 스킵 ──
+        # ── LLM 의도(Intent) 기반 Rescue 스킵 ──
         # LLM이 structured output에서 "이건 제목이 아님"을 명시적으로 판단한 경우,
         # 코드가 그 결론을 뒤집지 않는다. 블랙리스트 없이 LLM의 분류 신호를 종합.
         #
@@ -5229,15 +5239,15 @@ class DecoderExpert:
             if not_grounded:
                 signals_detail.append("is_grounded=false")
             print(
-                f"[{_ts()}][{self.emoji}] 🧠 Rescue 스킵 (LLM 의도 존중): "
+                f"[{_ts()}][{self.emoji}] Rescue 스킵 (LLM 의도 존중): "
                 f"'{original}' — LLM이 비-제목으로 판단 "
                 f"(signals={llm_intent_signals}/4: {', '.join(signals_detail)})",
                 file=sys.stderr,
             )
             return (None, 0.0, None)
 
-        # 🆕 BUG-1: 장르 트로프 키워드만으로 구성된 약어는 Rescue 제한
-        # ⚠️ 단, KNOWN_ABBREVIATIONS에 등록된 약칭이거나,
+        # BUG-1: 장르 트로프 키워드만으로 구성된 약어는 Rescue 제한
+        # 단, KNOWN_ABBREVIATIONS에 등록된 약칭이거나,
         #    검색 결과에서 작품 약칭으로 사용되는 증거가 있으면 통과
         _KNOWN_ABBREVIATIONS_PRECHECK = set(KNOWN_ABBREVIATIONS.keys())
         original_words = set(_re.sub(r'[^\w]', ' ', original_clean).split())
@@ -5249,12 +5259,12 @@ class DecoderExpert:
             # 등록 약칭도 검색/공식 근거가 있어야 트로프 체크를 우회한다.
             if original_clean in _KNOWN_ABBREVIATIONS_PRECHECK and is_verified_known:
                 print(
-                    f"[{_ts()}][{self.emoji}] ✅ 트로프 체크 통과: "
+                    f"[{_ts()}][{self.emoji}] [OK] 트로프 체크 통과: "
                     f"'{original}'은 KNOWN_ABBREVIATIONS에 등록되고 독립 근거가 있음",
                     file=sys.stderr,
                 )
             else:
-                # 🔥 검색 결과에서 이 용어가 작품 약칭으로 쓰이는 증거 확인
+                # 검색 결과에서 이 용어가 작품 약칭으로 쓰이는 증거 확인
                 search_evidence_found = False
                 for sr in search_results:
                     sr_text = (sr.get("title", "") + " " + (sr.get("content") or "")).lower()
@@ -5269,7 +5279,7 @@ class DecoderExpert:
                 
                 if search_evidence_found:
                     print(
-                        f"[{_ts()}][{self.emoji}] ✅ 트로프 체크 통과: "
+                        f"[{_ts()}][{self.emoji}] [OK] 트로프 체크 통과: "
                         f"'{original}'은 검색 결과에서 작품 약칭 증거 발견",
                         file=sys.stderr,
                     )
@@ -5290,7 +5300,7 @@ class DecoderExpert:
                     )
                     if not has_platform_url:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🚫 Rescue 스킵: "
+                            f"[{_ts()}][{self.emoji}] Rescue 스킵: "
                             f"'{original}'은 장르 트로프 키워드만으로 구성 "
                             f"(words={original_words}, trope_match={trope_words_in_original}) "
                             f"+ 본문에 플랫폼 URL 없음 + 검색 증거 없음",
@@ -5298,11 +5308,11 @@ class DecoderExpert:
                         )
                         return (None, 0.0, None)
 
-        # 🆕 BUG-1: discourse_warning이 있으면 rescue 스코어 기준 상향 (0.75 → 0.85)
+        # BUG-1: discourse_warning이 있으면 rescue 스코어 기준 상향 (0.75 → 0.85)
         has_discourse_warning = bool(getattr(ctx, 'discourse_warning', None)) if ctx else False
         rescue_min_score = 0.85 if has_discourse_warning else 0.75
 
-        # 🆕 P1-2: 게시글이 플랫폼 일반 논의/장르 트로프 논의인 경우 Rescue 스킵
+        # P1-2: 게시글이 플랫폼 일반 논의/장르 트로프 논의인 경우 Rescue 스킵
         # "탑툰은 비처녀 아닌 히로인..." 같은 플랫폼 전반 논의에서 우연 매칭 방지
         discourse_out = None
         if ctx:
@@ -5329,24 +5339,24 @@ class DecoderExpert:
         best_score = 0.0
         best_source = None
 
-        # ── 🆕 BUG-5: 알려진 약어 사전 직접 매핑 (LLM 실패 시 코드레벨 보정) ──
+        # ── BUG-5: 알려진 약어 사전 직접 매핑 (LLM 실패 시 코드레벨 보정) ──
         if known_title:
             if known_abbreviation_has_evidence:
                 print(
-                    f"[{_ts()}][{self.emoji}] 📘 Known abbreviation: "
+                    f"[{_ts()}][{self.emoji}] Known abbreviation: "
                     f"'{original}' → '{known_title}' (KNOWN_ABBREVIATIONS)",
                     file=sys.stderr,
                 )
                 return known_title, 0.95, "known_abbreviation"
             else:
                 print(
-                    f"[{_ts()}][{self.emoji}] 📘 Known abbreviation hint-only: "
+                    f"[{_ts()}][{self.emoji}] Known abbreviation hint-only: "
                     f"'{original}' → '{known_title}' "
                     f"(검색/공식 근거 없음, rescue 후보 승격 안 함)",
                     file=sys.stderr,
                 )
 
-        # 🆕 작가 페이지 패턴: "~님의 작품", "작품 목록" 등은 작품명이 아님
+        # 작가 페이지 패턴: "~님의 작품", "작품 목록" 등은 작품명이 아님
         _AUTHOR_PAGE_PATTERNS = (
             "님의 작품", "의 작품 목록", "작품 목록", "프로필",
             "작가 정보", "작가 페이지", "님의 웹소설", "작가의 작품",
@@ -5358,7 +5368,7 @@ class DecoderExpert:
             candidate = ot["title"]
             if len(candidate) < 4 or len(candidate) > 40:
                 continue
-            # 🆕 작가 페이지 제목은 작품명이 아님 → 스킵
+            # 작가 페이지 제목은 작품명이 아님 → 스킵
             if any(p in candidate for p in _AUTHOR_PAGE_PATTERNS):
                 continue
             score = max(
@@ -5376,7 +5386,7 @@ class DecoderExpert:
                 continue
             if len(candidate) < 4 or len(candidate) > 40:
                 continue
-            # 🆕 작가 페이지 제목은 작품명이 아님 → 스킵
+            # 작가 페이지 제목은 작품명이 아님 → 스킵
             if any(p in candidate for p in _AUTHOR_PAGE_PATTERNS):
                 continue
             score = max(
@@ -5469,7 +5479,7 @@ class DecoderExpert:
                         if an:
                             exclude_names.add(an)
 
-                # 🆕 같은 term의 author_info에서도 인명 추출
+                # 같은 term의 author_info에서도 인명 추출
                 # Gatekeeper가 인명 분류 못 했어도 Decoder가 식별한 경우
                 term_author = term.get("author_info") or {}
                 if term_author.get("name"):
@@ -5558,7 +5568,7 @@ class DecoderExpert:
 
                         if best_score >= rescue_min_score:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🧩 Morpheme rescue: "
+                                f"[{_ts()}][{self.emoji}] Morpheme rescue: "
                                 f"'{original}' → morphemes={morphemes} → "
                                 f"core='{abbr_from_morphemes}' → '{best_title}' "
                                 f"(score={best_score:.2f}, min={rescue_min_score})",
@@ -5576,7 +5586,7 @@ class DecoderExpert:
             if len(_vt) < 4 or len(_vt) > 40:
                 continue
             _vs = abbreviation_match_score(original, _vt)
-            if 0.20 <= _vs <= 0.35:  # verbatim range
+            if 0.20 <= _vs <= 0.35:  # 원문 일치 범위
                 verbatim_candidates.append((_vt, _vs, ot.get("platform", "")))
         for _vt in title_pool:
             if _vt in community_titles or len(_vt) < 4 or len(_vt) > 40:
@@ -5655,7 +5665,7 @@ class DecoderExpert:
                         and best_source.startswith("title_")
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🎯 Verbatim 맥락 재선별: "
+                            f"[{_ts()}][{self.emoji}] Verbatim 맥락 재선별: "
                             f"'{original}' → '{_best_ctx_cand[0]}' "
                             f"(context_fit={_best_ctx_score:.2f}, overlap={_best_ctx_overlap}, "
                             f"boosted={_boosted:.2f} > prev={best_score:.2f})",
@@ -5666,14 +5676,14 @@ class DecoderExpert:
                         best_source = f"verbatim_context({_best_ctx_cand[2]})"
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] ℹ️ Verbatim 맥락 후보: "
+                            f"[{_ts()}][{self.emoji}] Verbatim 맥락 후보: "
                             f"'{_best_ctx_cand[0]}' "
                             f"(ctx={_best_ctx_score:.2f}, boosted={_boosted:.2f}) "
                             f"≤ current({best_title}, {best_score:.2f})",
                             file=sys.stderr,
                         )
 
-        # 🆕 BUG-6: rescue 후보의 출처 검증 — 소설 플랫폼 도메인이 아니면 거부
+        # BUG-6: rescue 후보의 출처 검증 — 소설 플랫폼 도메인이 아니면 거부
         _NOVEL_PLATFORM_DOMAINS = (
             "novelpia.com", "munpia.com", "series.naver.com", "page.kakao.com",
             "joara.com", "namu.wiki", "ridibooks.com", "bookoa.com",
@@ -5685,7 +5695,7 @@ class DecoderExpert:
             has_novel_platform_src = False
             _best_norm = _re.sub(r'[^\uac00-\ud7a3A-Za-z0-9]', '', best_title).lower()
 
-            # 🆕 Phase34.5: best_title에서 핵심 제목 추출 (커뮤니티 접미사 제거)
+            # Phase34.5: best_title에서 핵심 제목 추출 (커뮤니티 접미사 제거)
             # "'사이버펑크 속 드래곤이 되었다' 표지 - 웹툰/웹소설/만화"
             # → 핵심 norm = "사이버펑크속드래곤이되었다" (따옴표+접미어 제거)
             _core_norms: dict[str, str] = {}  # norm → clean_title
@@ -5739,7 +5749,7 @@ class DecoderExpert:
                         # 핵심 norm으로 매칭되었으면 best_title을 정제된 제목으로 갱신
                         if _ct is not None:
                             print(
-                                f"[{_ts()}][{self.emoji}] ✅ Rescue 핵심제목 추출: "
+                                f"[{_ts()}][{self.emoji}] [OK] Rescue 핵심제목 추출: "
                                 f"'{best_title}' → '{_ct}' (platform={sr_url[:60]})",
                                 file=sys.stderr,
                             )
@@ -5769,7 +5779,7 @@ class DecoderExpert:
                             has_novel_platform_src = True
                             if _ct is not None:
                                 print(
-                                    f"[{_ts()}][{self.emoji}] ✅ Rescue 핵심제목 추출(fetch): "
+                                    f"[{_ts()}][{self.emoji}] [OK] Rescue 핵심제목 추출(fetch): "
                                     f"'{best_title}' → '{_ct}' (url={fe_url[:60]})",
                                     file=sys.stderr,
                                 )
@@ -5780,18 +5790,18 @@ class DecoderExpert:
             if not has_novel_platform_src:
                 # 커뮤니티 글 제목을 소설 제목으로 오인하는 것 방지
                 print(
-                    f"[{_ts()}][{self.emoji}] 🚫 Rescue 거부: "
+                    f"[{_ts()}][{self.emoji}] Rescue 거부: "
                     f"'{best_title}' 출처({best_source})가 소설 플랫폼 도메인이 아님",
                     file=sys.stderr,
                 )
                 best_title = None
                 best_score = 0.0
 
-        # 🆕 도메인 충돌 최종 가드:
+        # 도메인 충돌 최종 가드:
         # rescue가 잡은 제목이 원 약어와 세계관 신호가 충돌하면 반환 금지.
         if best_title and _has_domain_conflict_for_mapping(original, best_title):
             print(
-                f"[{_ts()}][{self.emoji}] 🚫 Rescue 거부(도메인 충돌): "
+                f"[{_ts()}][{self.emoji}] Rescue 거부(도메인 충돌): "
                 f"'{original}' → '{best_title}' (source={best_source}, score={best_score:.2f})",
                 file=sys.stderr,
             )
@@ -5803,7 +5813,7 @@ class DecoderExpert:
             return best_title, best_score, best_source
         return None, 0.0, None
 
-    # 🆕 BUG-B 방어: 검색 결과 제목에서 사이트명/게시판 접두어 정제
+    # BUG-B 방어: 검색 결과 제목에서 사이트명/게시판 접두어 정제
     _SITE_PREFIX_PATTERNS = [
         # "블라인드 | 웹소설 종토방: 오늘도요 - 즉사기 들고 무림에 떨어지다"
         # → "즉사기 들고 무림에 떨어지다"
@@ -5954,7 +5964,7 @@ class DecoderExpert:
             if after_colon and after_colon not in results and 3 <= len(after_colon) <= 50:
                 results.append(after_colon)
 
-        # 🆕 Phase34.5: 인용 부호 내 제목 추출
+        # Phase34.5: 인용 부호 내 제목 추출
         # "'사이버펑크 속 드래곤이 되었다' 표지 - 웹툰/웹소설/만화"
         # → "사이버펑크 속 드래곤이 되었다" (핵심 작품명)
         _QUOTED_TITLE_RE = _re.compile(
@@ -6774,7 +6784,7 @@ class DecoderExpert:
             for candidate in candidate_map.values():
                 if _mapping_conflicts_with_direct_image_title(candidate["abbrev"], candidate["full"]):
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(direct_image_conflict): "
+                        f"[{_ts()}][{self.emoji}] resolved_mapping 보류(direct_image_conflict): "
                         f"'{candidate['abbrev']}' 후보='{candidate['full']}'",
                         file=sys.stderr,
                     )
@@ -6879,7 +6889,7 @@ class DecoderExpert:
                     break
                 if replacement:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ resolved_mapping canonical 승격(파생작 억제): "
+                        f"[{_ts()}][{self.emoji}] resolved_mapping canonical 승격(파생작 억제): "
                         f"'{top.get('abbrev')}' top='{top.get('title')}' "
                         f"→ canonical='{replacement.get('title')}'",
                         file=sys.stderr,
@@ -6940,7 +6950,7 @@ class DecoderExpert:
                     )
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ resolved_mapping snippet canonical 보존: "
+                        f"[{_ts()}][{self.emoji}] resolved_mapping snippet canonical 보존: "
                         f"'{top.get('abbrev')}' top='{top.get('title')}' "
                         f"→ snippet='{_snippet_candidate.get('title')}' "
                         f"(top_abbr={float(top.get('abbr_score', 0.0)):.2f}, "
@@ -6986,7 +6996,7 @@ class DecoderExpert:
                         and (_lock_official_total >= 2 or _lock_bridge)
                     ):
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔒 resolved_mapping canonical lock 유지: "
+                            f"[{_ts()}][{self.emoji}] resolved_mapping canonical lock 유지: "
                             f"top='{top.get('title')}' → lock='{_lock_candidate.get('title')}' "
                             f"(top_abbr={float(top.get('abbr_score', 0.0)):.2f}, "
                             f"self_expand={_top_self_expand:.2f}, raw_anchor={_top_raw_anchor:.2f})",
@@ -7023,7 +7033,7 @@ class DecoderExpert:
 
             if float(top.get("score", 0.0)) < 3.0:
                 print(
-                    f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(근거 약함): "
+                    f"[{_ts()}][{self.emoji}] resolved_mapping 보류(근거 약함): "
                     f"'{top.get('abbrev')}' 후보='{top.get('title')}' "
                     f"(score={float(top.get('score', 0.0)):.2f})",
                     file=sys.stderr,
@@ -7048,7 +7058,7 @@ class DecoderExpert:
                     and float(top.get("score", 0.0)) <= (_second_score + 1.2)
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(저특이 약칭): "
+                        f"[{_ts()}][{self.emoji}] resolved_mapping 보류(저특이 약칭): "
                         f"'{top.get('abbrev')}' 후보='{top.get('title')}' "
                         f"(score={float(top.get('score', 0.0)):.2f}, official={_top_official_support})",
                         file=sys.stderr,
@@ -7069,7 +7079,7 @@ class DecoderExpert:
                 )
                 if _weak_contextual_mapping and _support_is_thin:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(장르 일반론 문맥): "
+                        f"[{_ts()}][{self.emoji}] resolved_mapping 보류(장르 일반론 문맥): "
                         f"'{top.get('abbrev')}' 후보='{top.get('title')}' "
                         f"(official={top_official_total}, bucket={top.get('bucket_score', 0)}, "
                         f"alias_joint={top.get('alias_joint_hits', 0)})",
@@ -7085,7 +7095,7 @@ class DecoderExpert:
                 and int((second or {}).get("search_hit_count", 0)) >= int(top.get("search_hit_count", 0)) - 1
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(공식근거 경쟁): "
+                    f"[{_ts()}][{self.emoji}] resolved_mapping 보류(공식근거 경쟁): "
                     f"'{top.get('abbrev')}' top='{top.get('title')}' "
                     f"(score={float(top.get('score', 0.0)):.2f}, official={top_official_total}) vs "
                     f"'{second.get('title')}' (score={float(second.get('score', 0.0)):.2f}, official={second_official_total})",
@@ -7100,7 +7110,7 @@ class DecoderExpert:
                 and int(top.get("official_title_hits", 0)) <= int(second.get("official_title_hits", 0)) + 1
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(경쟁후보 근접): "
+                    f"[{_ts()}][{self.emoji}] resolved_mapping 보류(경쟁후보 근접): "
                     f"'{top.get('abbrev')}' top='{top.get('title')}' "
                     f"(score={float(top.get('score', 0.0)):.2f}) vs "
                     f"'{second.get('title')}' (score={float(second.get('score', 0.0)):.2f})",
@@ -7117,7 +7127,7 @@ class DecoderExpert:
                 and float(top.get("abbr_score", 0.0)) < 0.45
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] ⏭️ resolved_mapping 보류(작가명 오염): "
+                    f"[{_ts()}][{self.emoji}] resolved_mapping 보류(작가명 오염): "
                     f"'{top.get('abbrev')}' 후보='{top.get('title')}' "
                     f"(score={float(top.get('score', 0.0)):.2f}, author_contamination=True)",
                     file=sys.stderr,
@@ -7126,7 +7136,7 @@ class DecoderExpert:
 
             refined.append((str(top.get("abbrev") or "").strip(), str(top.get("title") or "").strip()))
             print(
-                f"[{_ts()}][{self.emoji}] ✅ resolved_mapping 채택: "
+                f"[{_ts()}][{self.emoji}] [OK] resolved_mapping 채택: "
                 f"'{top.get('abbrev')}' → '{top.get('title')}' "
                 f"(score={float(top.get('score', 0.0)):.2f}, "
                 f"official_titles={top.get('official_title_hits', 0)}, "
@@ -7137,7 +7147,7 @@ class DecoderExpert:
     
     def _guard_platform_feature_as_title(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 Phase27-C: 플랫폼 기능 용어 가드
+        Phase27-C: 플랫폼 기능 용어 가드
 
         게시글 제목에 플랫폼 약칭(노피아, 문피아 등)과 기능 용어(콘, 뱃지, 이모티콘 등)가
         함께 등장하면 → 소설 제목이 아니라 플랫폼 메타 글.
@@ -7171,7 +7181,7 @@ class DecoderExpert:
 
         # 둘 다 있으면 → 소설이 아닌 플랫폼 메타 글
         print(
-            f"[{_ts()}][{self.emoji}] 🛡️ 플랫폼 기능 가드: "
+            f"[{_ts()}][{self.emoji}] 플랫폼 기능 가드: "
             f"제목에 플랫폼 약칭 + 기능 용어({feature_hits}) 동시 존재 "
             f"→ 모든 후보 title=null, confidence=none",
             file=sys.stderr
@@ -7195,7 +7205,7 @@ class DecoderExpert:
 
     def _guard_association_pattern(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 Phase27-B: 연상 패턴 가드
+        Phase27-B: 연상 패턴 가드
 
         제목에 "X이란 단어가 떠올랐는데", "X 생각났" 등 연상 패턴이 있으면
         X를 소설 제목으로 매칭하지 못하도록 차단.
@@ -7235,7 +7245,7 @@ class DecoderExpert:
         # 연상 패턴이 있고, 소설 도메인도 아니고, 캐릭터도 없으면 → 차단
         if not is_novel_domain and not has_characters:
             print(
-                f"[{_ts()}][{self.emoji}] 🛡️ 연상 패턴 가드: "
+                f"[{_ts()}][{self.emoji}] 연상 패턴 가드: "
                 f"제목에 '{matched_pattern}' 패턴 감지 + "
                 f"domain={domain}(≠novel_literature) + 캐릭터 없음 "
                 f"→ 모든 후보 confidence=low",
@@ -7247,7 +7257,7 @@ class DecoderExpert:
                 if best_match.get("title"):
                     best_match["confidence"] = "low"
 
-            if result.get("overall_confidence") in ("high", "medium"):
+            if confidence_is(result.get("overall_confidence"), "high", "medium"):
                 result["overall_confidence"] = "low"
 
             result["notes"] = (result.get("notes", "") or "") + \
@@ -7257,7 +7267,7 @@ class DecoderExpert:
 
     def _rescue_author_as_work_abbreviation(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 작가명=약칭 rescue: Decoder가 is_author_name=true로 판단한 term이
+        작가명=약칭 rescue: Decoder가 is_author_name=true로 판단한 term이
         실제로는 작품의 약칭인 경우를 검색 결과에서 감지하여 작품 식별로 전환.
         
         예: "담텔기" → Decoder가 작가명으로 판단 → 검색에서 
@@ -7282,7 +7292,7 @@ class DecoderExpert:
             # 이미 다른 term이 작품을 High confidence로 식별했으면 스킵
             other_has_high_title = any(
                 t.get("best_match", {}).get("title")
-                and t.get("best_match", {}).get("confidence") == "high"
+                and confidence_is(t.get("best_match", {}).get("confidence"), "high")
                 and not t.get("is_author_name")
                 for t in decoded_terms
                 if t is not term
@@ -7374,13 +7384,13 @@ class DecoderExpert:
                             if (char_overlap >= len(author_clean) * 0.6 
                                 and len(potential) > len(author_name)
                                 and potential != author_name):
-                                # 🛡️ Phase37 Fix: 작가명이 제목에 연속 부분문자열로 포함되면
+                                # Phase37 Fix: 작가명이 제목에 연속 부분문자열로 포함되면
                                 # 이것은 약칭 패턴이 아니라 '작가명 ⊂ 소설제목' 패턴
                                 # 예: "컵라면"(작가) → "컵라면 먹다가 게임 속으로 들어간 썰 푼다"
                                 # 이 경우 rescue하면 안 됨 (작가명≠약칭)
                                 if author_clean in potential_clean:
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🛡️ 작가명=약칭 rescue P4 차단: "
+                                        f"[{_ts()}][{self.emoji}] 작가명=약칭 rescue P4 차단: "
                                         f"'{author_name}' 이 '{potential}' 에 연속 부분문자열로 포함 "
                                         f"→ 작가명⊂제목 패턴, 약칭 아님",
                                         file=sys.stderr,
@@ -7394,7 +7404,7 @@ class DecoderExpert:
                                 )
                 
                 if found_title:
-                    # 🛡️ Phase37 통합 가드: 모든 패턴에 대해 "작가명⊂제목" 최종 검증
+                    # Phase37 통합 가드: 모든 패턴에 대해 "작가명⊂제목" 최종 검증
                     # 작가명이 found_title에 연속 부분문자열로 포함되면 약칭이 아닌 작가명
                     # 또한 1글자 오차 허용 (예: 컵라인 vs 컵라면 — 커뮤니티 오타 대응)
                     _ft_clean = found_title.replace(" ", "").replace("[독점]", "").replace("[완결]", "")
@@ -7407,7 +7417,7 @@ class DecoderExpert:
                             _author_is_in_title = True
                     if _author_is_in_title:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 작가명=약칭 rescue 통합차단: "
+                            f"[{_ts()}][{self.emoji}] 작가명=약칭 rescue 통합차단: "
                             f"'{author_name}' ⊂ '{found_title}' → 작가명이 제목에 포함, 약칭 아님",
                             file=sys.stderr,
                         )
@@ -7439,11 +7449,11 @@ class DecoderExpert:
                     "morphological_score": 0.6,
                 })
                 
-                if result.get("overall_confidence") in ("none", "low"):
+                if confidence_is(result.get("overall_confidence"), "none", "low"):
                     result["overall_confidence"] = "medium"
                 
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔄 작가명=약칭 rescue: "
+                    f"[{_ts()}][{self.emoji}] 작가명=약칭 rescue: "
                     f"'{author_name}'(is_author) → '{found_title}' 작품 식별 전환",
                     file=sys.stderr,
                 )
@@ -7452,7 +7462,7 @@ class DecoderExpert:
 
     def _detect_author_discussion(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🛡️ 작가 토론/비교 글 감지: 모든(또는 대부분) decoded_terms가 작가명이고
+        작가 토론/비교 글 감지: 모든(또는 대부분) decoded_terms가 작가명이고
         서로 다른 작가를 가리키며, 작품 약칭 해석의 context_fit이 약할 때
         → 특정 작품이 아닌 '작가 비교/토론' 글로 판정.
 
@@ -7556,7 +7566,7 @@ class DecoderExpert:
                 term["best_match"] = bm
 
         # overall_confidence 하향
-        if result.get("overall_confidence") in ("high", "medium"):
+        if confidence_is(result.get("overall_confidence"), "high", "medium"):
             result["overall_confidence"] = "low"
 
         # notes 기록
@@ -7569,7 +7579,7 @@ class DecoderExpert:
         result["notes"] = (result.get("notes", "") or "") + _note
 
         print(
-            f"[{_ts()}][{self.emoji}] 🛡️ 작가 토론 감지: "
+            f"[{_ts()}][{self.emoji}] 작가 토론 감지: "
             f"작가 {len(author_terms)}명 ({_authors_str}) → "
             f"서로 다른 작품 {len(author_works)}개 ({_works_str}) 매핑 차단 "
             f"→ author_discussion=True, best_match.title=null",
@@ -7580,7 +7590,7 @@ class DecoderExpert:
 
     def _guard_archetype_as_title(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 장르 아키타입 용어 방어: "초대남", "금태양", "거근쇼타" 같은
+        장르 아키타입 용어 방어: "초대남", "금태양", "거근쇼타" 같은
         장르 역할 용어를 소설 제목으로 매칭하지 못하도록 차단.
         
         추가로, 작가명은 식별했지만 제목이 아키타입 용어인 경우
@@ -7621,14 +7631,14 @@ class DecoderExpert:
             best_match["confidence"] = "none"
             
             # overall_confidence도 하향
-            if result.get("overall_confidence") in ("high", "medium"):
+            if confidence_is(result.get("overall_confidence"), "high", "medium"):
                 result["overall_confidence"] = "low"
             
             reason = f"아키타입 용어 '{original}'은 제목이 아님"
             if has_author:
                 reason += f" (작가 '{author_name}' 식별됨, 제목 미확인)"
             
-            print(f"[{_ts()}][{self.emoji}] 🛡️ 아키타입 제목 차단: "
+            print(f"[{_ts()}][{self.emoji}] 아키타입 제목 차단: "
                   f"'{title}' → null ({reason}, confidence={old_conf}→none)",
                   file=sys.stderr)
         
@@ -7763,12 +7773,12 @@ class DecoderExpert:
             _overall_bm = result.get("overall_best_match") or {}
             if isinstance(_overall_bm, dict) and _normalize_alnum_kor_cached(str(_overall_bm.get("title") or "")) == title_norm:
                 result["overall_best_match"] = {"title": None, "confidence": "none"}
-            if result.get("overall_confidence") in ("high", "medium"):
+            if confidence_is(result.get("overall_confidence"), "high", "medium"):
                 result["overall_confidence"] = "low"
             elif result.get("overall_confidence") in ("none", ""):
                 result["overall_confidence"] = "low"
             print(
-                f"[{_ts()}][{self.emoji}] 🌉 약칭 브리지 보류 가드: "
+                f"[{_ts()}][{self.emoji}] 약칭 브리지 보류 가드: "
                 f"'{original}' → '{title}' "
                 f"(generic_fallback, score={abbr_score:.2f}, conf={old_conf}→none)",
                 file=sys.stderr,
@@ -7786,7 +7796,7 @@ class DecoderExpert:
     
     def _apply_discourse_warning(self, result: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
         """
-        🔥 Discourse 역방향 Override: non-novel 도메인 또는 장르 일반론 경고 시 Decoder 신뢰도 강제 제동
+        Discourse 역방향 Override: non-novel 도메인 또는 장르 일반론 경고 시 Decoder 신뢰도 강제 제동
         
         DiscourseAnalyzer가 memes_humor/daily_life 등으로 판정했거나,
         discuss_genre(장르/트로프 일반론)로 판정한 경우,
@@ -7803,7 +7813,7 @@ class DecoderExpert:
         has_match = False
         for term in result.get("decoded_terms", []):
             best = term.get("best_match") or {}
-            if best.get("title") and best.get("confidence") in ("high", "medium"):
+            if best.get("title") and confidence_is(best.get("confidence"), "high", "medium"):
                 has_match = True
                 break
         
@@ -7859,7 +7869,7 @@ class DecoderExpert:
         
         evidence_found = any(kw in all_text_lower for kw in novel_evidence_keywords)
         
-        # 🆕 검색에서 확인된 작가명이 본문/댓글에 존재하면 → 강력한 소설 증거
+        # 검색에서 확인된 작가명이 본문/댓글에 존재하면 → 강력한 소설 증거
         # (예: "돌마늘"이 본문에 있고 검색에서 "죽었다 깨어도 수선"의 작가로 확인)
         if not evidence_found:
             _snippet_hints = getattr(ctx, 'snippet_hints', {}) or {}
@@ -7885,12 +7895,12 @@ class DecoderExpert:
                 evidence_found = True
                 _matched = [a for a in _all_authors if a and a in all_text_lower.replace(" ", "")]
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔒 Discourse 역방향 제동 면제: "
+                    f"[{_ts()}][{self.emoji}] Discourse 역방향 제동 면제: "
                     f"검색 확인 작가명이 본문에 존재 (작가: {_matched})",
                     file=sys.stderr,
                 )
 
-        # 🆕 장르 경고가 있더라도, 제목/본문 앵커와 공식 플랫폼 제목이 연결되면 역제동을 면제
+        # 장르 경고가 있더라도, 제목/본문 앵커와 공식 플랫폼 제목이 연결되면 역제동을 면제
         # 목적: 약칭 중심 커뮤니티 글(제목 약칭 + 본문 전개/캐릭터)이 genre_warning으로 과도하게 low로 떨어지는 현상 완화
         if not evidence_found:
             post_data_local = getattr(ctx, "post_data", {}) or {}
@@ -7927,13 +7937,13 @@ class DecoderExpert:
                 if in_post_main and (strong_anchor or len(orig_norm) >= 2):
                     evidence_found = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 Discourse 역방향 제동 면제: "
+                        f"[{_ts()}][{self.emoji}] Discourse 역방향 제동 면제: "
                         f"공식제목+게시글앵커 연결 확인 ('{title}', anchor={anchor_type or 'none'})",
                         file=sys.stderr,
                     )
                     break
 
-        # 🆕 밈/커뮤니티 반응 글이라도, 제목 약칭과 강한 canonical evidence가 연결되면 역제동을 면제
+        # 밈/커뮤니티 반응 글이라도, 제목 약칭과 강한 canonical evidence가 연결되면 역제동을 면제
         # 목적: "괴담동", "죽깨수"처럼 본문은 팬 반응/밈 톤이지만 작품 식별은 명확한 경우 보호
         if not evidence_found and discourse_warning:
             _dw_lower = str(discourse_warning).lower()
@@ -8019,7 +8029,7 @@ class DecoderExpert:
                     ):
                         evidence_found = True
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔒 Discourse 역방향 제동 면제: "
+                            f"[{_ts()}][{self.emoji}] Discourse 역방향 제동 면제: "
                             f"밈/반응글이지만 canonical evidence 충분 "
                             f"('{title}', hints={hint_support}, official={official_hits}, wiki={wiki_hits}, anchor={anchor_type or 'none'})",
                             file=sys.stderr,
@@ -8031,15 +8041,15 @@ class DecoderExpert:
         if not evidence_found:
             for term in result.get("decoded_terms", []):
                 best = term.get("best_match") or {}
-                if best.get("title") and best.get("confidence") in ("high", "medium"):
+                if best.get("title") and confidence_is(best.get("confidence"), "high", "medium"):
                     old_conf = best["confidence"]
                     best["confidence"] = "low"
-                    print(f"[{_ts()}][{self.emoji}] 🚨 Discourse 역방향 제동: '{best.get('title')}' "
+                    print(f"[{_ts()}][{self.emoji}] [WARN] Discourse 역방향 제동: '{best.get('title')}' "
                           f"confidence={old_conf}→low (discourse_warning={discourse_warning}, "
                           f"본문에 소설 관련 증거 없음)", file=sys.stderr)
             
             # overall_confidence도 하향
-            if result.get("overall_confidence") in ("high", "medium"):
+            if confidence_is(result.get("overall_confidence"), "high", "medium"):
                 result["overall_confidence"] = "low"
         
         return result
@@ -8050,7 +8060,7 @@ class DecoderExpert:
             best = term.get("best_match") or {}
             if not isinstance(best, dict):
                 continue
-            if best.get("title") and best.get("confidence") in ("high", "medium"):
+            if best.get("title") and confidence_is(best.get("confidence"), "high", "medium"):
                 return best["title"]
         return None
     
@@ -8070,7 +8080,7 @@ class DecoderExpert:
         candidates = []
         for term in result.get("decoded_terms", []):
             best = term.get("best_match", {})
-            if best.get("title") and best.get("confidence") in ("high", "medium"):
+            if best.get("title") and confidence_is(best.get("confidence"), "high", "medium"):
                 candidates.append({
                     "original_term": term.get("original"),
                     "title": best["title"],
@@ -8081,7 +8091,7 @@ class DecoderExpert:
 
     def _extract_official_titles_from_search(self, ctx: Any) -> List[Dict[str, str]]:
         """
-        🔥 검색 결과에서 공식 플랫폼(novelpia, namu.wiki, munpia)의 정확한 제목 추출
+        검색 결과에서 공식 플랫폼(novelpia, namu.wiki, munpia)의 정확한 제목 추출
         
         Returns:
             List of {"title": str, "platform": str, "url": str}
@@ -8151,7 +8161,7 @@ class DecoderExpert:
                     decoded_path = urllib.parse.unquote(path)
                     # (r숫자 판) 형식 제거
                     decoded_path = re.sub(r'\s*\(r\d+\s*판\)$', '', decoded_path)
-                    # 🆕 나무위키 하위 페이지 필터: '/등장인물', '/설정' 등은 상위 작품명만 추출
+                    # 나무위키 하위 페이지 필터: '/등장인물', '/설정' 등은 상위 작품명만 추출
                     _NAMU_SUBPAGE_SUFFIXES = (
                         "/등장인물", "/설정", "/스토리", "/줄거리",
                         "/에피소드", "/평가", "/논란", "/디스코그래피",
@@ -8205,15 +8215,15 @@ class DecoderExpert:
     
     def _correct_title_with_search_result(self, llm_title: str, official_titles: List[Dict[str, str]]) -> str:
         """
-        🔥 LLM이 생성한 제목을 검색 결과의 공식 제목과 비교하여 교정
+        LLM이 생성한 제목을 검색 결과의 공식 제목과 비교하여 교정
         
         문제 상황:
         - LLM 생성: "죽었다 깨어나도 수선" (잘못된 조사 "나")
         - 검색 결과: "죽었다 깨어도 수선" (정확한 제목)
         
-        🔥 best-match 방식: 모든 후보 중 가장 높은 유사도 선택 (first-match 아님)
-        🔥 LLM 제목이 검색 결과에 정확히 존재하면 교정하지 않음
-        🔥 빈도 가중치: 같은 제목이 여러 검색 결과에 등장하면 우선
+        best-match 방식: 모든 후보 중 가장 높은 유사도 선택 (first-match 아님)
+        LLM 제목이 검색 결과에 정확히 존재하면 교정하지 않음
+        빈도 가중치: 같은 제목이 여러 검색 결과에 등장하면 우선
         
         Args:
             llm_title: LLM이 생성한 제목
@@ -8241,12 +8251,12 @@ class DecoderExpert:
         llm_title_normalized = llm_title.strip()
         llm_title_compact = re.sub(r"[^\w가-힣]", "", llm_title_normalized).lower()
         
-        # 🔥 Step 0: LLM 제목이 검색 결과에 정확히 존재하면 교정 불필요
+        # Step 0: LLM 제목이 검색 결과에 정확히 존재하면 교정 불필요
         for official in official_titles:
             if llm_title_normalized == official["title"].strip():
                 return llm_title_normalized
 
-        # 🔧 일반형 확장 보정:
+        # 일반형 확장 보정:
         # LLM이 검색 키워드/짧은 축약(예: "즉사기")만 반환한 경우,
         # 공식 플랫폼에서 더 긴 정식 제목(예: "즉사기 들고 무림에 떨어지다")으로 확장한다.
         # 하드코딩 없이, "짧은 제목이 긴 공식 제목의 선두/핵심 부분과 일치"할 때만 적용.
@@ -8290,17 +8300,17 @@ class DecoderExpert:
                 if best_score >= 0.82 and (best_score - second_score >= 0.08):
                     if best_title != llm_title_normalized:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ 짧은 제목 확장 교정: "
+                            f"[{_ts()}][{self.emoji}] [WARN] 짧은 제목 확장 교정: "
                             f"LLM='{llm_title_normalized}' → 공식='{best_title}' "
                             f"(score={best_score:.2f}, gap={best_score-second_score:.2f})",
                             file=sys.stderr,
                         )
                     return best_title
         
-        # 🔥 Step 1: 빈도 계산 — 같은 제목이 여러 검색 결과에 등장하면 신뢰도↑
+        # Step 1: 빈도 계산 — 같은 제목이 여러 검색 결과에 등장하면 신뢰도↑
         title_freq = Counter(o["title"].strip() for o in official_titles)
         
-        # 🔥 Step 2: best-match 방식 — 모든 후보를 평가하고 최고 점수 선택
+        # Step 2: best-match 방식 — 모든 후보를 평가하고 최고 점수 선택
         best_candidate = None
         best_score = 0.0
         
@@ -8326,11 +8336,11 @@ class DecoderExpert:
                 best_score = adjusted_score
                 best_candidate = official
         
-        # 🔥 Step 3: 임계값 0.80 이상일 때만 교정 (0.70→0.80 상향)
+        # Step 3: 임계값 0.80 이상일 때만 교정 (0.70→0.80 상향)
         if best_candidate and best_score >= 0.80:
             corrected = best_candidate["title"].strip()
             if corrected != llm_title_normalized:
-                print(f"[{_ts()}][{self.emoji}] ⚠️ 제목 교정: LLM='{llm_title}' → 공식='{corrected}' "
+                print(f"[{_ts()}][{self.emoji}] [WARN] 제목 교정: LLM='{llm_title}' → 공식='{corrected}' "
                       f"(score={best_score:.2f}, platform={best_candidate['platform']})", file=sys.stderr)
                 return corrected
         
@@ -8393,20 +8403,20 @@ class DecoderExpert:
             if best_interp and best_fit == "high":
                 promoted_title = best_interp["value"]
                 
-                # 🛡️ 자기참조 차단: 약칭 자체를 정식 제목으로 승격하는 것은 무의미
+                # 자기참조 차단: 약칭 자체를 정식 제목으로 승격하는 것은 무의미
                 # 예: original="즉사무림", value="즉사무림" → 약칭을 디코딩하지 못한 것
                 import re as _re_ap
                 _orig_norm = _re_ap.sub(r'[^\uac00-\ud7a3A-Za-z0-9]', '', str(term.get('original', ''))).lower()
                 _prom_norm = _re_ap.sub(r'[^\uac00-\ud7a3A-Za-z0-9]', '', promoted_title).lower()
                 if _orig_norm and _prom_norm and (_orig_norm == _prom_norm or _prom_norm in _orig_norm or _orig_norm in _prom_norm):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 자동 승격 차단 (자기참조): "
+                        f"[{_ts()}][{self.emoji}] 자동 승격 차단 (자기참조): "
                         f"'{term.get('original', '?')}' → '{promoted_title}' (약칭=값, 스킵)",
                         file=sys.stderr,
                     )
                     continue
                 
-                # 🛡️ 약칭 정합성 차단: 고적합 해석이라도 약칭 매칭이 낮으면 승격 금지
+                # 약칭 정합성 차단: 고적합 해석이라도 약칭 매칭이 낮으면 승격 금지
                 # ("즉사무림" → "즉사기 들고 게임 속으로" 같은 드리프트 방지)
                 _abbr_score = abbreviation_match_score(term.get("original", ""), promoted_title)
                 _orig_norm = _re_ap.sub(r'[^\uac00-\ud7a3A-Za-z0-9]', '', str(term.get('original', ''))).lower()
@@ -8425,10 +8435,10 @@ class DecoderExpert:
                     term=term,
                 )
 
-                # 🛡️ 도메인 충돌 차단: 약어의 세계관 신호와 승격 후보가 충돌하면 스킵
+                # 도메인 충돌 차단: 약어의 세계관 신호와 승격 후보가 충돌하면 스킵
                 if _has_domain_conflict_for_mapping(term.get("original", ""), promoted_title):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 자동 승격 차단 (도메인 충돌): "
+                        f"[{_ts()}][{self.emoji}] 자동 승격 차단 (도메인 충돌): "
                         f"'{term.get('original', '?')}' → '{promoted_title}'",
                         file=sys.stderr,
                     )
@@ -8436,7 +8446,7 @@ class DecoderExpert:
 
                 if _abbr_score < 0.35 and not _known_match_has_anchor:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 자동 승격 차단 (약칭 정합성 낮음): "
+                        f"[{_ts()}][{self.emoji}] 자동 승격 차단 (약칭 정합성 낮음): "
                         f"'{term.get('original', '?')}' → '{promoted_title}' "
                         f"(score={_abbr_score:.2f}, known_anchor={bool(_known_match_has_anchor)})",
                         file=sys.stderr,
@@ -8466,7 +8476,7 @@ class DecoderExpert:
                     }
                 
                 print(
-                    f"[{_ts()}][{self.emoji}] 🆙 다중해석 자동 승격: "
+                    f"[{_ts()}][{self.emoji}] 다중해석 자동 승격: "
                     f"'{term.get('original', '?')}' → '{promoted_title}' "
                     f"(fit=high → conf={promoted_conf})",
                     file=sys.stderr,
@@ -8481,7 +8491,7 @@ class DecoderExpert:
         ctx: Any,
     ) -> Dict[str, Any]:
         """
-        🔥 본문 증거 가드: Decoder가 title을 매칭했지만 본문/댓글에 
+        본문 증거 가드: Decoder가 title을 매칭했지만 본문/댓글에
         해당 작품의 구체적 증거가 전혀 없으면 confidence 하향.
         
         FP 핵심 패턴 대응:
@@ -8518,7 +8528,7 @@ class DecoderExpert:
         gk_characters = gk_entities.get("possible_characters", []) or []
         gk_authors = gk_entities.get("possible_authors", []) or []
 
-        # 🆕 제목 기준 앵커 토큰 추출 (드리프트 방지용)
+        # 제목 기준 앵커 토큰 추출 (드리프트 방지용)
         # - 게시글 제목에 실제로 등장하는 key_term 중 가장 긴 토큰을 우선 앵커로 사용
         # - "스포" 같은 접두 태그는 제외
         _gk_key_terms = gatekeeper_result.get("key_terms", []) or []
@@ -8553,7 +8563,16 @@ class DecoderExpert:
                     continue
                 if _part_norm in _post_title_norm:
                     _title_anchor_candidates.append(_part_norm)
-        _title_anchor_candidates = sorted(set(_title_anchor_candidates), key=len, reverse=True)
+        _anchor_person_norms = {
+            str(_name).lower().replace(" ", "")
+            for _name in list(gk_characters) + list(gk_authors)
+            if isinstance(_name, str) and len(_name.replace(" ", "")) >= 2
+        }
+        _title_anchor_candidates = self._order_title_anchor_candidates(
+            _title_anchor_candidates,
+            post_title_norm=_post_title_norm,
+            person_norms=_anchor_person_norms,
+        )
         _title_anchor_term = _title_anchor_candidates[0] if _title_anchor_candidates else ""
 
         def _pick_embedded_anchor_token(raw_term: str, candidate_title: str) -> str:
@@ -8599,7 +8618,7 @@ class DecoderExpert:
                     return True
             return False
         
-        # 🆕 범용 시간참조 가드: 게시글 제목에 "신작/최신작/전작" 등이 있는지 사전 감지
+        # 범용 시간참조 가드: 게시글 제목에 "신작/최신작/전작" 등이 있는지 사전 감지
         # is_author_name 여부와 무관하게, 시간참조 키워드가 게시글 제목에 있으면
         # 특정 작품이 어떤 것인지 시점에 따라 달라지므로 확정 불가
         _temporal_keywords_universal = [
@@ -8613,20 +8632,20 @@ class DecoderExpert:
         )
         
         changed = False
-        title_clean = ""  # 🔧 방어적 초기화: 모든 term이 continue할 경우 대비
+        title_clean = ""  # 방어적 초기화: 모든 term이 continue할 경우 대비
         for term in decoded_terms:
             best = term.get("best_match") or {}
             title = best.get("title")
             confidence = best.get("confidence", "none")
             
-            if not title or confidence in ("none", "low"):
+            if not title or confidence_is(confidence, "none", "low"):
                 continue
             
-            # 🔧 title_clean, original_term을 루프 상단에서 미리 계산
+            # title_clean, original_term을 루프 상단에서 미리 계산
             title_clean = title.replace(" ", "").lower()
             original_term = (term.get("original") or "").replace(" ", "").lower()
             
-            # 🆕 범용 시간참조 가드 (is_author_name 무관)
+            # 범용 시간참조 가드 (is_author_name 무관)
             # 게시글 제목에 시간참조 키워드가 있고, 매칭된 작품 제목이 본문+제목에 직접 없으면 차단
             # 예: "개돌 신작 초대남이..." → "개돌"이 작가인지 LLM이 모르더라도
             #     "신작"이 제목에 있고, 매칭된 "NTR게임의 함장이 되었다"가 본문에 없으면 차단
@@ -8661,7 +8680,7 @@ class DecoderExpert:
                     best["title"] = None
                     result["overall_confidence"] = "none"
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 범용 시간참조 가드: "
+                        f"[{_ts()}][{self.emoji}] 범용 시간참조 가드: "
                         f"'{term.get('original')}' → '{title}' 매칭 차단 "
                         f"(게시글 제목에 시간참조 키워드 + 매칭 작품이 본문/검색에서 미확인, "
                         f"{old_conf}→none)",
@@ -8670,10 +8689,10 @@ class DecoderExpert:
                     changed = True
                     continue
             
-            # 🆕 0) is_author_name=true인 term은 본문에 작가명(original)이 있으면 스킵
+            # 0) is_author_name=true인 term은 본문에 작가명(original)이 있으면 스킵
             # 핵심: "돌마늘"이 is_author_name=true이고 best_match.title="죽었다 깨어도 수선"일 때,
             # 본문에 "돌마늘"이 존재하면 그 자체가 작품 고유 증거 (작가=작품 식별)
-            # 🔥 예외: "작가명 + 시간적 지칭(신작/최신작 등)"만 있고 제목/약칭이 본문에 없으면 → 가드 통과
+            # 예외: "작가명 + 시간적 지칭(신작/최신작 등)"만 있고 제목/약칭이 본문에 없으면 → 가드 통과
             if term.get("is_author_name"):
                 _orig_lower = (term.get("original") or "").replace(" ", "").lower()
                 _author_name_lower = ((term.get("author_info") or {}).get("name") or "").replace(" ", "").lower()
@@ -8699,7 +8718,7 @@ class DecoderExpert:
                     if _has_temporal and not _title_in_text and not _abbrev_in_text:
                         # 시간적 지칭만 있고 제목/약칭 미등장 → 가드 통과 (스킵하지 않음)
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 적용: "
+                            f"[{_ts()}][{self.emoji}] 본문증거 가드 적용: "
                             f"'{term.get('original')}' → '{title}' "
                             f"(is_author_name=true, 시간적 지칭만 존재, 제목/약칭 본문 미등장)",
                             file=sys.stderr,
@@ -8707,7 +8726,7 @@ class DecoderExpert:
                         # 가드 통과 → confidence 하향 처리 (아래 로직으로 계속)
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                            f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                             f"'{term.get('original')}' → '{title}' (is_author_name=true, 본문에 작가명 존재)",
                             file=sys.stderr,
                         )
@@ -8720,7 +8739,7 @@ class DecoderExpert:
             if title_clean in full_text_lower:
                 continue
             
-            # 🆕 1-B) 게시글 제목 = 본문의 시작점 원칙
+            # 1-B) 게시글 제목 = 본문의 시작점 원칙
             # snippet_analyzer가 약칭 매핑을 확인하고, 그 약칭이 게시글 제목에 있으면
             # → 제목 자체가 작품 지칭이므로 본문증거 가드 스킵
             # 예: 제목 "즉사무림이유백 미래가 벌써 보이네" → snippet_analyzer가
@@ -8751,31 +8770,31 @@ class DecoderExpert:
                             break
             
             if _snippet_abbrev_in_title:
-                # 🛡️ 도메인 충돌(예: 무림↔게임)에서는 snippet 약칭 매핑 스킵을 허용하지 않음
+                # 도메인 충돌(예: 무림↔게임)에서는 snippet 약칭 매핑 스킵을 허용하지 않음
                 # 핵심: snippet_analyzer가 커뮤니티 잡음으로 잘못 만든 약칭 매핑이
                 # 본문증거 가드를 우회해 오매칭을 고착시키는 경로 차단.
                 _snippet_domain_conflict = _has_domain_conflict_for_mapping(original_term, title)
                 if _snippet_domain_conflict:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 본문증거 가드 스킵 거부 (도메인 충돌): "
+                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵 거부 (도메인 충돌): "
                         f"'{original_term}' → '{title}' "
                         f"(snippet 약칭 매핑 존재하나 domain_conflict=True)",
                         file=sys.stderr,
                     )
                 else:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵 (게시글 제목=본문 시작점): "
+                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵 (게시글 제목=본문 시작점): "
                         f"'{original_term}' → '{title}' "
                         f"(snippet_analyzer 약칭 매핑이 게시글 제목에 존재)",
                         file=sys.stderr,
                     )
                     continue
 
-            # 🆕 1-C) 캐릭터 term이 제목 기준 앵커와 충돌하는 작품으로 매핑되면 강등+차단
+            # 1-C) 캐릭터 term이 제목 기준 앵커와 충돌하는 작품으로 매핑되면 강등+차단
             # 핵심: "즉사무림" 토론인데 캐릭터 term이 다른 작품으로 흘러가는 드리프트 차단
             grounding_info = term.get("grounding") or {}
             is_character_term = grounding_info.get("anchor_type") == "character_mention"
-            # 🆕 BUG-C 방어: 작품 제목/약칭 term은 캐릭터 드리프트 대상이 아님
+            # BUG-C 방어: 작품 제목/약칭 term은 캐릭터 드리프트 대상이 아님
             # anchor_type=character_mention은 "이 term이 캐릭터 이름"이 아니라
             # "이 term은 캐릭터 언급에 의해 근거됨"을 의미할 수 있음
             # 예: "망겜성"은 작품 약칭이지만 "황건욱"(캐릭터) 언급으로 근거됨
@@ -8790,7 +8809,7 @@ class DecoderExpert:
                 }
                 if _primary_type in _work_interp_types:
                     is_character_term = False
-            if is_character_term and _title_anchor_term and confidence in ("high", "medium"):
+            if is_character_term and _title_anchor_term and confidence_is(confidence, "high", "medium"):
                 _raw_original_surface = str(term.get("original") or "")
                 _effective_title_anchor_term = ""
                 _snippet_hints_local = getattr(ctx, "snippet_hints", None) or {}
@@ -8820,7 +8839,7 @@ class DecoderExpert:
                     and _explicit_alias_signal
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 캐릭터 드리프트 가드 스킵: "
+                        f"[{_ts()}][{self.emoji}] 캐릭터 드리프트 가드 스킵: "
                         f"term='{original_term}', title='{title}' "
                         f"(anchor='{_effective_title_anchor_term}', explicit_alias_signal=True)",
                         file=sys.stderr,
@@ -8842,7 +8861,7 @@ class DecoderExpert:
                         if _cand_score < 0.30:
                             _cand["official_novel_title"] = None
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 캐릭터 드리프트 가드: "
+                        f"[{_ts()}][{self.emoji}] 캐릭터 드리프트 가드: "
                         f"term='{original_term}', title='{title}' "
                         f"(title_anchor='{_effective_title_anchor_term}', score={anchor_score:.2f}) "
                         f"→ confidence {old_conf}→none, title 제거",
@@ -8884,7 +8903,7 @@ class DecoderExpert:
                 if au and len(au) >= 2
             )
             
-            # 🆕 3-B) Decoder가 is_author_name=true로 식별한 다른 term의 작가명도 체크
+            # 3-B) Decoder가 is_author_name=true로 식별한 다른 term의 작가명도 체크
             # 핵심: "돌마늘"이 is_author_name=true이고 best_match.title="죽었다 깨어도 수선"이면,
             # "죽깨수" term의 본문증거 가드에서 "돌마늘"은 작품 고유 증거로 취급
             has_author_verified_by_decoder = False
@@ -8906,23 +8925,23 @@ class DecoderExpert:
                         has_author_verified_by_decoder = True
                         has_author_evidence = True  # 기존 플래그도 세팅
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔒 작가-작품 연결 검증: "
+                            f"[{_ts()}][{self.emoji}] 작가-작품 연결 검증: "
                             f"'{other_term.get('original')}' (작가) ∈ '{title}' "
                             f"(Decoder가 is_author_name으로 확인, 본문에 작가명 존재)",
                             file=sys.stderr,
                         )
                         break
             
-            # 🆕 작가가 Decoder에 의해 검증되었으면 본문증거 가드 스킵
+            # 작가가 Decoder에 의해 검증되었으면 본문증거 가드 스킵
             if has_author_verified_by_decoder:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                    f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                     f"'{original_term}' → '{title}' (본문 작가명이 해당 작품의 작가로 Decoder 검증됨)",
                     file=sys.stderr,
                 )
                 continue
             
-            # 🆕 4-A) snippet_hints에서 작가명이 확인되고, 그 작가명이 본문에 있으면 본문증거 가드 스킵
+            # 4-A) snippet_hints에서 작가명이 확인되고, 그 작가명이 본문에 있으면 본문증거 가드 스킵
             # 핵심: 검색에서 '돌마늘'=작가, '죽깨수'=작품이 확인되었고, 본문에 '돌마늘'이 있으면
             # 작가명 자체가 작품 고유 증거 (LLM decoded_terms에 의존하지 않음)
             if not has_author_evidence and ctx:
@@ -8940,7 +8959,7 @@ class DecoderExpert:
                                 if _ah_name in sr_combined and title_clean in sr_combined:
                                     has_author_evidence = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                                         f"'{_ah.get('name')}' (snippet_hints 작가) ∈ 본문, 작품='{title}'",
                                         file=sys.stderr,
                                     )
@@ -8960,7 +8979,7 @@ class DecoderExpert:
                                 if _ra_clean in sr_combined and title_clean in sr_combined:
                                     has_author_evidence = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                                         f"'{_ra}' (Gatekeeper 작가) ∈ 본문, 검색에서 작품 연결 확인",
                                         file=sys.stderr,
                                     )
@@ -8968,7 +8987,7 @@ class DecoderExpert:
                             if has_author_evidence:
                                 break
             
-            # 🆕 4-A-2) 본문 캐릭터 + 검색에서 해당 작품의 등장인물로 확인 → 강한 증거
+            # 4-A-2) 본문 캐릭터 + 검색에서 해당 작품의 등장인물로 확인 → 강한 증거
             # 핵심: "서무량"이 본문에 있고, 검색 결과에서 "즉사기 들고 무림에 떨어지다" + "서무량"이
             # 함께 나타나면, 캐릭터가 해당 작품에 속한다는 것이 검증됨
             has_character_verified_in_search = False
@@ -9013,7 +9032,7 @@ class DecoderExpert:
                         if any(alias in sr_text for alias in _title_aliases) and ch_clean in sr_text:
                             has_character_verified_in_search = True
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔒 캐릭터-작품 연결 검증: "
+                                f"[{_ts()}][{self.emoji}] 캐릭터-작품 연결 검증: "
                                 f"'{ch}' ∈ '{title}' (검색 결과에서 확인)",
                                 file=sys.stderr,
                             )
@@ -9021,7 +9040,7 @@ class DecoderExpert:
                     if has_character_verified_in_search:
                         break
             
-            # 🆕 캐릭터가 검색으로 검증되었으면 본문증거 가드 스킵
+            # 캐릭터가 검색으로 검증되었으면 본문증거 가드 스킵
             if has_character_verified_in_search:
                 # 회차형 토큰(예: 305호/12화)이 제목 앵커와 충돌하면
                 # 캐릭터 동반 검색 히트만으로 단일 작품 확정하지 않는다.
@@ -9031,7 +9050,7 @@ class DecoderExpert:
                         best["confidence"] = "low"
                     best["_title_anchor_conflict"] = True
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 회차형 약칭 충돌 가드: "
+                        f"[{_ts()}][{self.emoji}] 회차형 약칭 충돌 가드: "
                         f"'{original_term}' → '{title}' "
                         f"(title_anchor='{_title_anchor_term}', score={_anchor_score_for_term:.2f}) "
                         f"→ 캐릭터검증 단독 승격 차단",
@@ -9057,7 +9076,7 @@ class DecoderExpert:
                     has_character_verified_in_search = False
 
             if has_character_verified_in_search:
-                # 🔧 FIX: 캐릭터-작품 연결이 검증되었더라도, 약어↔제목 형태소가 불일치이면
+                # FIX: 캐릭터-작품 연결이 검증되었더라도, 약어↔제목 형태소가 불일치이면
                 # "경쟁 작품 오매칭" 위험이 있으므로 경고 플래그를 남김
                 # 예: "즉사무림 서무량" 검색 → n번째 결과에 "즉사기 들고 게임 속으로"와 함께 나옴
                 #     → 서무량이 이 작품의 캐릭터로 검증됨
@@ -9077,12 +9096,12 @@ class DecoderExpert:
                 
                 if _char_verify_abbr_score < 0.3 and not _char_verify_morph_ok:
                     print(
-                        f"[{_ts()}][{self.emoji}] ⚠️ 캐릭터-작품 연결은 검증됐지만 약어 불일치: "
+                        f"[{_ts()}][{self.emoji}] [WARN] 캐릭터-작품 연결은 검증됐지만 약어 불일치: "
                         f"'{original_term}' → '{title}' (abbr_score={_char_verify_abbr_score:.2f}, "
                         f"morpheme_ok={_char_verify_morph_ok}) → 경쟁 작품 오매칭 가능성 있음",
                         file=sys.stderr,
                     )
-                    # 🔥 abbr_score=0.0이면 형태소 연결이 전혀 없음 → confidence 강제 하향
+                    # abbr_score=0.0이면 형태소 연결이 전혀 없음 → confidence 강제 하향
                     if _char_verify_abbr_score < 0.1:
                         for _dt in decoded_terms:
                             _bm = _dt.get("best_match") or {}
@@ -9092,7 +9111,7 @@ class DecoderExpert:
                                     _bm["confidence"] = "low"
                                     _bm["_abbr_mismatch_downgrade"] = True
                                     print(
-                                        f"[{_ts()}][{self.emoji}] 🔒 약어 완전불일치 → confidence 강제하향: "
+                                        f"[{_ts()}][{self.emoji}] 약어 완전불일치 → confidence 강제하향: "
                                         f"'{original_term}' → '{title}' ({old_conf}→low)",
                                         file=sys.stderr,
                                     )
@@ -9116,18 +9135,18 @@ class DecoderExpert:
                         if not _existing:
                             ctx.verified_character_work_links.append(_link_entry)
                             print(
-                                f"[{_ts()}][{self.emoji}] 📌 ctx.verified_character_work_links 저장 (약한 매칭): "
+                                f"[{_ts()}][{self.emoji}] ctx.verified_character_work_links 저장 (약한 매칭): "
                                 f"'{original_term}' → '{title}'",
                                 file=sys.stderr,
                             )
                     # 가드 스킵하지 않고 계속 진행 → 나중에 본문증거 가드가 veto 가능
                 else:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                         f"'{original_term}' → '{title}' (본문 캐릭터가 작품 등장인물로 검색 검증됨)",
                         file=sys.stderr,
                     )
-                    # 🆕 ctx에 검증 사실 영구 저장 (다중호출 시 마지막 결과가 덮어써도 유지)
+                    # ctx에 검증 사실 영구 저장 (다중호출 시 마지막 결과가 덮어써도 유지)
                     if ctx:
                         if not hasattr(ctx, 'verified_character_work_links'):
                             ctx.verified_character_work_links = []
@@ -9144,7 +9163,7 @@ class DecoderExpert:
                         if not _existing:
                             ctx.verified_character_work_links.append(_link_entry)
                             print(
-                                f"[{_ts()}][{self.emoji}] 📌 ctx.verified_character_work_links 저장: "
+                                f"[{_ts()}][{self.emoji}] ctx.verified_character_work_links 저장: "
                                 f"'{original_term}' → '{title}'",
                                 file=sys.stderr,
                             )
@@ -9167,7 +9186,7 @@ class DecoderExpert:
             if _embedded_stable_alias:
                 _effective_guard_term = _embedded_stable_alias.replace(" ", "").lower()
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧩 내장 약칭 복원: "
+                    f"[{_ts()}][{self.emoji}] 내장 약칭 복원: "
                     f"'{original_term}' → '{_effective_guard_term}' (title='{title}')",
                     file=sys.stderr,
                 )
@@ -9182,10 +9201,8 @@ class DecoderExpert:
                 candidate_alias_relation(ctx, title, alias, rows=search_results) is not None
                 for alias in _alias_terms_for_guard
             )
-            # The LLM may return the whole reaction sentence as `original`.
-            # Read an embedded alias only from the original post surface and
-            # a single source row that explicitly owns this exact work title.
-            # This preserves a decoded candidate, never grants publication.
+            # 모델이 감상 문장 전체를 original로 반환할 수 있다. 게시글 원문과 해당 작품명을
+            # 명시한 단일 출처 행에서만 문장 속 약칭을 읽는다. 해독 후보로만 남기며 공개를 허용하지 않는다.
             if not has_explicit_alias_evidence and best.get("is_grounded") is not False:
                 from urllib.parse import unquote, urlsplit
                 _post_title = str((getattr(ctx, "post_data", None) or {}).get("title") or "")
@@ -9228,12 +9245,12 @@ class DecoderExpert:
                         break
             
             if has_explicit_alias_evidence:
-                # 🛡️ 명시적 약칭 문구가 있어도 도메인 충돌이면 신뢰하지 않는다.
+                # 명시적 약칭 문구가 있어도 도메인 충돌이면 신뢰하지 않는다.
                 # (커뮤니티 글의 오염된 "약칭" 설명이 다른 작품으로 드리프트시키는 사례 방지)
                 _alias_domain_conflict = _has_domain_conflict_for_mapping(original_term, title)
                 if _alias_domain_conflict or (_is_episode_like_term and _anchor_conflict_for_term):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🚫 명시적 약칭 스킵 거부: "
+                        f"[{_ts()}][{self.emoji}] 명시적 약칭 스킵 거부: "
                         f"'{original_term}' → '{title}' "
                         f"(domain_conflict={_alias_domain_conflict}, "
                         f"episode_anchor_conflict={_is_episode_like_term and _anchor_conflict_for_term})",
@@ -9241,7 +9258,7 @@ class DecoderExpert:
                     )
                 else:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵: "
+                        f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵: "
                         f"'{original_term}' → '{title}' (검색 결과에 명시적 약칭 증거 있음)",
                         file=sys.stderr,
                     )
@@ -9272,7 +9289,7 @@ class DecoderExpert:
                     best["title"] = None
                     result["overall_confidence"] = "none"
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (장르→작품 차단): "
+                        f"[{_ts()}][{self.emoji}] 본문증거 가드 (장르→작품 차단): "
                         f"'{original_term}' → '{title}' 매칭 차단 "
                         f"(장르 키워드 + 본문에 작품 증거 없음, {old_conf}→none)",
                         file=sys.stderr,
@@ -9280,7 +9297,7 @@ class DecoderExpert:
                     changed = True
                 elif body_len < 50:
                     # 매우 짧은 본문 + 증거 없음 → 높은 FP 가능성
-                    # 🆕 예외: 제목 약어 매칭 score ≥ 0.85이면 medium 유지
+                    # 예외: 제목 약어 매칭 score ≥ 0.85이면 medium 유지
                     # ("즉사무림"→0.90, "빌환"→0.95 등 명확한 축약어는 보호)
                     abbr_score = max(
                         abbreviation_match_score(original_term, title),
@@ -9289,10 +9306,10 @@ class DecoderExpert:
                     if abbr_score >= 0.85:
                         # 약어 매칭이 강력하면 짧은 본문이어도 medium 유지
                         old_conf = confidence
-                        if old_conf == "high":
+                        if confidence_is(old_conf, "high"):
                             best["confidence"] = "medium"
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (짧은 본문+강한 약어): "
+                                f"[{_ts()}][{self.emoji}] 본문증거 가드 (짧은 본문+강한 약어): "
                                 f"'{original_term}' → '{title}' confidence 하향 "
                                 f"(본문 {body_len}자, abbr_score={abbr_score:.2f}, {old_conf}→medium)",
                                 file=sys.stderr,
@@ -9300,13 +9317,13 @@ class DecoderExpert:
                             changed = True
                         # medium 이하는 유지
                     elif abbr_score < 0.01:
-                        # 🆕 P1 강화: abbr_score≈0 + 짧은 본문 + 증거 없음 → title=None (모르면 모른다)
+                        # P1 강화: abbr_score≈0 + 짧은 본문 + 증거 없음 → title=None (모르면 모른다)
                         old_conf = confidence
                         best["confidence"] = "none"
                         best["title"] = None
                         result["overall_confidence"] = "none"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (모르면 모른다): "
+                            f"[{_ts()}][{self.emoji}] 본문증거 가드 (모르면 모른다): "
                             f"'{original_term}' → '{title}' 매칭 차단 "
                             f"(본문 {body_len}자, abbr_score={abbr_score:.2f}≈0, "
                             f"guard_term='{guard_term}', 증거 전무, {old_conf}→none)",
@@ -9317,14 +9334,14 @@ class DecoderExpert:
                         old_conf = confidence
                         best["confidence"] = "low"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (짧은 본문): "
+                            f"[{_ts()}][{self.emoji}] 본문증거 가드 (짧은 본문): "
                             f"'{original_term}' → '{title}' confidence 하향 "
                             f"(본문 {body_len}자 + 작품 증거 없음, {old_conf}→low)",
                             file=sys.stderr,
                         )
                         changed = True
                 else:
-                    # 🆕 P1 강화: 일반 본문 (≥50자) + 증거 없음
+                    # P1 강화: 일반 본문 (≥50자) + 증거 없음
                     abbr_score_gen = max(
                         abbreviation_match_score(original_term, title),
                         abbreviation_match_score(guard_term, title) if guard_term and guard_term != original_term else 0.0,
@@ -9336,18 +9353,18 @@ class DecoderExpert:
                         best["title"] = None
                         result["overall_confidence"] = "none"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (모르면 모른다/일반): "
+                            f"[{_ts()}][{self.emoji}] 본문증거 가드 (모르면 모른다/일반): "
                             f"'{original_term}' → '{title}' 매칭 차단 "
                             f"(abbr_score={abbr_score_gen:.2f}≈0 + 작품 증거 전무, {old_conf}→none)",
                             file=sys.stderr,
                         )
                         changed = True
-                    elif confidence in ("high",):
+                    elif confidence_is(confidence, "high"):
                         # High confidence인데 본문 증거 없음 → Medium으로 하향
                         # 예외: 약어 매칭이 강력하면(score≥0.85) 하향 안함
                         if abbr_score_gen >= 0.85:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🔒 본문증거 가드 스킵 (강한 약어): "
+                                f"[{_ts()}][{self.emoji}] 본문증거 가드 스킵 (강한 약어): "
                                 f"'{original_term}' → '{title}' "
                                 f"(abbr_score={abbr_score_gen:.2f}≥0.85 → high 유지)",
                                 file=sys.stderr,
@@ -9356,13 +9373,23 @@ class DecoderExpert:
                         else:
                             best["confidence"] = "medium"
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 가드 (증거 미약): "
+                                f"[{_ts()}][{self.emoji}] 본문증거 가드 (증거 미약): "
                                 f"'{original_term}' → '{title}' confidence 하향 "
                                 f"(본문에 작품 고유 정보 없음, abbr_score={abbr_score_gen:.2f}, high→medium)",
                                 file=sys.stderr,
                             )
                             changed = True
         
+        if ctx is not None:
+            # 작가 검증(3-B)·제목 약칭(1-B) 같은 앞 분기가 term을 먼저 통과시키면 루프 안의
+            # 4-A-2 인물 검증이 실행되지 않아, 같은 검색 근거가 있어도 실행마다 기록이 빠졌다.
+            self._record_accepted_term_character_work_links(
+                decoded_terms,
+                ctx,
+                gk_characters=gk_characters,
+                full_text_lower=full_text_lower,
+            )
+
         if changed:
             # overall_confidence도 재계산
             all_confs = [
@@ -9371,11 +9398,151 @@ class DecoderExpert:
                 if t.get("best_match", {}).get("title")
             ]
             if all_confs:
-                conf_rank = {"high": 3, "medium": 2, "low": 1, "none": 0}
-                max_conf = max(all_confs, key=lambda c: conf_rank.get(c, 0))
+                max_conf = max(all_confs, key=lambda c: confidence_rank(c, numeric=False))
                 result["overall_confidence"] = max_conf
         
         return result
+
+    @staticmethod
+    def _order_title_anchor_candidates(
+        candidates: List[str],
+        *,
+        post_title_norm: str,
+        person_norms: set,
+    ) -> List[str]:
+        """게시글 제목에서 고른 앵커 후보를 결정적인 순서로 정렬한다.
+
+        같은 길이 후보를 set 순서에 맡기면 문자열 해시 시드에 따라 실행마다 앵커가 바뀐다.
+        앵커는 작품 지칭이어야 하므로 Gatekeeper가 인물·작가로 본 이름은 뒤로 미루고,
+        같은 조건에서는 게시글 제목에 먼저 나온 토큰을 고른다.
+        """
+        return sorted(
+            set(candidates),
+            key=lambda token: (
+                token in person_norms,
+                -len(token),
+                post_title_norm.find(token),
+                token,
+            ),
+        )
+
+    _CHARACTER_LINK_GENERIC_NAMES = frozenset({
+        "주인공", "남주", "여주", "남주인공", "여주인공", "주연", "조연", "히로인",
+        "캐릭터", "등장인물", "인물", "빌런", "악역", "악당", "흑막", "보스", "작가", "독자",
+    })
+
+    def _record_accepted_term_character_work_links(
+        self,
+        decoded_terms: List[Dict[str, Any]],
+        ctx: Any,
+        *,
+        gk_characters: List[Any],
+        full_text_lower: str,
+    ) -> None:
+        """본문증거 가드를 어느 분기로 통과했든 본문 인물-작품 검색 검증을 같은 규칙으로 남긴다.
+
+        4-A-2와 같은 사실(본문 인물이 그 작품을 다루는 검색 행에 함께 나옴)만 기록한다.
+        검색 행 제목이 작품명을 직접 담아야 하고, 약칭 불일치·회차형 토큰·일반 역할어는
+        기록하지 않으며, term의 confidence와 title은 바꾸지 않는다.
+        """
+        if not isinstance(decoded_terms, list) or not decoded_terms:
+            return
+        characters: List[tuple] = []
+        for raw in gk_characters or []:
+            if not isinstance(raw, str):
+                continue
+            ch_clean = raw.lower().replace(" ", "")
+            if len(ch_clean) < 2 or ch_clean not in full_text_lower:
+                continue
+            if ch_clean in self._CHARACTER_LINK_GENERIC_NAMES:
+                continue
+            characters.append((raw.strip(), ch_clean))
+        if not characters:
+            return
+        rows = [
+            row for row in _non_diagnostic_search_results(getattr(ctx, "search_results", None) or [])
+            if isinstance(row, dict)
+        ]
+        if not rows:
+            return
+        post_data = getattr(ctx, "post_data", None) or {}
+        post_url = str(post_data.get("url") or "").strip().lower()
+        post_id = str(getattr(ctx, "post_id", "") or post_data.get("post_id") or "").strip()
+        links = getattr(ctx, "verified_character_work_links", None)
+        if not isinstance(links, list):
+            links = []
+
+        for term in decoded_terms:
+            if not isinstance(term, dict) or term.get("is_author_name"):
+                continue
+            best = term.get("best_match") or {}
+            title = str(best.get("title") or "").strip()
+            if not title or confidence_is(best.get("confidence", "none"), "none", "low"):
+                continue
+            title_clean = title.replace(" ", "").lower()
+            original_term = str(term.get("original") or "").replace(" ", "").lower()
+            if not original_term or original_term not in full_text_lower:
+                continue
+            # '망겜힐은'처럼 조사가 붙은 표면은 별칭으로 저장하면 일반어로 판정돼 강한 연결이 되지
+            # 않고, 같은 제목의 조사 없는 term도 아래 중복 검사로 건너뛴다. 조사를 뗀 형태로 저장한다.
+            alias_base = _strip_korean_particles(original_term)
+            if alias_base != original_term and len(alias_base) >= 2:
+                original_term = alias_base
+            if _re.fullmatch(r"\d{1,4}(?:화|호|회|회차)", original_term):
+                continue
+            if any(
+                isinstance(link, dict)
+                and str(link.get("title") or "").replace(" ", "").lower() == title_clean
+                for link in links
+            ):
+                continue
+            morphemes = [
+                str(m).replace(" ", "")
+                for m in (term.get("morphemes") or [])
+                if str(m or "").strip()
+            ]
+            morph_ok = len(morphemes) < 2 or all(m in title.replace(" ", "") for m in morphemes)
+            if abbreviation_match_score(original_term, title) < 0.3 and not morph_ok:
+                continue
+
+            verified_character = ""
+            for character, ch_clean in characters:
+                if ch_clean == original_term or ch_clean in title_clean:
+                    continue
+                for row in rows:
+                    row_url = str(row.get("url") or "").strip().lower()
+                    if row_url and (
+                        row_url == post_url
+                        or (post_id and "dcinside" in row_url and f"no={post_id}" in row_url)
+                    ):
+                        continue
+                    row_title = str(row.get("title") or row.get("page_title") or "")
+                    if title_clean not in row_title.lower().replace(" ", ""):
+                        continue
+                    row_text = " ".join(
+                        str(row.get(key) or "") for key in ("title", "content", "snippet")
+                    ).lower().replace(" ", "")
+                    if ch_clean in row_text:
+                        verified_character = character
+                        break
+                if verified_character:
+                    break
+            if not verified_character:
+                continue
+
+            links.append({
+                "abbreviation": original_term,
+                "title": title,
+                "source": "decoder",
+                "verified_character": verified_character,
+                "verification": "accepted_term_work_row_character",
+            })
+            ctx.verified_character_work_links = links
+            print(
+                f"[{_ts()}][{self.emoji}] ctx.verified_character_work_links 저장 (통과 분기 보강): "
+                f"'{original_term}' → '{title}' (본문 인물 '{verified_character}'이 작품 검색 행에 함께 나옴)",
+                file=sys.stderr,
+            )
 
     def _guard_weak_thematic_title_inference(
         self,
@@ -9421,8 +9588,8 @@ class DecoderExpert:
             if not orig_norm or not title_norm:
                 return False
 
-            # Registry pair alone is only recall provenance. Explicit support
-            # must come from snippet/search/post evidence below.
+            # 등록된 약칭과 제목의 연결은 후보를 찾은 경위만 설명한다.
+            # 아래의 검색 요약, 검색 결과, 게시글에서 직접 근거를 확인한다.
 
             for _ah in (snippet_hints.get("abbreviation_hints") or []):
                 if not isinstance(_ah, dict):
@@ -9581,10 +9748,10 @@ class DecoderExpert:
                     )
                     if _overall_title_norm == title_norm:
                         result["overall_best_match"] = {"title": None, "confidence": "none"}
-                if result.get("overall_confidence") in ("high", "medium"):
+                if confidence_is(result.get("overall_confidence"), "high", "medium"):
                     result["overall_confidence"] = "low"
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ 약한 테마 추론 차단: "
+                    f"[{_ts()}][{self.emoji}] 약한 테마 추론 차단: "
                     f"'{original}' → '{title}' "
                     f"(score={abbr_score:.2f}, anchor={anchor_type}, conf={old_conf}→none)",
                     file=sys.stderr,

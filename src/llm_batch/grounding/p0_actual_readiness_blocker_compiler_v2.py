@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import inspect
 import json
-from typing import Any, Mapping
+from typing import Any
 
 from . import p0_actual_readiness_blocker_compiler as compiler_v1
 from . import p0_windows_owner_policy_v4_transition_fixed_store as transition

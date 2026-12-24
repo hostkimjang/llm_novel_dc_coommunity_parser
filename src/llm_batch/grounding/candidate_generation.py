@@ -248,10 +248,8 @@ def _source_key(
     role = str(value.get("preservation_role") or "").strip().casefold()
     title_key = _title_key(title)
     if schema_version == TITLE_CANDIDATE_GENERATION_VERSION:
-        # `_build_title_candidates` has already merged rows by normalized title
-        # before ranking.  Keep the frozen contract on that exact count basis:
-        # alternate URLs/roles for the same normalized title are observations,
-        # not additional ranked-title events.
+        # _build_title_candidates가 순위를 매기기 전에 정규화한 제목별로 행을 합쳤다.
+        # 이 기준대로 같은 제목의 다른 URL이나 역할은 관측값으로만 남기고 순위 집계에 더하지 않는다.
         return (title_key, "", "")
     return (title_key, _canonical_url(url), role)
 
@@ -1289,8 +1287,7 @@ def build_candidate_producer_receipt(
         error_status = "EMPTY_RESULT"
     else:
         error_status = "NONE"
-    # Completion must be asserted by the producer. Absence of an error is not
-    # evidence that the upstream engine enumerated the bounded operation.
+    # 생산자가 범위 내 작업을 모두 확인했다고 명시해야 한다. 오류가 없다는 사실만으로는 부족하다.
     enumeration_finished = bool(meta_map.get("enumeration_finished", False))
     incomplete = bool(
         not enumeration_finished
@@ -1331,8 +1328,7 @@ def build_candidate_producer_receipt(
     ]
     if from_cache:
         reasons.append("cache_replay")
-        # v1 does not yet bind a replay to the originating receipt/hash.
-        # Keep every cache replay UNKNOWN until that provenance exists.
+        # v1에서는 재생 결과를 원래 증빙이나 해시와 연결하지 않는다. 출처를 확인할 때까지 캐시 재생은 UNKNOWN으로 둔다.
         reasons.append("cache_origin_proof_missing")
     if degraded:
         reasons.append("producer_degraded")
@@ -1691,9 +1687,8 @@ def build_candidate_generation_proof(
         raise ValueError(
             "candidate generation proof requires canonical search+fetch producers"
         )
-    # A required producer with an empty plan is not evidence that the producer
-    # participated. Treat it as missing so a search-only plan plus an empty
-    # fetch placeholder cannot manufacture COMPLETE.
+    # 필수 생산자의 계획이 비었으면 참여하지 않은 것으로 본다.
+    # 검색 계획에 빈 조회 항목을 더한 경우 COMPLETE가 되지 않도록 한다.
     observed = tuple(
         sorted(
             {

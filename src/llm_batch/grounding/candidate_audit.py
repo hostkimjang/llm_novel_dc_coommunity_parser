@@ -170,12 +170,9 @@ TITLE_TOKEN_STOPWORDS = {
     "plus",
     "플러스",
 }
-# Genre/descriptor surfaces that frequently double as a real work title (e.g. a
-# novelpia work literally named "ts인방물"). A post that merely contains such a
-# surface is almost always using it as a GENRE word, not a specific-work
-# reference, so these must not be promoted via a weak post-surface anchor
-# (full_title_surface / rare-token / bracket). A harder anchor (OCR explicit
-# title, in-body work URL, or a confirmed alias mapping) may still recover them.
+# 노벨피아의 ‘ts인방물’처럼 장르나 특징을 나타내는 표현이 실제 작품명일 때도 있다.
+# 글에서 이런 표현은 대개 장르를 뜻하므로 제목 전체 일치, 희귀 토큰, 괄호처럼 약한 단서만으로는 채택하지 않는다.
+# OCR에 명시된 제목, 본문의 작품 URL, 검증된 약칭 관계가 있으면 다시 후보로 삼을 수 있다.
 GENRE_DESCRIPTOR_SURFACES = {
     "인방물", "ts물", "ts인방물", "ts인방", "역하렘물", "하렘물", "회귀물", "빙의물",
     "환생물", "백합물", "bl물", "헌터물", "아카데미물", "던전물", "게임판타지",
@@ -924,8 +921,8 @@ def _canonical_munpia_detail_url(value: str) -> str:
             return ""
         if "entry_seq" in query and not re.fullmatch(r"-?[0-9]+", query["entry_seq"]):
             return ""
-        # The navigation parameters are not proof of a fetched work page.
-        # Keep the existing legacy-to-mobile candidate normalization.
+        # 탐색용 매개변수만으로 작품 페이지를 읽었다고 판단하지 않는다.
+        # 이전 형식의 후보를 모바일 형식으로 바꾸는 기존 규칙을 유지한다.
         return f"https://m.munpia.com/novel/detail/{work_id}"
 
     if any(key != "ref" and not key.startswith("utm_") for key, _ in pairs):
@@ -970,7 +967,7 @@ def _official_detail_url(value: Any) -> str:
             candidate = _canonical_munpia_detail_url(value.rstrip(".,;!)]}"))
         if candidate and munpia_start is None:
             munpia_url, munpia_start = candidate, token.start()
-    # An invalid Munpia token must not borrow an embedded redirect URL.
+    # 잘못된 문피아 토큰에 포함된 리디렉션 URL을 대신 쓰지 않는다.
     match = next((item for item in OFFICIAL_DETAIL_URL_RE.finditer(text)
                   if not any(start <= item.start() < end for start, end in munpia_spans)), None)
     if munpia_url and (match is None or munpia_start < match.start()):
@@ -4865,11 +4862,10 @@ def build_candidate_audit_fields(
     existing_ledger = nested_dict(identity.get("candidate_ledger"))
     promotion_decision = _promotion_gate_decision(identity)
     authoritative_v2 = has_authoritative_publish_contract(identity)
-    # v2 candidate audit is observational.  Rebuilding the ledger with the
-    # broad collector would append URL-less title/entity/image observations
-    # after the serializer froze its typed (title, URL) inventory.  Preserve
-    # the authoritative ledger byte-for-byte apart from explicit lint/status
-    # mirrors added below; legacy rows still receive the broad audit ledger.
+    # v2 후보 감사에서는 직렬화 시점에 확정한 제목과 URL 목록을 관찰만 한다.
+    # 일반 수집기로 다시 만들면 URL 없는 제목, 개체, 이미지 관측값까지 추가된다.
+    # 아래에서 명시적으로 복사하는 검사 결과와 상태 외에는 원장 바이트를 그대로 둔다.
+    # 이전 형식의 행에만 일반 감사 원장을 적용한다.
     ledger = (
         dict(existing_ledger)
         if authoritative_v2
@@ -4877,10 +4873,8 @@ def build_candidate_audit_fields(
     )
     shadow_lint: List[str] = []
     if authoritative_v2:
-        # CandidateSet/NIL is observational only.  Keep it inside the existing
-        # candidate ledger so Pydantic root output and the v2 publish
-        # fingerprint remain unchanged, and never feed it back into selection
-        # or public-title mutation.
+        # CandidateSet/NIL은 관측용으로 기존 후보 원장 안에만 저장한다.
+        # Pydantic 최상위 출력과 v2 공개 지문을 유지하고 후보 선택이나 공개 제목 변경에 사용하지 않는다.
         from .candidate_set_shadow import (
             selective_shadow_from_identity,
             unavailable_shadow_payload,
@@ -4905,9 +4899,8 @@ def build_candidate_audit_fields(
             gate_evidence = existing_ledger.get("promotion_gate_evidence")
         if isinstance(gate_evidence, list):
             ledger["promotion_gate_evidence"] = gate_evidence
-        # Candidate-audit enrichment is observational.  It must preserve the
-        # complete authoritative v2 mirror rather than rebuilding a partial
-        # ledger that silently drops trace/fingerprint/version bindings.
+        # 후보 감사 정보를 보강할 때는 v2 원장 사본 전체를 유지한다.
+        # 일부만 다시 만들면 호출 이력, 지문, 버전의 연결 정보가 누락된다.
         for field in (
             "publish_contract_trace",
             "publish_ledger",
@@ -5009,15 +5002,13 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
       slang_present, slang_store_in_db, slang_pollution_suspect,
       slang_suspect_reasons, slang_axis_route, deterministic_slang_verdict.
     """
-    # Imported lazily so candidate_audit stays importable even if slang_db's
-    # optional deps are unavailable in a given context.
+    # slang_db의 선택 의존성이 없어도 candidate_audit를 불러올 수 있도록 필요한 시점에 가져온다.
     from llm_batch.slang.slang_db import (  # noqa: WPS433 (intentional local import)
         _example_has_polluted_alias_seed_signal,
         _is_exact_title_alias,
         _is_generic_term,
         _is_unresolvable_memory_query_context,
         _normalize_term,
-        _normalize_title,
     )
 
     ident = identity if isinstance(identity, dict) else {}
@@ -5031,16 +5022,14 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
     store_in_db = slang.get("store_in_slang_db") is True
     title = official_title(ident)
 
-    # The probe term mirrors what the pipeline would store: prefer the canonical
-    # alias surface, then detected term, then decoded term.
+    # 파이프라인의 저장 순서대로 표준 약칭, 감지한 용어, 해독한 용어 중 먼저 나오는 값을 쓴다.
     probe_term = canonical_alias or detected_term or decoded_term
 
-    # slang_present: a slang/alias surface is exposed (store candidacy OR a
-    # non-generic decoded alias term present).
+    # 저장 후보이거나 일반 표현이 아닌 해독 약칭이 있으면 slang_present로 표시한다.
     decoded_alias_present = bool(probe_term) and not _is_generic_term(probe_term)
     slang_present = bool(store_in_db or decoded_alias_present)
 
-    # Build the example dict slang_db expects from identity.
+    # 작품 식별 정보로 slang_db에서 사용할 예시 딕셔너리를 만든다.
     example = {
         "consistency_flags": _safe_list(ident.get("consistency_flags")),
         "title_resolution_state": ident.get("title_resolution_state"),
@@ -5062,11 +5051,9 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
     polluted_seed_signal = _example_has_polluted_alias_seed_signal(example)
     exact_title_alias = bool(probe_term) and _is_exact_title_alias(probe_term, title)
 
-    # one-alias-many-works: the same canonical alias is mapped to more than one
-    # *distinct* candidate work title within this row. Near-duplicate phrasings of
-    # the same work (e.g. "...무림에 떨어지다" vs "...무림 속에 떨어지다") must collapse,
-    # so dedupe with the module's fuzzy _titles_match plus a high compact-string
-    # similarity ratio rather than exact normalized equality.
+    # 한 행에서 같은 표준 약칭이 서로 다른 여러 작품에 연결됐는지 확인한다.
+    # ‘무림에 떨어지다’와 ‘무림 속에 떨어지다’처럼 표현만 조금 다른 제목은 하나로 센다.
+    # _titles_match와 공백을 제거한 문자열의 높은 유사도를 함께 사용해 중복을 걸러낸다.
     alias_norm = _normalize_term(probe_term)
     distinct_titles: List[str] = []
     if alias_norm:
@@ -5079,18 +5066,15 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
             distinct_titles.append(cand)
     one_alias_many_works = bool(store_in_db and alias_norm and len(distinct_titles) > 1)
 
-    # The alias-seed pollution helpers (_example_has_polluted_alias_seed_signal /
-    # _is_unresolvable_memory_query_context) are designed to score a seed *example*
-    # (an alias->title mapping). On rows with no slang/alias surface they merely
-    # echo general title-resolution state (e.g. nonwork/context_only), which is NOT
-    # an alias-pollution signal and would needlessly route work-less rows to the
-    # axis-D LLM. So those two signals only count when a real alias surface exists
-    # (store candidacy or a non-generic decoded alias term). This keeps the route
-    # scoped to rows that actually need axis-D judging.
+    # _example_has_polluted_alias_seed_signal과 _is_unresolvable_memory_query_context는
+    # 약칭과 제목을 연결한 예시를 평가한다. 약칭이 없는 행에서는 nonwork, context_only 등
+    # 일반적인 제목 판정 상태만 반영하므로 약칭 오염을 판단할 수 없다.
+    # 작품이 없는 행을 불필요하게 D축 모델로 보내지 않도록 저장 후보나 일반 표현이 아닌
+    # 해독 약칭이 있을 때만 두 신호를 반영한다.
     alias_surface_present = bool(store_in_db or decoded_alias_present)
 
     reasons: List[str] = []
-    # §2.3 ANY conditions for pollution suspect.
+    # 2.3절의 조건 중 하나라도 충족하면 오염을 의심한다.
     if store_in_db and not decode_verified:
         reasons.append("store_without_decode_verified")
     if store_in_db and not title:
@@ -5106,10 +5090,10 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
     if one_alias_many_works:
         reasons.append("one_alias_many_works")
     if not store_in_db and decoded_alias_present and _is_generic_term(probe_term):
-        # Defensive: generic term should not be considered a real alias surface.
+        # 일반 용어는 실제 약칭으로 취급하지 않는다.
         reasons.append("generic_term")
 
-    # De-duplicate while preserving order.
+    # 순서를 유지하며 중복을 제거한다.
     suspect_reasons = list(dict.fromkeys(reasons))
     slang_pollution_suspect = bool(suspect_reasons)
 
@@ -5120,7 +5104,7 @@ def slang_audit(identity: Dict[str, Any]) -> Dict[str, Any]:
     elif slang_pollution_suspect:
         deterministic_slang_verdict = "pollution_risk"
     else:
-        # store_in_db == true with no suspect signals -> deterministic ok start point.
+        # store_in_db가 참이고 의심 신호가 없으면 초기 판정을 ok로 정한다.
         deterministic_slang_verdict = "ok"
 
     return {

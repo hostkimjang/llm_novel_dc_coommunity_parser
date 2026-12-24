@@ -62,7 +62,7 @@ FIXED_MEMBER_CONTRACT = (
         for role, path, media_type in packet_contract.CHILD_FILES
     ),
 )
-if len(FIXED_MEMBER_CONTRACT) != 14:  # manifest 1 + packet child 13
+if len(FIXED_MEMBER_CONTRACT) != 14:  # 명세 1개와 패킷 하위 항목 13개
     raise RuntimeError("P0 packet v1 fixed member contract must contain 14 members")
 
 

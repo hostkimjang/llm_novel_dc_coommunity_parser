@@ -775,7 +775,7 @@ def build_key_pin_inventory_and_actor_roster_bytes(
                 "reviewer pin raw must be bytes"
             )
         actor_inputs.append(("HUMAN_REVIEWER", reviewer_id, group, pin_raw, signature_math.HUMAN_REVIEW_RESULT))
-        # Checked against the pin after exact parsing below.
+        # 아래에서 정확히 파싱한 뒤 고정값과 대조한다.
         actor_inputs[-1] = (*actor_inputs[-1], commitment)  # type: ignore[assignment]
 
     actors: list[dict[str, Any]] = []
@@ -1353,11 +1353,9 @@ def build_reviewer_facing_task_inventory_bytes(
             "response_schema_raw_sha256": raw_sha256(response_schema_raw),
             "response_schema_artifact_sha256": response["artifact_sha256"],
         })
-    # The public inventory order must not preserve the private input-major triads.
-    # Sorting by a caller-presented opaque identifier gives an exact, deterministic
-    # order without exposing input_sequence or assignment_slot.  This proves only
-    # structural non-projection; identifier unpredictability and dispatch isolation
-    # remain explicitly unverified.
+    # 공개 목록에는 비공개 입력별 세 항목의 묶음 순서가 드러나지 않아야 한다.
+    # 호출자가 제공한 불투명 식별자로 정렬해 input_sequence나 assignment_slot을 노출하지 않고 순서를 고정한다.
+    # 이 검사는 구조만 다룬다. 식별자의 예측 가능성이나 배정 격리는 검증하지 않는다.
     projected.sort(key=lambda row: row["opaque_task_id"])
     rows = [
         _with_self_hash(

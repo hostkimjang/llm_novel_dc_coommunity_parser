@@ -727,8 +727,7 @@ class _Watcher:
                     gap = True
                 else:
                     events = _parse_extended_events(self.buffer.raw[: returned.value])
-                    # The one pending request completed at the first batch.  It
-                    # proves a change but cannot prove continuity afterwards.
+                    # 대기 중이던 요청 하나가 첫 묶음에서 완료됐다. 변경은 확인할 수 있지만 이후의 연속성까지 보장할 수 없다.
                     gap = True
             else:
                 if ok or ctypes.get_last_error() != _ERROR_OPERATION_ABORTED:
@@ -1013,14 +1012,11 @@ def _receipt(raw: _RuntimeRawEvidence, bounded: bool, operation_exception: BaseE
         "current_thread_restricted_token_write_open_denial_verified": (
             current_thread_write_deny
         ),
-        # A thread impersonation token and bounded open probes are not a
-        # process/job-wide write-deny policy.  Keep the stronger name false.
+        # 스레드 가장 토큰과 제한된 열기 검사로는 프로세스나 작업 전체의 쓰기 차단을 입증할 수 없어 해당 값은 거짓으로 둔다.
         "os_write_deny_verified": False,
-        # Bounded current-thread observation is not a process/job-wide
-        # noninterference proof.  Keep the unqualified authority claim false.
+        # 현재 스레드에서 제한적으로 관측한 결과만으로는 프로세스나 작업 전체의 비간섭을 입증할 수 없어 해당 값은 거짓으로 둔다.
         "runtime_noninterference_verified": False,
-        # This module accepts an arbitrary callback.  A higher layer must bind
-        # parser provenance before it can truthfully name the callback parser.
+        # 이 모듈은 임의의 콜백을 받는다. 상위 계층에서 파서 출처를 확인해야 이 콜백을 파서로 명시할 수 있다.
         "parser_runtime_execution_verified": False,
         "qpc_monotonic_timeline_verified": bool(raw.qpc_frequency and _timeline_ok(raw.timeline)),
         "owner_authority_verified": False,
@@ -1170,8 +1166,7 @@ def _execute_windows_runtime_evidence_state(
         raise P0WindowsRuntimeEvidenceError("impersonate_operation must be boolean")
     roots = _normalise_roots(protected_roots)
     if expected_identities is not None:
-        # Validate every caller-presented pin before the callback can run.  The
-        # pins can constrain an observation but can never create authority.
+        # 콜백 실행 전에 호출자가 지정한 고정값을 모두 검사한다. 이 값은 관측 범위만 제한하며 권한을 부여하지 않는다.
         for category, _root in roots:
             _expected_for(expected_identities, category, None)
     if not _IS_WINDOWS:
@@ -1187,9 +1182,8 @@ def _execute_windows_runtime_evidence_state(
     watchers: dict[str, _Watcher] = {}
     parent_watchers: dict[str, _Watcher] = {}
 
-    # Parent namespace requests are armed first.  They conservatively fail the
-    # category on any parent entry change, including rename-aside, replacement,
-    # deletion, or restore of the protected root name.
+    # 상위 디렉터리 감시를 먼저 시작한다. 보호된 루트의 이름 변경, 교체, 삭제, 복구를 포함해
+    # 상위 항목에 변화가 있으면 해당 범주의 검증을 실패로 처리한다.
     for category, root in roots:
         parent = os.path.dirname(root.rstrip("\\/"))
         watcher = _Watcher(api, parent, watch_subtree=False)
@@ -1201,8 +1195,7 @@ def _execute_windows_runtime_evidence_state(
             )
         parent_watchers[category] = watcher
 
-    # Every root watcher is pending before any PRE identity, USN, or inventory
-    # snapshot is taken.
+    # 모든 루트의 감시 요청을 대기 상태로 만든 뒤 사전 식별 정보, USN, 목록을 기록한다.
     for category, root in roots:
         watcher = _Watcher(api, root)
         try:
@@ -1276,8 +1269,7 @@ def _execute_windows_runtime_evidence_state(
                 impersonating = False
             else:
                 first_error = ctypes.get_last_error()
-                # Documented fallback for clearing the current thread token.
-                # Failure remains diagnostic and therefore closes the gate.
+                # 현재 스레드 토큰을 해제하는 문서상의 대체 방법이다. 실패하면 진단 기록을 남기고 차단한다.
                 if api.SetThreadToken(None, None):
                     impersonating = False
                     diagnostics.append(f"RevertToSelf:{first_error};SetThreadToken:fallback")
@@ -1300,9 +1292,8 @@ def _execute_windows_runtime_evidence_state(
         post_usns[category] = _query_usn(api, root)
         post_inventories[category] = _inventory(root)
 
-    # Keep every directory request pending through every POST snapshot.  Only
-    # after the complete category set is captured may cancellation establish
-    # the no-completion/no-gap outcome.
+    # 모든 사후 기록을 수집할 때까지 디렉터리 감시 요청을 유지한다.
+    # 전체 범주를 기록한 뒤에만 요청을 취소해 완료된 요청이나 감시 공백이 없었는지 판정한다.
     watch_outcomes: dict[str, _WatchOutcome] = {}
     parent_watch_outcomes: dict[str, _WatchOutcome] = {}
     for category, _root in roots:

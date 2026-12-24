@@ -1951,6 +1951,260 @@ class PromotionGateContractTest(unittest.TestCase):
         )
         self.assertEqual(getattr(ctx, "_last_promotion_gate_decision"), decision)
 
+    def test_authored_reading_alias_resolves_relation_hold_with_two_independent_sources(self):
+        pipeline = AgenticPipeline(llm=DummyLLM(), mcp=DummyMCP(), max_iterations=1)
+        title = "회귀자의 메모장"
+        official_url = (
+            "https://page.kakao.com/home/%ED%9A%8C%EA%B7%80%EC%9E%90%EC%9D%98-"
+            "%EB%A9%94%EB%AA%A8%EC%9E%A5/62328259"
+        )
+        community_url = "https://arca.live/b/breaking/98231657"
+        for case in (
+            "archived relation hold", "co-mention", "query only", "other headline", "no reading",
+            "ocr only", "different edition", "different official url", "community is original",
+            "relation reject", "incompatible work scope",
+            "refresh same inputs", "refresh without source", "refresh new reject", "refresh new primary",
+            "refresh evaluation error",
+            "refresh wrong display", "refresh changed pair", "refresh unresolved scope",
+        ):
+            with self.subTest(case=case):
+                ctx = ConversationContext(
+                    post_id=10564672,
+                    post_data={
+                        "title": "개장빙들 댓글대문에 몰입안대 ㅡㅡ",
+                        "url": community_url if case == "community is original" else (
+                            "https://gall.dcinside.com/mgallery/board/view/?id=genrenovel&no=10564672"
+                        ),
+                        "content_blocks": [
+                            {"type": "image", "text": "회모장 장점적어달랫는대 보는중"},
+                            {"type": "text", "text": "회모장 장점적어달랫는대 재네가 저러케 달아서"},
+                            {"type": "text", "text": "지굼초반부 보는중인대 게속 루즈하게느껴지잔아.."},
+                        ],
+                    },
+                    comments=[],
+                    expert_outputs={ExpertType.DISCOURSE.value: {"discourse_analysis": {
+                        "primary_domain": "novel_literature", "intent": "express_opinion",
+                        "target_kind": "unknown", "is_association_not_discussion": False,
+                        "domain_evidence": ["회모장", "초반부", "루즈하게"],
+                    }}},
+                )
+                if case == "no reading":
+                    ctx.post_data["content_blocks"].pop()
+                if case == "ocr only":
+                    ctx.post_data["content_blocks"] = ctx.post_data["content_blocks"][:1]
+                community = {
+                    "url": community_url,
+                    "title": f"{title} 2 - 종합 속보",
+                    "content": "회모장의 히로인은 주인공과 악연으로 시작해.",
+                    "query": "회모장 웹소설",
+                }
+                if case == "co-mention":
+                    community["content"] = "다른 작품의 주인공은 회모장의 히로인과 비슷하다."
+                if case == "query only":
+                    community["content"] = "작품을 읽었다."
+                if case == "other headline":
+                    community["title"] = "회귀자의 비망록 2 - 종합 속보"
+                official = {
+                    "title": f"{title} - 웹소설 | 카카오페이지",
+                    "url": official_url,
+                }
+                if case == "different edition":
+                    official["title"] = f"{title} [단행본] - 웹소설 | 카카오페이지"
+                if case == "different official url":
+                    official["url"] = "https://page.kakao.com/content/123456"
+                ctx.search_results = [community, official]
+                state = GroundingState(
+                    post_id=10564672, candidate_title=title, candidate_url=official_url,
+                    source="title_led_alias_public_title", official_title_exists=True,
+                    row_discusses_work_as_work=True, title_resolution_state="resolved",
+                    work_resolution="resolved", discussion_type="review",
+                    scope=ScopeState(
+                        scope_kind="current_work", confidence="high",
+                        direct_bridge_sources=["title_led_consumption_bridge", "alias_surface"],
+                        competing_candidates=["별도 작품"] if case == "incompatible work scope" else [],
+                    ),
+                )
+                evidence = [EvidenceRecord(
+                    kind="alias_bridge", strength="strong", supports_publish=True,
+                    source_path_or_snippet="회모장", reason_code="alias_bridge", candidate_title=title,
+                )]
+                verification = {
+                    "is_relevant": True, "is_novel_discussion": True,
+                    "relation_judgment": {
+                        "relation_type": "work_specific_nickname", "discussion_target": "specific_work",
+                        "promotion_decision": "reject" if case == "relation reject" else "hold",
+                    },
+                }
+                if case.startswith("refresh "):
+                    primary = DetectedTitle(
+                        official_title=title, heretic_url=official_url, confidence="High",
+                        alias_or_mention="회모장", source_tier="official_detail", reference_role="primary",
+                    )
+                    final = {
+                        "work_resolution": "resolved", "title_resolution_state": "resolved",
+                        "primary_work": primary,
+                    }
+                    current_candidates = [primary]
+                    initial = pipeline._record_public_title_gate_decision(
+                        ctx, state, [*evidence, EvidenceRecord(
+                            kind="official_detail_url", strength="strong", supports_publish=False,
+                            reason_code="official_detail_url", candidate_title=title,
+                            candidate_url=official_url, title_url_match=True,
+                        )], final_decision=final, verification_result=verification,
+                        title_candidates=current_candidates,
+                    )
+                    self.assertEqual("publish", initial["status"])
+                    self.assertIsNone(initial["official_url"])
+                    self.assertIn("authored_reading_alias_corroboration", initial["reason_codes"])
+                    current_url = official_url
+                    scope_fields = {
+                        "is_novel_related": True, "is_resolved_work_discussion": True,
+                        "title_resolution_allowed": True, "title_resolution_state": "resolved",
+                    }
+                    if case == "refresh without source":
+                        ctx.search_results.remove(community)
+                    elif case == "refresh new reject":
+                        verification["relation_judgment"]["promotion_decision"] = "reject"
+                    elif case == "refresh new primary":
+                        current_candidates.append(DetectedTitle(
+                            official_title="다른 주된 작품", heretic_url="https://novelpia.com/novel/10000",
+                            reference_role="primary",
+                        ))
+                    elif case == "refresh wrong display":
+                        ctx.fetched_page_info = [self._fetched_novel_detail(official_url, "다른 작품")]
+                    elif case == "refresh changed pair":
+                        current_url = "https://page.kakao.com/content/123456"
+                    elif case == "refresh unresolved scope":
+                        scope_fields["is_resolved_work_discussion"] = False
+                    refresh_args = dict(
+                        candidate_url=current_url, final_decision=final,
+                        verification_result=verification, title_candidates=current_candidates,
+                        resolution_scope_fields=scope_fields,
+                    )
+                    if case == "refresh evaluation error":
+                        with (
+                            patch.object(pipeline, "_record_public_title_gate_decision", side_effect=ValueError),
+                            self.assertRaises(ValueError),
+                        ):
+                            pipeline._refresh_resolved_public_title_gate_if_needed(ctx, title, **refresh_args)
+                        self.assertIsNone(ctx._last_publish_contract)
+                        self.assertIsNone(ctx._last_promotion_gate_decision)
+                        continue
+                    refreshed = pipeline._refresh_resolved_public_title_gate_if_needed(ctx, title, **refresh_args)
+                    if case == "refresh same inputs":
+                        self.assertEqual("publish", refreshed["status"])
+                        self.assertIn("authored_reading_alias_corroboration", refreshed["reason_codes"])
+                        projected = {}
+                        apply_publish_contract(projected, ctx._last_publish_contract)
+                        self.assertEqual(title, projected["novel_identity"]["official_title"])
+                        self.assertIsNone(projected["novel_identity"]["heretic_url"])
+                    else:
+                        self.assertFalse(refreshed.get("publish_allowed"))
+                        active = getattr(ctx, "_last_publish_contract", None)
+                        self.assertTrue(active is None or not active.decision.publish_allowed)
+                    continue
+                semantic = pipeline._derive_semantic_publication_state(
+                    ctx, state, evidence, verification_result=verification,
+                )
+                if case == "archived relation hold":
+                    self.assertEqual("sufficient", semantic.evidence_status)
+                    self.assertEqual("authored_reading_alias_corroboration", evidence[-1].kind)
+                    self.assertEqual(community_url, evidence[-1].source_path_or_snippet)
+                    self.assertFalse(evidence[-1].candidate_url)
+                    self.assertIsNone(evidence[-1].title_url_match)
+                else:
+                    self.assertEqual("insufficient", semantic.evidence_status)
+                    self.assertEqual(1, len(evidence))
+
+    def test_frozen_owner_platform_change_preserves_title_only_publication(self):
+        title = "후회 안 하는 프로듀서"
+        old_url = "https://series.naver.com/novel/detail.series?productNo=6137878"
+        synopsis = "전생에서 못 이룬 아이돌 프로듀서의 꿈 이번에는 내 손으로 만들고 만다."
+        for case, expected in (
+            ("same title and author", "publish"),
+            ("missing byline but identical complete synopsis", "publish"),
+            ("missing byline and different synopsis", "candidate_only"),
+            ("missing byline and clipped synopsis", "candidate_only"),
+            ("missing byline and generic synopsis", "candidate_only"),
+            ("missing byline but fetched author conflicts", "candidate_only"),
+            ("missing byline but fetched edition conflicts", "candidate_only"),
+            ("different author", "candidate_only"),
+            ("different edition evidence", "candidate_only"),
+            ("explicit multiple works", "candidate_only"),
+            ("unbound prior owner", "candidate_only"),
+            ("alias absent from source", "candidate_only"),
+        ):
+            with self.subTest(case=case):
+                home = case.startswith("missing byline")
+                new_url = "https://page.kakao.com/home/소설/67857288" if home else "https://page.kakao.com/content/67857288"
+                seller_synopsis = synopsis.replace("꿈 이번", "꿈이번")
+                if case == "missing byline and different synopsis":
+                    seller_synopsis = seller_synopsis.replace("아이돌", "배우")
+                if case == "missing byline and clipped synopsis":
+                    seller_synopsis = seller_synopsis.split("이번에는", 1)[0] + "…"
+                primary_synopsis = synopsis
+                if case == "missing byline and generic synopsis":
+                    primary_synopsis = seller_synopsis = "회귀한다."
+                pipeline = AgenticPipeline(llm=DummyLLM(), mcp=DummyMCP(), max_iterations=1)
+                ctx = ConversationContext(post_id=1, post_data={
+                    "title": "후회프듀 리카 엔딩으로 완결하면 좋겠다" if case != "alias absent from source" else "리카 엔딩 좋겠다",
+                }, comments=[])
+                ctx.search_results = [
+                    {
+                        "url": old_url,
+                        "title": f"{title} [단행본]" if case == "different edition evidence" else f"{title} [독점]",
+                        "content": f"1276화 완결, #NOVEL, 줄거리: {primary_synopsis}, 작가: 하나호.[본문]",
+                    },
+                    {
+                        "url": new_url,
+                        "title": f"{title} - 웹소설 - 카카오페이지",
+                        "content": seller_synopsis if home else (
+                            f"{title}. {'다른작가' if case == 'different author' else '하나호'} · 웹소설. {seller_synopsis} 회차 목록."
+                        ),
+                    },
+                ]
+                ctx.fetched_page_info = [{"url": new_url, "structured_info": {"content_status": "unavailable"}}]
+                if case.endswith("conflicts"):
+                    ctx.fetched_page_info.append(self._fetched_novel_detail(
+                        old_url, f"{title} [단행본]" if "edition" in case else title,
+                        author="다른작가" if "author" in case else "하나호",
+                    ))
+                prior = DetectedTitle(official_title=title, heretic_url=old_url, reference_role="primary")
+                selected = DetectedTitle(official_title=title, heretic_url=new_url, reference_role="primary")
+                final = {
+                    "topicality": "core_relevant", "work_resolution": "resolved",
+                    "title_resolution_state": "resolved", "primary_work": prior,
+                }
+                if case == "explicit multiple works":
+                    final["primary_works"] = [prior, selected]
+                pipeline._remember_frozen_primary_owner_handoff(
+                    ctx, extended_identity=final,
+                    previous_primary=prior.model_copy() if case == "unbound prior owner" else prior,
+                    frozen_primary=selected, official_title=title, is_relevant=True,
+                )
+                state = GroundingState(
+                    post_id=ctx.post_id,
+                    candidate_title=title, candidate_url=new_url, source="title_led_alias_public_title",
+                    official_title_exists=True, row_discusses_work_as_work=True,
+                    work_resolution="resolved", title_resolution_state="resolved", discussion_type="character_talk",
+                    scope=ScopeState(scope_kind="current_work", confidence="high", direct_bridge_sources=["title_led_consumption_bridge"]),
+                )
+                decision = pipeline._record_public_title_gate_decision(
+                    ctx, state, [EvidenceRecord(
+                        kind="alias_bridge", strength="strong", source_path_or_snippet="후회프듀",
+                        supports_publish=True, reason_code="alias_bridge", candidate_title=title,
+                    )], final_decision=final, verification_result={"relation_judgment": {"promotion_decision": "allow"}},
+                    title_candidates=[selected],
+                )
+
+                self.assertEqual(expected, decision["status"])
+                self.assertEqual(title if expected == "publish" else None, decision["official_title"])
+                self.assertIsNone(decision["official_url"])
+                self.assertEqual(old_url, prior.heretic_url)
+                self.assertEqual(new_url, selected.heretic_url)
+                if expected != "publish":
+                    self.assertIn("multiple_primary_works", decision["reason_codes"])
+
     def test_title_led_alias_public_title_blocks_competing_verified_body_work(self):
         pipeline = AgenticPipeline(llm=DummyLLM(), mcp=DummyMCP(), max_iterations=1)
         title = "아카데미 생존 갤러리"

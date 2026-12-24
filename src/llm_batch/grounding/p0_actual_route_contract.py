@@ -586,18 +586,16 @@ def _validate_label_blind_selection_seal_version(
             by_input: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for item in by_profile[profile]:
                 by_input[item["registry_record_id"]].append(item)
-            # One source input is one sampling/credit unit even when the parser
-            # emits 1:N claims.  Pick that input's deterministic representative
-            # before ranking inputs, otherwise one prolific source can occupy
-            # the whole profile quota and hide missing sources.
+            # 파서가 여러 주장을 내더라도 원본 입력 하나를 표본과 집계의 단위로 삼는다.
+            # 먼저 입력별 대표 항목을 일관된 기준으로 고른 뒤 순위를 매겨야 한 출처가 전체 할당량을 차지해
+            # 다른 출처의 누락을 가리는 일을 막을 수 있다.
             representatives = [
                 min(rows, key=lambda item: item["selection_rank_sha256"])
                 for rows in by_input.values()
             ]
         else:
-            # Archived v1 validation only.  Route completion never uses this
-            # branch, but preserving it avoids silently redefining stored v1
-            # seals after the source-credit inflation fix.
+            # 보관된 v1 검증에만 사용한다. 경로 완료 판정에서는 이 분기를 쓰지 않는다.
+            # 출처 중복 집계 수정 전의 v1 확정값을 같은 기준으로 해석하기 위해 남겨 둔다.
             representatives = list(by_profile[profile])
         ranked = sorted(
             representatives,

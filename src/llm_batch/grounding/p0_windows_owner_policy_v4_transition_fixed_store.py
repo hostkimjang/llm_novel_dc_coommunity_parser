@@ -537,7 +537,7 @@ def _observe_held(
         if not hmac.compare_digest(raws["v3:policy_signature_file"], raws["v4:predecessor_policy_v3_signature"]):
             raise P0WindowsOwnerPolicyV4TransitionFixedStoreError("live/embedded V3 signature mismatch")
 
-        # Every validation and cross-check runs while all handles remain live.
+        # 모든 핸들을 유지한 상태에서 검증과 교차 확인을 마친다.
         v4_raws = {
             role: raws[f"v4:{role}"] for role in v4_parent.RAW_ROLES
         }

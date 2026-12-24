@@ -705,10 +705,8 @@ def _cache_anchor_path(api: _Win32) -> _CacheAnchorSelection:
                 str(anchor),
             )
         except BaseException:
-            # MSIX-packaged desktop processes may virtualize LocalAppData.  All
-            # lexical ancestors and the leaf itself were already opened with
-            # OPEN_REPARSE_POINT and held, so record—but do not hide—the OS
-            # redirection before selecting its stable DOS target.
+            # MSIX 데스크톱 앱에서는 LocalAppData가 가상화될 수 있다. 모든 상위 경로와 마지막 항목을
+            # OPEN_REPARSE_POINT로 열어 유지한 상태에서 운영체제의 리디렉션을 기록하고 고정된 DOS 경로를 선택한다.
             redirection = True
         resolved = anchor.resolve(strict=True)
         return _CacheAnchorSelection(
@@ -1321,8 +1319,7 @@ def _pin_launch(api: _Win32) -> _PinnedLaunch:
                 path,
                 list_directory=os.path.normcase(str(path)) in inventory_path_keys,
             )
-            # Track ownership immediately so a later chain-validation failure
-            # cannot leak the newly opened directory handle.
+            # 이후 경로 검증이 실패해도 새 디렉터리 핸들이 누락되지 않도록 여는 즉시 소유권을 기록한다.
             guards.append(guard)
             existing_guard_keys.add(os.path.normcase(str(path)))
             parent_key = os.path.normcase(str(path.parent))

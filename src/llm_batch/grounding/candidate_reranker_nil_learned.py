@@ -70,7 +70,7 @@ FEATURE_CONTRACT = _contract()
 
 
 def _config(config):
-    # The established finite, strict epoch/rate/L2 policy is reused unchanged.
+    # 학습 횟수, 학습률, L2에 기존의 유한값과 범위 검사 기준을 그대로 적용한다.
     return pairwise._config(config)
 
 
@@ -95,7 +95,7 @@ def _feature_vector(view):
 
 
 def _candidate_scores(base_model, view, *, semantic_input=None, evidence_payloads=None):
-    # Directly use the established scorer, then restore the frozen input order.
+    # 기존 평가기로 점수를 계산한 뒤 확정된 입력 순서로 되돌린다.
     scored = pairwise.score_view(base_model, view, semantic_input=semantic_input, evidence_payloads=evidence_payloads)
     table = {row["candidate_id"]: row["score"] for row in scored}
     ids = [c["candidate_id"] for c in view["candidates"]]
@@ -162,8 +162,8 @@ def validate_model(model):
     _require(type(binding["optimization_steps"]) is int and
              binding["optimization_steps"] == count * model["config"]["epochs"] <= MAX_OPTIMIZATION_STEPS,
              "OPTIMIZATION_BUDGET_INVALID")
-    # Identical TRAIN captures and declared data are required, not merely a name
-    # for the split. The base remains byte-identical throughout NIL fitting.
+    # 분할 이름뿐 아니라 TRAIN 기록과 선언한 데이터가 같아야 한다.
+    # NIL 학습 내내 기본 모델의 바이트를 그대로 유지한다.
     for field in ("split_manifest_sha256", "split_validation_sha256", "train_examples_sha256",
                   "train_rows_sha256", "source_payloads_sha256", "evidence_payloads_sha256",
                   "label_grade_counts", "train_example_count", "preselection_authority", "exposure_completeness"):

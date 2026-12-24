@@ -793,9 +793,8 @@ def _bridge(raw: bytes, selected: Sequence[Mapping[str, Any]]) -> list[dict[str,
 
 def _derive_subjects(raws: Mapping[str, bytes]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     _lineage(raws)
-    # This parent performs bounded structural/raw-lineage replay plus both
-    # deterministic selection/partition algorithms. It does not claim full
-    # upstream census eligibility/frame semantic parity.
+    # 상위 모듈은 범위 내 구조와 원본 이력을 재검사하고 두 선택·분할 알고리즘을 다시 실행한다.
+    # 상위 단계 전체 모집단의 적격성이나 표본 틀의 의미가 같은지까지 보장하지 않는다.
     source_scope = _obj(raws["source_scope"], "source scope")
     source_plan = _obj(raws["source_plan"], "source plan")
     source_frame_value = _obj(raws["source_frame"], "source frame")
@@ -1006,8 +1005,8 @@ def _derive_subjects(raws: Mapping[str, bytes]) -> tuple[list[dict[str, Any]], d
     bridge_by_id = {row["candidate_id"]: row for row in bridge_rows}
     a_census_by_id = {row["candidate_id"]: row for row in a_census}
     subjects: list[dict[str, Any]] = []
-    # Every A census row, including surplus/excluded rows, must replay a real
-    # source-selected/bridge context. Multiple surface opportunities per source are allowed.
+    # 초과분과 제외분을 포함한 A 모집단의 모든 행에서 실제 출처 선택이나 연결 맥락을 재현해야 한다.
+    # 하나의 출처에서 여러 표면 표현을 허용한다.
     for candidate in a_census:
         source = source_by_id.get(candidate.get("upstream_frame_candidate_id"))
         bridge = bridge_by_id.get(candidate.get("upstream_frame_candidate_id"))

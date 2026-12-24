@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 from .alias_learning import eligible_alias_confidence, normalize_alias_learning_evidence
+from .confidence import confidence_rank
 
 
 BATCH_CONTEXT_LEARNING_ENVELOPE_SCHEMA = "batch_context_learning_envelope_v1"
@@ -220,7 +221,7 @@ class BatchContextMemory:
         parts = [f"{key}={int(counts.get(key) or 0)}" for key in ordered_keys if int(counts.get(key) or 0)]
         other = sorted(k for k in counts if k not in ordered_keys)
         parts.extend(f"{key}={int(counts.get(key) or 0)}" for key in other)
-        msg = f"[{_ts()}] 🧠 BatchMem seed preload summary: total={total}"
+        msg = f"[{_ts()}] BatchMem seed preload summary: total={total}"
         if parts:
             msg += f" ({', '.join(parts)})"
         if previews:
@@ -362,7 +363,7 @@ class BatchContextMemory:
                 )
                 if log_events:
                     print(
-                        f"[{_ts()}] 🧠 BatchMem: 비소설 IP 약칭 seed 보류 '{abbrev}' → '{title}'",
+                        f"[{_ts()}] BatchMem: 비소설 IP 약칭 seed 보류 '{abbrev}' → '{title}'",
                         file=sys.stderr,
                     )
                 else:
@@ -388,7 +389,7 @@ class BatchContextMemory:
                 }
                 if log_events:
                     print(
-                        f"[{_ts()}] 🧠 BatchMem: 약칭 즉시등록 '{abbrev}' → '{title}' (conf={confidence})",
+                        f"[{_ts()}] BatchMem: 약칭 즉시등록 '{abbrev}' → '{title}' (conf={confidence})",
                         file=sys.stderr,
                     )
                 else:
@@ -398,7 +399,7 @@ class BatchContextMemory:
             if generic_inline_alias:
                 if log_events:
                     print(
-                        f"[{_ts()}] 🧠 BatchMem: 일반명사형 약칭 즉시등록 보류 '{abbrev}' → '{title}' "
+                        f"[{_ts()}] BatchMem: 일반명사형 약칭 즉시등록 보류 '{abbrev}' → '{title}' "
                         f"(conf={confidence})",
                         file=sys.stderr,
                     )
@@ -440,7 +441,7 @@ class BatchContextMemory:
                         )
                         if log_events:
                             print(
-                                f"[{_ts()}] 🧠 BatchMem: 약칭 승격 보류 '{abbrev}' → "
+                                f"[{_ts()}] BatchMem: 약칭 승격 보류 '{abbrev}' → "
                                 f"'{pending['title']}' (count={pending['count']}, reason={blocked_reason})",
                                 file=sys.stderr,
                             )
@@ -462,7 +463,7 @@ class BatchContextMemory:
                     }
                     if log_events:
                         print(
-                            f"[{_ts()}] 🧠 BatchMem: 약칭 승격 '{abbrev}' → '{entry['title']}' "
+                            f"[{_ts()}] BatchMem: 약칭 승격 '{abbrev}' → '{entry['title']}' "
                             f"(count={entry['count']})",
                             file=sys.stderr,
                         )
@@ -500,7 +501,7 @@ class BatchContextMemory:
                 )
             if self.seed_log_mode == "full":
                 print(
-                    f"[{_ts()}] 🧠 BatchMem: 저근거 slang seed 즉시등록 보류 '{abbrev}' → '{title}' "
+                    f"[{_ts()}] BatchMem: 저근거 slang seed 즉시등록 보류 '{abbrev}' → '{title}' "
                     f"(count={seed_count}, sources={sorted(roles)})",
                     file=sys.stderr,
                 )
@@ -887,9 +888,8 @@ class BatchContextMemory:
         if not official_title:
             return
 
-        conf_rank = {"max": 4, "high": 3, "medium": 2, "mid": 2, "low": 1}.get(
-            str(confidence_str).strip().lower(), 1
-        )
+        # 알 수 없는 값은 예전처럼 1로 본다. 아래에서는 2 이상일 때만 쓴다.
+        conf_rank = confidence_rank(confidence_str, default=1, numeric=False)
         slang_insight = identity.get("slang_insight") or {}
         # 공개 작품의 신뢰도나 slang_insight의 단어만으로 별칭을 생성하지 않는다.
         # store_in_slang_db는 다른 저장소 정책이며 이 메모리의 일괄 차단 스위치가 아니다.

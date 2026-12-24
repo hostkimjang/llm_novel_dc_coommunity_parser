@@ -626,11 +626,10 @@ def _has_observed_work_identity(item: _Observation) -> bool:
                   "secondary_reference", "future_watch_target"}
     if item.reference_role in work_roles and item.source_tier:
         return True
-    # A detail-backed candidate need not already be the selected work.
+    # 상세 페이지로 뒷받침한 후보가 이미 선택된 작품일 필요는 없다.
     if item.reference_role == "candidate" and item.canonical_url and item.source_tier == "official_detail":
         return True
-    # Preserve the canonical member of an explicit alias pair, separately
-    # from its unlinked surface; 갤러리 may be part of a genuine work title.
+    # ‘갤러리’가 실제 작품명에 포함될 수 있다. 명시된 약칭 쌍의 정식 제목은 연결되지 않은 원문 표현과 구분해 보존한다.
     return bool(
         item.preservation_role in {"title_candidate", "ranked_title_candidate"}
         and any(_title_key(alias) != item.title_key for alias in item.aliases)

@@ -85,7 +85,7 @@ def canonical_sha256(value) -> str:
 
 
 def _copy_json(value, limit=MAX_DATA_BYTES):
-    # Check shape before serialization, including cycles and non-JSON objects.
+    # 직렬화 전에 순환 참조와 JSON으로 표현할 수 없는 객체까지 검사한다.
     nodes, chars, active = 0, 0, set()
 
     def walk(item, depth):
@@ -177,7 +177,7 @@ def _strict_capture(raw, *, maximum=MAX_MODEL_BYTES):
 
 
 def _view(value, *, allow_empty=False):
-    # Local import avoids a cycle when the existing adapter loads this backend.
+    # 기존 어댑터가 이 백엔드를 불러올 때 순환 참조가 생기지 않도록 여기서 가져온다.
     from .candidate_reranker_shadow import _validate_view
     view = _validate_view(value)
     _require(view["generation_status"] == "COMPLETE", "GENERATION_NOT_COMPLETE")
@@ -316,8 +316,8 @@ def _bind_example(example, row, payloads, evidence, *, feature_schema=FEATURE_SC
     expected_fragments = [{"raw_path": span["raw_path"], "text": span["text"]} for span in row["source_spans"]]
     _require([{key: fragment[key] for key in ("raw_path", "text")} for fragment in fragments] == expected_fragments,
              "QUERY_SOURCE_MISMATCH")
-    # The view validator binds role character spans to fragments; those fragments
-    # are now bound to validated source UTF-8 byte spans, without offset coercion.
+    # 검증기가 역할별 문자 구간을 조각에 연결했다. 각 조각을 검증한 원문의 UTF-8 바이트 구간과 연결한다.
+    # 위치 값의 타입은 강제로 변환하지 않는다.
     namespace = view["candidate_namespace"]
     exposures = row["exposures"]
     key = "corpus_candidate_id" if namespace == "CORPUS_CANDIDATE" else "candidate_id"
@@ -413,7 +413,7 @@ def train_model(split_manifest, *, source_payloads, evidence_payloads, examples,
         if assignment["truth_kind"] == "CANDIDATE":
             _require(len(positives) == 1 and mapping[positives[0]]["candidate_id"] == assignment["truth_label"], "TRAIN_POSITIVE_TRUTH_CONFLICT")
         count = 0
-        # Sort only to make aggregation deterministic; identities are not features.
+        # 집계 순서만 일정하게 유지한다. 식별자는 특성으로 쓰지 않는다.
         for positive in sorted(positives):
             for negative in sorted(negatives):
                 pairs.append(tuple(a - b for a, b in zip(vectors[positive], vectors[negative])))

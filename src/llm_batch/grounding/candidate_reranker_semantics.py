@@ -137,7 +137,7 @@ def _aliases(original, evidence, payloads):
     if evidence is None:
         _require(payloads in (None, {}), "SEMANTIC_ALIAS_EVIDENCE_MISSING")
         return {}, None
-    # Fixed local validator only; no dynamic module/backend/callback execution.
+    # 지정된 로컬 검증기만 사용하며 모듈, 백엔드, 콜백을 동적으로 실행하지 않는다.
     from .candidate_reranker_alias_evidence import observe_alias_evidence
     validated = observe_alias_evidence(original, alias_evidence=evidence, evidence_payloads=payloads)
     _require(validated["status"] != "LIMIT_EXCEEDED", "SEMANTIC_ALIAS_EVIDENCE_LIMIT")
@@ -456,8 +456,7 @@ def observe_preselection_semantics(frozen_view, *, alias_evidence=None, evidence
                 if len(roles) > 1:
                     reasons.append("CONFLICTING_SEMANTIC_ROLES")
                 elif valid:
-                    # Multiple proofs of the same role are not collapsed by a vote;
-                    # retain all cues/related spans in deterministic source order.
+                    # 같은 역할을 뒷받침하는 여러 근거는 투표로 합치지 않는다. 모든 단서와 관련 구간을 원문 순서대로 남긴다.
                     chosen = valid[0]
                 if reasons:
                     unresolved(fragment, item, reasons)

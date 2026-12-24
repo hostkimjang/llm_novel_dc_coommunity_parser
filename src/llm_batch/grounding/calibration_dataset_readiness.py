@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 
 SCHEMA_VERSION = "candidate_set_calibration_dataset_readiness_v2"

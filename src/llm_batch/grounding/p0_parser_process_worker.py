@@ -206,8 +206,8 @@ def _prepare_direct_script_runtime() -> tuple[_ProjectOriginGuard, Path]:
     sys.path.insert(0, str(worker_path.parents[2]))
     return guard, worker_path
 def _write_error(prefix: bytes, value: object) -> None:
-    # The error may contain an input-derived duplicate key or parser token.
-    # Emit only a stable digest, never exception text or captured payload bytes.
+    # 오류에 입력에서 온 중복 키나 파서 토큰이 포함될 수 있다.
+    # 예외 문구와 캡처한 원본 바이트는 내보내지 않고 일정한 요약값만 출력한다.
     digest = hashlib.sha256(
         str(value).encode("utf-8", errors="replace")
     ).hexdigest().encode("ascii")

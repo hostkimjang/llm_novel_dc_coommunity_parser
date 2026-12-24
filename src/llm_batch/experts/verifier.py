@@ -30,11 +30,12 @@ from .utils import (
     _ts,
 )
 from ..domain.rules import OFFICIAL_PLATFORMS, GENRE_ARCHETYPE_TERMS, GENRE_KEYWORDS, is_novel_domain
+from ..domain.confidence import confidence_at_least, confidence_is, confidence_rank, confidence_unit_score, expert_confidence_label
 
 
 class VerifierExpert:
     """
-    🔍 Verifier - Evidence Verification Analyst
+    Verifier - Evidence Verification Analyst
     
     Responsibilities:
     - Cross-reference evidence from all sources
@@ -46,7 +47,7 @@ class VerifierExpert:
     def __init__(self, llm_client):
         self.llm = llm_client
         self.name = "Verifier"
-        self.emoji = "🔍"
+        self.emoji = "VER"
 
     _GENERIC_RELATION_EXTRA_TERMS = (
         "무림맹", "맹주", "마교", "혈교", "정파", "사파", "혈파", "마파",
@@ -315,32 +316,7 @@ class VerifierExpert:
 
     @classmethod
     def _confidence_to_unit(cls, value: Any, *, default: float = 0.0) -> float:
-        if isinstance(value, (int, float)):
-            try:
-                raw = float(value)
-            except Exception:
-                return default
-            if raw > 1.0:
-                raw = raw / 100.0 if raw <= 100.0 else 1.0
-            return max(0.0, min(1.0, raw))
-        text = str(value or "").strip().lower()
-        if not text:
-            return default
-        mapping = {
-            "max": 1.0,
-            "very_high": 0.95,
-            "very high": 0.95,
-            "high": 0.9,
-            "medium": 0.65,
-            "low": 0.35,
-            "none": 0.0,
-        }
-        if text in mapping:
-            return mapping[text]
-        try:
-            return max(0.0, min(1.0, float(text)))
-        except Exception:
-            return default
+        return confidence_unit_score(value, default=default)
 
     @staticmethod
     def _contains_as_token(raw_text: str, token: str) -> bool:
@@ -1277,6 +1253,8 @@ class VerifierExpert:
         """
         import re  # analyze() 전체에서 쓰도록 여기서 import — 후처리 가드의 re.sub용
         start_time = time.time()
+        if ctx is not None:
+            ctx._verifier_search_title_correction = None
         
         # None 체크
         post = post or {}
@@ -1312,7 +1290,7 @@ class VerifierExpert:
         use_compact_first = len(primary_prompt) > max_prompt_chars
         if use_compact_first:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ Verifier 프롬프트 과대: "
+                f"[{_ts()}][{self.emoji}] [WARN] Verifier 프롬프트 과대: "
                 f"{len(primary_prompt):,}자 > {max_prompt_chars:,}자 → compact 모드로 시작",
                 file=sys.stderr,
             )
@@ -1333,9 +1311,10 @@ class VerifierExpert:
             elapsed = time.time() - start_time
             
             verification = result.get("verification_result", {})
+            corrected_search_title = None
             novel_id = verification.get("novel_identity") or {}
 
-            # 🔧 False Negative 복구:
+            # False Negative 복구:
             # LLM Verifier가 is_relevant=false로 내려도, 코드레벨 본문 앵커가 충분하면
             # 보수적으로 작품 토론으로 복구한다.
             # (커뮤니티 단문 반응글: 제목 약칭 + 짧은 감정 본문 패턴 대응)
@@ -1352,7 +1331,7 @@ class VerifierExpert:
                 if recovered:
                     verification = result.get("verification_result", verification)
                     novel_id = verification.get("novel_identity") or {}
-                    # 🆕 rescue된 결과를 LLM에 재해석 요청:
+                    # rescue된 결과를 LLM에 재해석 요청:
                     # 코드레벨 rescue는 is_relevant/title만 세팅하므로
                     # discussion_type, summary 등을 LLM이 재생성하도록 한다.
                     self._llm_reinterpret_rescue(
@@ -1385,7 +1364,7 @@ class VerifierExpert:
                     )
                     if relation:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧭 relation judge bootstrap: "
+                            f"[{_ts()}][{self.emoji}] relation judge bootstrap: "
                             f"title={bootstrap_novel_id.get('official_novel_title')}, "
                             f"type={relation.get('relation_type')}, "
                             f"target={relation.get('discussion_target')}, "
@@ -1396,7 +1375,7 @@ class VerifierExpert:
                         self._apply_relation_judgment(relation, verification, bootstrap_novel_id)
                         novel_id = verification.get("novel_identity") or bootstrap_novel_id
             
-            # 🔥 LLM 제목 환각 교정: 검색 결과/Decoder best_match와 대조
+            # LLM 제목 환각 교정: 검색 결과/Decoder best_match와 대조
             if novel_id and ctx:
                 llm_title = novel_id.get("official_novel_title") or novel_id.get("official_title")
                 if llm_title:
@@ -1415,7 +1394,7 @@ class VerifierExpert:
                     )
                     if _skip_title_correction:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ 제목 교정 스킵: "
+                            f"[{_ts()}][{self.emoji}] 제목 교정 스킵: "
                             f"post title exact support + official detail url "
                             f"(title='{llm_title}', url='{_novel_url_v}')",
                             file=sys.stderr,
@@ -1425,19 +1404,19 @@ class VerifierExpert:
                         all_search = (ctx.search_results or []) + (verification_search or [])
                         corrected = self._correct_title_from_evidence(llm_title, decoder_result, all_search)
                     if corrected != llm_title:
-                        print(f"[{_ts()}][{self.emoji}] ⚠️ 제목 교정: LLM='{llm_title}' → '{corrected}'", file=sys.stderr)
+                        print(f"[{_ts()}][{self.emoji}] [WARN] 제목 교정: LLM='{llm_title}' → '{corrected}'", file=sys.stderr)
                         if novel_id.get("official_novel_title"):
                             novel_id["official_novel_title"] = corrected or None
                         if novel_id.get("official_title"):
                             novel_id["official_title"] = corrected or None
             
-            # 🚨 게시글 제목 도용 방지 (P0-4 선제 방어)
+            # 게시글 제목 도용 방지 (P0-4 선제 방어)
             # Verifier가 게시글 제목을 그대로 official_novel_title에 넣는 경우 차단
             verified_title = (novel_id.get("official_novel_title") or
                               novel_id.get("official_title")) if novel_id else None
             if verified_title and self._is_platform_branding_title(verified_title):
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧹 플랫폼 슬로건 제목 제거: '{verified_title}'",
+                    f"[{_ts()}][{self.emoji}] 플랫폼 슬로건 제목 제거: '{verified_title}'",
                     file=sys.stderr,
                 )
                 novel_id["official_novel_title"] = None
@@ -1451,7 +1430,7 @@ class VerifierExpert:
                 verification["rejection_reason"] = f"{existing_rej} | {rej}".strip(" |")
                 verified_title = None
             
-            # 🛡️ 아키타입 용어 가드: Decoder가 차단한 아키타입 제목을 Verifier가 재도입하는 것 방지
+            # 아키타입 용어 가드: Decoder가 차단한 아키타입 제목을 Verifier가 재도입하는 것 방지
             # Decoder의 decoded_terms에서 아키타입 차단된 원본 키워드를 확인하고,
             # Verifier 제목에 해당 아키타입 용어가 포함되어 있으면 차단
             if verified_title and decoder_result:
@@ -1484,7 +1463,7 @@ class VerifierExpert:
                             break
                         if arch_term.replace(" ", "") in title_norm:
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 아키타입 재도입 차단: "
+                                f"[{_ts()}][{self.emoji}] 아키타입 재도입 차단: "
                                 f"Decoder가 '{arch_term}' 아키타입 차단 → "
                                 f"Verifier '{verified_title}' 재도입 불허 → null 강제",
                                 file=sys.stderr,
@@ -1518,7 +1497,7 @@ class VerifierExpert:
                     ctx,
                 ):
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 캐릭터명-제목 충돌 차단: "
+                        f"[{_ts()}][{self.emoji}] 캐릭터명-제목 충돌 차단: "
                         f"'{verified_title}' → official_title=null",
                         file=sys.stderr,
                     )
@@ -1541,7 +1520,7 @@ class VerifierExpert:
                     })
                     verified_title = None
             
-            # 🛡️ 아이디어 F: heretic_url 자기참조 검증
+            # 아이디어 F: heretic_url 자기참조 검증
             # Verifier가 제시한 증거 URL이 현재 분석 중인 게시글 자신의 URL이면
             # 순환 논증이므로 증거를 무효화하고 confidence 하향
             if novel_id and ctx:
@@ -1551,7 +1530,7 @@ class VerifierExpert:
                     # dcinside URL에 자기 post_id가 포함 → 자기참조
                     if "dcinside.com" in heretic_url:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ heretic_url 자기참조 감지: "
+                            f"[{_ts()}][{self.emoji}] heretic_url 자기참조 감지: "
                             f"'{heretic_url}' contains post_id={current_pid} → 증거 무효화",
                             file=sys.stderr,
                         )
@@ -1559,13 +1538,13 @@ class VerifierExpert:
                         novel_id["confidence"] = "Low"
                         novel_id["evidence_type"] = "self_reference_invalid"
 
-            # 🛡️ 아이디어 G: 작가명 vs 소설 제목 구분
+            # 아이디어 G: 작가명 vs 소설 제목 구분
             # 검색 결과에서 Verifier 제목이 '작가명'으로 등장하면 소설 제목이 아님
             # 단, Decoder가 별도로 작가명을 식별하고 이 제목과 구분한 경우에는 적용 안함
             verified_title_g = (novel_id.get("official_novel_title")
                                 or novel_id.get("official_title")) if novel_id else None
-            if verified_title_g and ctx and novel_id.get("confidence") in ("High", "high"):
-                # 🆕 Decoder가 이미 작가명을 별도로 식별했는지 확인
+            if verified_title_g and ctx and confidence_is(novel_id.get("confidence"), "high"):
+                # Decoder가 이미 작가명을 별도로 식별했는지 확인
                 # Decoder가 is_author_name=true인 다른 term을 두고 이 title을 '작품'으로
                 # 판정했으면, Verifier가 독자적으로 뒤집지 않음
                 decoder_has_separate_author = False
@@ -1588,14 +1567,14 @@ class VerifierExpert:
 
                 if decoder_has_separate_author:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔒 작가명 가드 스킵: '{verified_title_g}' "
+                        f"[{_ts()}][{self.emoji}] 작가명 가드 스킵: '{verified_title_g}' "
                         f"— Decoder가 별도 작가명을 식별, 제목과 구분됨",
                         file=sys.stderr,
                     )
                 else:
                     import re as _re_g
                     all_search_g = (ctx.search_results or []) + (verification_search or [])
-                    # 🆕 패턴 개선: "제목 작가"가 아니라 "작가명: 제목" 같은 패턴만 매칭
+                    # 패턴 개선: "제목 작가"가 아니라 "작가명: 제목" 같은 패턴만 매칭
                     # "작품제목 ... 작가 XXX" 패턴은 작품 정보 페이지이므로 오탐 방지
                     _esc_title = _re_g.escape(verified_title_g)
                     author_pattern = _re_g.compile(
@@ -1609,14 +1588,14 @@ class VerifierExpert:
                         sr_text = (sr.get("title", "") + " " + (sr.get("content", "") or sr.get("snippet", "")))
                         if author_pattern.search(sr_text):
                             print(
-                                f"[{_ts()}][{self.emoji}] 🛡️ 작가명 감지: '{verified_title_g}' "
+                                f"[{_ts()}][{self.emoji}] 작가명 감지: '{verified_title_g}' "
                                 f"→ 검색 결과에서 작가명으로 등장 → confidence 하향",
                                 file=sys.stderr,
                             )
                             novel_id["confidence"] = "Low"
                             break
 
-            # 🛡️ author_new_work/title_unresolved 가드:
+            # author_new_work/title_unresolved 가드:
             # 제목의 핵심 앵커가 "작가 + 신작"인데 Verifier가 작가명/대표작명을
             # official_title로 올리는 경로를 차단한다.
             verified_title_author_guard = (
@@ -1660,7 +1639,7 @@ class VerifierExpert:
                     # 제목이나 제목 alias가 본문/댓글에 직접 없으면 official_title을 올리지 않는다.
                     if not main_mentions_title and not body_abbrev_mentioned:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ author_new_work 제목 미확정 보호: "
+                            f"[{_ts()}][{self.emoji}] author_new_work 제목 미확정 보호: "
                             f"'{verified_title_author_guard}' → official_title=null "
                             f"(author_match={author_match}, alias={matched_alias or '-'}, "
                             f"official_support={has_official_title_support}, anchor={anchor_found})",
@@ -1687,7 +1666,7 @@ class VerifierExpert:
                         })
                         verified_title_author_guard = None
 
-            # 🛡️ Decoder null + community_mention 시 confidence 하향
+            # Decoder null + community_mention 시 confidence 하향
             # Decoder가 작품을 못 찾았는데 Verifier가 독자적으로 High 확신하면 위험
             # 단, Decoder가 에러로 null인 경우(NoneType 등)는 의도적 null이 아니므로 면제
             if novel_id and novel_id.get("evidence_type") == "community_mention":
@@ -1704,23 +1683,23 @@ class VerifierExpert:
                     or "object has no attribute" in _decoder_notes
                     or (not decoder_result.get("decoded_terms") and _decoder_notes)
                 )
-                if not decoder_has_title and novel_id.get("confidence") in ("High", "high"):
+                if not decoder_has_title and confidence_is(novel_id.get("confidence"), "high"):
                     if _decoder_errored:
                         # Decoder 에러 시에는 다운그레이드하지 않음 — Verifier 판단 유지
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ community_mention + Decoder 에러 → "
+                            f"[{_ts()}][{self.emoji}] [WARN] community_mention + Decoder 에러 → "
                             f"confidence 하향 면제 (Decoder notes='{_decoder_notes[:60]}')",
                             file=sys.stderr
                         )
                     else:
                         novel_id["confidence"] = "Low"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ community_mention + Decoder null → "
+                            f"[{_ts()}][{self.emoji}] community_mention + Decoder null → "
                             f"confidence 하향: High → Low",
                             file=sys.stderr
                         )
 
-            # 🛡️ 아이디어 D: Verifier 제목이 검색 근거에 없는 경우 보정/무효화
+            # 아이디어 D: Verifier 제목이 검색 근거에 없는 경우 보정/무효화
             # 1) 검색 결과의 유사 제목으로 정규화 시도
             # 2) 그래도 부재면 환각 후보로 보고 신뢰도 하향 (조건부 title null)
             verified_title_d = (novel_id.get("official_novel_title")
@@ -1806,6 +1785,7 @@ class VerifierExpert:
                             best_cand = c
                     if best_cand and best_ratio >= 0.72:
                         old_title = verified_title_d
+                        corrected_search_title = (old_title, best_cand)
                         novel_id["official_novel_title"] = best_cand
                         if "official_title" in novel_id:
                             novel_id["official_title"] = best_cand
@@ -1813,7 +1793,7 @@ class VerifierExpert:
                         title_norm = _norm_title(best_cand)
                         title_in_search = True
                         print(
-                            f"[{_ts()}][{self.emoji}] 🔧 검색 유사제목 보정: "
+                            f"[{_ts()}][{self.emoji}] 검색 유사제목 보정: "
                             f"'{old_title}' -> '{best_cand}' (ratio={best_ratio:.2f})",
                             file=sys.stderr,
                         )
@@ -1849,7 +1829,7 @@ class VerifierExpert:
                         if "official_title" in novel_id:
                             novel_id["official_title"] = None
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ '{verified_title_d}' 선택 보류 → "
+                        f"[{_ts()}][{self.emoji}] '{verified_title_d}' 선택 보류 → "
                         + (f"검색 범위 내 부재, confidence: {old_conf} → Low" if absence_supported else f"검색 확인 불충분·제목 미검증, confidence: {old_conf} → Low")
                         + (", title=null" if should_nullify else "")
                         + (" (direct OCR/VLM title tuple support)" if direct_title_tuple_support else ""),
@@ -1876,7 +1856,7 @@ class VerifierExpert:
                         "title_nullified": should_nullify, "observation": absence_observation,
                     }, ensure_ascii=False, sort_keys=True), file=sys.stderr)
 
-            # 🛡️ Phase40: 소설 플랫폼 미출현 + 커뮤니티 전용 제목 필터
+            # Phase40: 소설 플랫폼 미출현 + 커뮤니티 전용 제목 필터
             # 검색에서 발견됐더라도, 소설 플랫폼(novelpia/munpia/series.naver 등)에 없고
             # 커뮤니티 게시글(DC갤/아카라이브/에펨코리아)에서만 등장하는 제목은
             # 밈/캐릭터 그룹명일 가능성이 높음 → confidence Low + Decoder null이면 title null
@@ -1925,27 +1905,27 @@ class VerifierExpert:
                         if "official_title" in novel_id:
                             novel_id["official_title"] = None
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ Phase40 커뮤니티전용 제목 차단: "
+                            f"[{_ts()}][{self.emoji}] Phase40 커뮤니티전용 제목 차단: "
                             f"'{_cur_title}' → 소설 플랫폼 미출현, 커뮤니티에서만 발견 "
                             f"(mentions={_title_mention_count}), Decoder도 미확인 → title=null",
                             file=sys.stderr,
                         )
                     else:
                         print(
-                            f"[{_ts()}][{self.emoji}] ⚠️ Phase40 커뮤니티전용 제목 경고: "
+                            f"[{_ts()}][{self.emoji}] [WARN] Phase40 커뮤니티전용 제목 경고: "
                             f"'{_cur_title}' → 소설 플랫폼 미출현 → confidence=Low",
                             file=sys.stderr,
                         )
 
-            # 제안 2: Verifier의 신뢰도를 ctx에 저장
+            # 제안 2: Verifier가 스스로 매긴 confidence 라벨을 ctx에 저장
             if ctx:
+                # 아래 불확실성 수집은 예전처럼 원래 값을 그대로 비교한다.
                 confidence_str = novel_id.get("confidence", "low")
-                confidence_map = {"high": 0.95, "medium": 0.7, "low": 0.4}
-                ctx.expert_confidence["verifier"] = confidence_map.get(confidence_str, 0.5)
+                ctx.expert_confidence["verifier"] = expert_confidence_label(confidence_str, default="low")
             
             # ━━ 개선: evidence_type 3분류 + candidate evidence bucket + source trust ━━
             # evidence_type을 post_span / search_snippet / official_url로 분류
-            # 🆕 FIX: 모든 후보 제목에 대해 독립적으로 증거를 매칭/등록 (증거 편향 등록 방지)
+            # FIX: 모든 후보 제목에 대해 독립적으로 증거를 매칭/등록 (증거 편향 등록 방지)
             if ctx and verification.get("is_relevant") and novel_id:
                 verified_ev_title = (
                     novel_id.get("official_novel_title")
@@ -1954,7 +1934,7 @@ class VerifierExpert:
                 grounding_ev = verification.get("grounding_check", {})
                 anchor_ev = grounding_ev.get("anchor_found", "none")
                 
-                # 🆕 전체 후보 제목 수집 (Verifier 선택 + suspected_titles + Decoder 후보)
+                # 전체 후보 제목 수집 (Verifier 선택 + suspected_titles + Decoder 후보)
                 _all_candidate_titles: set[str] = set()
                 if verified_ev_title:
                     _all_candidate_titles.add(verified_ev_title)
@@ -1999,7 +1979,7 @@ class VerifierExpert:
                             "trust_score": h_url_trust,
                         })
                 
-                # 2) 🆕 검색 증거: 모든 후보 제목에 대해 독립적으로 매칭
+                # 2) 검색 증거: 모든 후보 제목에 대해 독립적으로 매칭
                 all_search_ev = (ctx.search_results or []) + (verification_search or [])
                 for _cand_title in _all_candidate_titles:
                     _cand_norm = _cand_title.replace(" ", "")
@@ -2037,7 +2017,7 @@ class VerifierExpert:
                 
                 if _all_candidate_titles and len(_all_candidate_titles) > 1:
                     print(
-                        f"[{_ts()}][{self.emoji}] 📊 전체 후보 증거 등록: {len(_all_candidate_titles)}건 "
+                        f"[{_ts()}][{self.emoji}] 전체 후보 증거 등록: {len(_all_candidate_titles)}건 "
                         f"({', '.join(repr(t) for t in sorted(_all_candidate_titles)[:4])}...)",
                         file=sys.stderr,
                     )
@@ -2053,7 +2033,7 @@ class VerifierExpert:
                         step=ctx.iteration,
                     )
             
-            # 🔥 본문 증거 교차검증 가드: LLM Verifier가 is_relevant=true로 판정했지만
+            # 본문 증거 교차검증 가드: LLM Verifier가 is_relevant=true로 판정했지만
             # grounding_check에서 decoder_grounded=false이면 코드 레벨 재검증
             if ctx and verification.get("is_relevant") and novel_id:
                 grounding = verification.get("grounding_check", {})
@@ -2073,18 +2053,18 @@ class VerifierExpert:
                         )
                         if not has_body_evidence:
                             old_conf = novel_id.get("confidence", "Low")
-                            if old_conf in ("High", "high"):
+                            if confidence_is(old_conf, "high"):
                                 novel_id["confidence"] = "Low"
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 교차검증: "
+                                    f"[{_ts()}][{self.emoji}] 본문증거 교차검증: "
                                     f"'{verified_title_bc}' → grounding=false + "
                                     f"코드레벨 본문검증 실패 → confidence: {old_conf}→Low",
                                     file=sys.stderr,
                                 )
-                            elif old_conf in ("Medium", "medium"):
+                            elif confidence_is(old_conf, "medium"):
                                 novel_id["confidence"] = "Low"
                                 print(
-                                    f"[{_ts()}][{self.emoji}] 🛡️ 본문증거 교차검증: "
+                                    f"[{_ts()}][{self.emoji}] 본문증거 교차검증: "
                                     f"'{verified_title_bc}' → grounding=false + "
                                     f"코드레벨 본문검증 실패 → confidence: {old_conf}→Low",
                                     file=sys.stderr,
@@ -2147,7 +2127,7 @@ class VerifierExpert:
                     )
                     if relation:
                         print(
-                            f"[{_ts()}][{self.emoji}] 🧭 relation judge: "
+                            f"[{_ts()}][{self.emoji}] relation judge: "
                             f"type={relation.get('relation_type')}, "
                             f"target={relation.get('discussion_target')}, "
                             f"promotion={relation.get('promotion_decision')}, "
@@ -2177,7 +2157,7 @@ class VerifierExpert:
                     else:
                         ctx.uncertainty_sources.append("Verifier: 본문에 작품 직접 언급 없음 (제목만)")
                 
-                if confidence_str == "low":
+                if confidence_is(confidence_str, "low"):
                     ctx.uncertainty_sources.append(f"Verifier: 낮은 신뢰도 ({novel_id.get('notes', '')})")
             
             print(f"[{_ts()}][{self.emoji}] {self.name} 완료 ({elapsed:.1f}s): "
@@ -2186,8 +2166,13 @@ class VerifierExpert:
                     f"confidence={novel_id.get('confidence')}", 
                     file=sys.stderr)
             
-            # ⭐ suspected_titles 업데이트 (검증 결과 반영)
+            # suspected_titles 업데이트 (검증 결과 반영)
             if ctx:
+                final_title = novel_id.get("official_novel_title") or novel_id.get("official_title")
+                ctx._verifier_search_title_correction = (
+                    corrected_search_title
+                    if corrected_search_title and final_title == corrected_search_title[1] else None
+                )
                 self._update_suspected_titles(result, ctx)
             
             return result
@@ -2201,7 +2186,7 @@ class VerifierExpert:
     
     def _correct_title_from_evidence(self, llm_title: str, decoder_result: Dict[str, Any], search_results: List[Dict[str, Any]]) -> str:
         """
-        🔥 LLM이 생성한 제목을 Decoder best_match + 검색 결과와 대조하여 교정
+        LLM이 생성한 제목을 Decoder best_match + 검색 결과와 대조하여 교정
         예: '죽었다 깨어나도 수선' (LLM 환각) → '죽었다 깨어도 수선' (검색 결과 정확)
         """
         llm_is_branding = self._is_platform_branding_title(llm_title)
@@ -2215,7 +2200,7 @@ class VerifierExpert:
                     return decoder_title
             return ""
 
-        # 🔒 아이디어 B-1: LLM 제목이 Decoder best_match와 일치하면 교정 스킵
+        # 아이디어 B-1: LLM 제목이 Decoder best_match와 일치하면 교정 스킵
         # Decoder가 이미 올바르게 식별한 제목을 Verifier가 유사 이름의 다른 작품으로
         # 바꾸는 것을 방지 (빌어먹을 환생 → 따먹을 환생 문제)
         for term in decoder_result.get("decoded_terms", []):
@@ -2269,7 +2254,7 @@ class VerifierExpert:
         ratio = SequenceMatcher(None, title_a, title_b).ratio()
         if ratio < 0.7:
             return False
-        # 🔧 첫 어절(핵심어근)이 다르면 다른 작품으로 간주
+        # 첫 어절(핵심어근)이 다르면 다른 작품으로 간주
         # '빌어먹을' vs '따먹을', 'K-문화의' vs '케데헌' 등
         first_a = title_a.split()[0] if title_a.split() else title_a
         first_b = title_b.split()[0] if title_b.split() else title_b
@@ -2287,7 +2272,7 @@ class VerifierExpert:
         decoder_result: Dict[str, Any],
     ) -> None:
         """
-        🚨 게시글 제목 도용 방지 (Arbiter P0-4의 선제 적용)
+        [WARN] 게시글 제목 도용 방지 (Arbiter P0-4의 선제 적용)
         
         LLM이 게시글 제목을 그대로 official_novel_title에 넣는 경우를 코드 레벨에서 차단.
         Decoder가 공식 플랫폼 URL 기반으로 확정한 제목이면 허용.
@@ -2301,7 +2286,7 @@ class VerifierExpert:
         if not ((sim >= 0.7 or is_substring) and len(verified_title) > 3):
             return  # 유사하지 않으면 통과
         
-        # 🔧 꺾쇠 패턴 면제: 게시글 제목에 <작품명>이 명시된 경우 도용이 아님
+        # 꺾쇠 패턴 면제: 게시글 제목에 <작품명>이 명시된 경우 도용이 아님
         import re as _re_vguard
         _bracket_m = _re_vguard.search(r"[<＜《<](.+?)[>＞》>]", post_title)
         if _bracket_m:
@@ -2317,14 +2302,14 @@ class VerifierExpert:
                 )
             ):
                 print(
-                    f"[{_ts()}][{self.emoji}] ✅ 꺾쇠 패턴 면제: "
+                    f"[{_ts()}][{self.emoji}] [OK] 꺾쇠 패턴 면제: "
                     f"post_title '{post_title}' 에 <{_bracket_m.group(1)}> 명시 → "
                     f"'{verified_title}' 도용 차단 스킵",
                     file=sys.stderr,
                 )
                 return
         
-        # 🔧 축약어 포함 패턴 예외: 제목이 게시글 제목의 작은 부분(접두사 등)일 때는 도용이 아님
+        # 축약어 포함 패턴 예외: 제목이 게시글 제목의 작은 부분(접두사 등)일 때는 도용이 아님
         # 예: "즉사무림" ⊂ "즉사무림이유백 미래가 벌써 보이네" → 축약어+캐릭터명 합성 (정상)
         # 도용 = 게시글 제목 전체를 거의 그대로 소설 제목으로 넣은 경우
         if is_substring and norm_title in norm_post:
@@ -2332,7 +2317,7 @@ class VerifierExpert:
             if title_ratio < 0.6:
                 # 소설 제목이 게시글 제목의 60% 미만 → 축약어로서 포함된 것 (도용 아님)
                 print(
-                    f"[{_ts()}][{self.emoji}] ✅ 축약어 포함 허용: "
+                    f"[{_ts()}][{self.emoji}] [OK] 축약어 포함 허용: "
                     f"'{verified_title}' ⊂ '{post_title}' "
                     f"(title_ratio={title_ratio:.2f} < 0.6, sim={sim:.2f})",
                     file=sys.stderr,
@@ -2360,7 +2345,7 @@ class VerifierExpert:
         
         # 도용 감지 → null 강제
         print(
-            f"[{_ts()}][{self.emoji}] 🚨 게시글 제목 도용 차단: "
+            f"[{_ts()}][{self.emoji}] [WARN] 게시글 제목 도용 차단: "
             f"official_title='{verified_title}' ≈ post_title='{post_title}' "
             f"(sim={sim:.2f}) → null 강제",
             file=sys.stderr
@@ -2372,7 +2357,7 @@ class VerifierExpert:
     
     def _update_suspected_titles(self, result: Dict[str, Any], ctx: Any) -> None:
         """
-        ⭐ suspected_titles 업데이트 (검증 결과 반영)
+        suspected_titles 업데이트 (검증 결과 반영)
         - 확인된 작품: status → 'verified', confidence ↑
         - 불확실한 작품: 제거 또는 confidence ↓
         """
@@ -2394,16 +2379,16 @@ class VerifierExpert:
                 # 검증 확인: status 업그레이드
                 st["status"] = "verified"
                 # confidence에 따라 차등 적용 (low면 기존 값 유지, 상향하지 않음)
-                if confidence == "high":
+                if confidence_at_least(confidence, "high"):
                     st["confidence"] = 0.9
-                elif confidence in ("medium", "Medium"):
+                elif confidence_is(confidence, "medium"):
                     st["confidence"] = 0.7
                 else:
                     # Low confidence: 기존 값에서 소폭 하향 (Verifier가 확신 없음)
                     st["confidence"] = max(0.3, self._confidence_to_unit(st.get("confidence", 0.5), default=0.5) - 0.1)
                 st["verified_by"] = "verifier"
                 updated.append(st)
-            elif is_relevant and confidence in ("high", "medium"):
+            elif is_relevant and confidence_at_least(confidence, "medium"):
                 # 다른 작품이 확인됨: 이 후보는 유지하되 confidence 낮춤
                 st["confidence"] = max(0.2, self._confidence_to_unit(st.get("confidence", 0.5), default=0.5) - 0.2)
                 updated.append(st)
@@ -2430,7 +2415,7 @@ class VerifierExpert:
                                 break
                 if is_author_name_in_decoder:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🛡️ 작가명 차단: "
+                        f"[{_ts()}][{self.emoji}] 작가명 차단: "
                         f"'{verified_title}'은 Decoder가 작가명으로 식별 → suspected_titles 추가 스킵",
                         file=sys.stderr,
                     )
@@ -2449,7 +2434,7 @@ class VerifierExpert:
                     ctx.suspected_titles = ranked_updated[:5]
                     return
 
-                # 🔧 Phase26-B: Decoder 최종 결과가 null이면 Verifier 독자 추가의 confidence 제한
+                # Phase26-B: Decoder 최종 결과가 null이면 Verifier 독자 추가의 confidence 제한
                 decoder_final_null = False
                 if ctx and hasattr(ctx, 'expert_outputs'):
                     decoder_out = ctx.expert_outputs.get("decoder") or {}
@@ -2458,13 +2443,13 @@ class VerifierExpert:
                         t.get("best_match", {}).get("title")
                         for t in decoder_out.get("decoded_terms", [])
                     )
-                    if decoder_overall in ("none", "low") and not decoder_has_title:
+                    if confidence_is(decoder_overall, "none", "low") and not decoder_has_title:
                         decoder_final_null = True
                 
-                new_conf = 0.9 if confidence == "high" else 0.7
+                new_conf = 0.9 if confidence_at_least(confidence, "high") else 0.7
                 new_status = "verified"
                 if decoder_final_null:
-                    # 🔧 Phase40: genre_discussion 경고가 있으면 더 강하게 억제
+                    # Phase40: genre_discussion 경고가 있으면 더 강하게 억제
                     _discourse_warn_dn = str(getattr(ctx, "discourse_warning", "") or "").lower()
                     _has_genre_warn_dn = any(
                         tok in _discourse_warn_dn
@@ -2474,7 +2459,7 @@ class VerifierExpert:
                         new_conf = min(new_conf, 0.15)  # genre_discussion + Decoder null → 거의 차단
                         new_status = "genre_suppressed"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ Decoder-null+genre 가드: "
+                            f"[{_ts()}][{self.emoji}] Decoder-null+genre 가드: "
                             f"Decoder=null + discourse_warning=genre_discussion "
                             f"→ Verifier 독자 추가 '{verified_title}' conf={new_conf} (강력 억제)",
                             file=sys.stderr
@@ -2483,7 +2468,7 @@ class VerifierExpert:
                         new_conf = min(new_conf, 0.4)  # Decoder null이면 최대 0.4
                         new_status = "unconfirmed"
                         print(
-                            f"[{_ts()}][{self.emoji}] 🛡️ Decoder-null 가드: "
+                            f"[{_ts()}][{self.emoji}] Decoder-null 가드: "
                             f"Decoder 최종=null → Verifier 독자 추가 '{verified_title}' conf={new_conf} (제한됨)",
                             file=sys.stderr
                         )
@@ -2508,10 +2493,10 @@ class VerifierExpert:
         )
         ctx.suspected_titles = ranked_updated[:5]
 
-        # 🆕 FIX-5: 댓글 질문→확인 패턴 감지 ("무한회귀?" + "ㅇㅇ" → 작품명 확인 신호)
+        # FIX-5: 댓글 질문→확인 패턴 감지 ("무한회귀?" + "ㅇㅇ" → 작품명 확인 신호)
         self._boost_comment_confirmed_title(ctx)
 
-        print(f"[{_ts()}][{self.emoji}] 📋 suspected_titles 업데이트: {len(ctx.suspected_titles)}건", file=sys.stderr)
+        print(f"[{_ts()}][{self.emoji}] suspected_titles 업데이트: {len(ctx.suspected_titles)}건", file=sys.stderr)
         for i, st in enumerate(ctx.suspected_titles, 1):
             title = st.get('title', 'N/A')
             conf = st.get('confidence', 'N/A')
@@ -2521,7 +2506,7 @@ class VerifierExpert:
     @staticmethod
     def _detect_comment_confirmation_pattern(comments: List[str]) -> Optional[str]:
         """
-        🆕 FIX-5: 댓글에서 '제목?' + 'ㅇㅇ'/'응'/'맞아' 확인 패턴 탐지.
+        FIX-5: 댓글에서 '제목?' + 'ㅇㅇ'/'응'/'맞아' 확인 패턴 탐지.
         예: "무한회귀?" → "ㅇㅇ" = 작품 제목 "무한회귀" 확인
         Returns: 확인된 제목 문자열 또는 None
         """
@@ -2575,7 +2560,7 @@ class VerifierExpert:
                 st["comment_confirmed"] = True
                 boosted = True
                 print(
-                    f"[{_ts()}][{self.emoji}] 💬 댓글 확인 패턴 감지: "
+                    f"[{_ts()}][{self.emoji}] 댓글 확인 패턴 감지: "
                     f"'{confirmed}' → '{st_title}' (conf: {old_conf:.2f}→{st['confidence']:.2f})",
                     file=sys.stderr,
                 )
@@ -2596,7 +2581,7 @@ class VerifierExpert:
                         "comment_confirmed": True,
                     })
                     print(
-                        f"[{_ts()}][{self.emoji}] 💬 댓글 확인 패턴: 새 후보 추가 "
+                        f"[{_ts()}][{self.emoji}] 댓글 확인 패턴: 새 후보 추가 "
                         f"'{confirmed}' (검색 매칭 확인)",
                         file=sys.stderr,
                     )
@@ -2653,7 +2638,7 @@ class VerifierExpert:
                 "title": best.get("title"),
                 "confidence": best.get("confidence"),
             }
-            # 📌 candidates에서 플랫폼 URL/출처 정보를 포함 (Verifier가 증거를 볼 수 있게)
+            # candidates에서 플랫폼 URL/출처 정보를 포함 (Verifier가 증거를 볼 수 있게)
             _platform_sources = []
             for cand in term.get("candidates", []):
                 if not isinstance(cand, dict):
@@ -2846,9 +2831,8 @@ class VerifierExpert:
         if len(clipped_content) < len(content_texts):
             content_truncated = True
 
-        # Preserve both source text and image evidence inside the existing total
-        # budget.  A small image reservation prevents a long body from removing
-        # all image evidence; without images, the legacy budget is unchanged.
+        # 긴 본문이 이미지 근거를 모두 밀어내지 않도록 기존 한도 안에서 이미지용 공간을 조금 남긴다.
+        # 이미지가 없으면 기존 한도를 그대로 쓴다.
         remaining = max_total_content_chars - sum(len(text) for text in clipped_content)
         clipped_image_derived = []
         image_derived_truncated = False
@@ -2967,7 +2951,7 @@ class VerifierExpert:
             if not compact_retry_prompt:
                 raise
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ Verifier compact 재시도: {first_error}",
+                f"[{_ts()}][{self.emoji}] [WARN] Verifier compact 재시도: {first_error}",
                 file=sys.stderr,
             )
             return _invoke(compact_retry_prompt, compact_mode=True, tag="verifier_retry")
@@ -2987,7 +2971,7 @@ class VerifierExpert:
         gatekeeper = gatekeeper or {}
         decoder = decoder or {}
         
-        # Try to use decoder's best candidate
+        # Decoder의 최우선 후보부터 확인한다.
         best_title = None
         best_confidence = "None"
         best_url = None
@@ -2997,7 +2981,7 @@ class VerifierExpert:
             best = term.get("best_match", {})
             if best.get("title"):
                 best_title = best["title"]
-                best_confidence = "Low"  # Downgrade without verification
+                best_confidence = "Low"  # 검증하지 못하면 신뢰도를 낮춘다.
                 best_url = best.get("url")
                 best_alias = term.get("original")
                 break
@@ -3014,7 +2998,7 @@ class VerifierExpert:
                 "evidence_type": "verification_error_fallback",
             }
         
-        # NOTE:
+        # 주의
         # verifier 자체 실패와 "실제 비관련 판정"을 downstream이 구분할 수 있도록
         # verification_error 플래그와 임시 후보 정보를 함께 남긴다.
         return {
@@ -3055,11 +3039,11 @@ class VerifierExpert:
         official_title = novel_id.get("official_novel_title") or novel_id.get("official_title")
         return (
             official_title is not None
-            and novel_id.get("confidence") in ("Max", "High", "Medium")
+            and confidence_at_least(novel_id.get("confidence"), "medium")
         )
 
     # ------------------------------------------------------------------
-    # 🆕 rescue 결과 LLM 재해석
+    # rescue 결과 LLM 재해석
     # ------------------------------------------------------------------
     _RESCUE_REINTERPRET_PROMPT = """\
 아래 게시글이 웹소설 "{title}"에 대한 토론인 것으로 코드 분석 결과 확인됐습니다.
@@ -3177,7 +3161,7 @@ OUTPUT JSON:
         discussion_type, brief_summary를 LLM이 새로 생성한다.
         실패 시 기존 rescue 결과를 그대로 유지.
         """
-        import sys, json, time
+        import sys
         title = novel_id.get("official_novel_title") or novel_id.get("official_title") or ""
         if not title:
             return
@@ -3225,19 +3209,19 @@ OUTPUT JSON:
 
             # evidence_quality → confidence 하향 보정
             eq = str(parsed.get("evidence_quality", "")).lower()
-            if eq == "weak" and novel_id.get("confidence") in ("High", "Max"):
+            if eq == "weak" and confidence_at_least(novel_id.get("confidence"), "high"):
                 novel_id["confidence"] = "Medium"
                 novel_id["_rescue_llm_downgraded"] = True
 
             print(
-                f"[{_ts()}][{self.emoji}] 🔄 Rescue LLM 재해석 완료: "
+                f"[{_ts()}][{self.emoji}] Rescue LLM 재해석 완료: "
                 f"type={dt}, quality={eq}, summary={str(bs)[:40]}",
                 file=sys.stderr,
             )
         except Exception as e:
             # 실패 시 기존 rescue 결과 유지 (silent)
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ Rescue LLM 재해석 실패 (기존 결과 유지): {e}",
+                f"[{_ts()}][{self.emoji}] [WARN] Rescue LLM 재해석 실패 (기존 결과 유지): {e}",
                 file=sys.stderr,
             )
 
@@ -3249,7 +3233,7 @@ OUTPUT JSON:
         decoder_result: Dict[str, Any],
     ) -> bool:
         """
-        🔥 코드 레벨 본문 증거 확인
+        코드 레벨 본문 증거 확인
         
         LLM의 grounding_check 결과가 false일 때, 코드 레벨에서 
         본문/댓글에 실제로 작품 관련 증거가 있는지 확인.
@@ -3348,7 +3332,7 @@ OUTPUT JSON:
                     if has_context:
                         return True
 
-                    # 🆕 추가: 게시글 제목에 약어가 있고 본문에 이모티콘/감정 표현이 있으면 OK
+                    # 추가: 게시글 제목에 약어가 있고 본문에 이모티콘/감정 표현이 있으면 OK
                     # 단, short title이 조사와 결합된 인명 형태(예: 은영이/은영은)면
                     # 제목 증거로 단독 인정하지 않는다.
                     title_token = title.strip()
@@ -3371,7 +3355,7 @@ OUTPUT JSON:
         high_score_terms = []
         for term in decoder_result.get("decoded_terms", []):
             best = term.get("best_match") or {}
-            if best.get("title") == title and best.get("confidence") in ("high", "max"):
+            if best.get("title") == title and confidence_at_least(best.get("confidence"), "high"):
                 high_score_terms.append(term.get("original", ""))
         if high_score_terms:
             # 같은 제목에 대해 다른 term이 high confidence → 작품 토론 확실
@@ -3482,7 +3466,6 @@ OUTPUT JSON:
         decoder_result = decoder_result or {}
         title_norm = (post_title or "").lower().replace(" ", "")
 
-        conf_rank = {"high": 3, "medium": 2, "low": 1, "max": 4}
         scored: List[Dict[str, Any]] = []
 
         for term in decoder_result.get("decoded_terms", []):
@@ -3497,7 +3480,7 @@ OUTPUT JSON:
             original = str(term.get("original") or "").strip()
             original_norm = original.lower().replace(" ", "")
             title_anchor_bonus = 1 if (original_norm and original_norm in title_norm) else 0
-            score = conf_rank.get(cand_conf, 0) * 10 + title_anchor_bonus
+            score = confidence_rank(cand_conf, numeric=False) * 10 + title_anchor_bonus
 
             cand_url = ""
             for c in (term.get("candidates") or []):
@@ -3632,7 +3615,7 @@ OUTPUT JSON:
             parsed = parse_json_with_think_removal(response_text)
             if not isinstance(parsed, dict):
                 print(
-                    f"[{_ts()}][{self.emoji}] ⚠️ LLM 크로스체크 파싱 실패",
+                    f"[{_ts()}][{self.emoji}] [WARN] LLM 크로스체크 파싱 실패",
                     file=sys.stderr,
                 )
                 return None
@@ -3644,7 +3627,7 @@ OUTPUT JSON:
 
             if confidence == "none" or selected_idx < 1 or not body_evidence:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔍 LLM 크로스체크 결과: 해당 작품 없음 "
+                    f"[{_ts()}][{self.emoji}] LLM 크로스체크 결과: 해당 작품 없음 "
                     f"(conf={confidence}, idx={selected_idx}, evidence={body_evidence})",
                     file=sys.stderr,
                 )
@@ -3657,14 +3640,14 @@ OUTPUT JSON:
             # LLM 신뢰도가 low이면 복구하지 않음 (보수적)
             if confidence == "low":
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔍 LLM 크로스체크: low confidence → 복구 안 함 "
+                    f"[{_ts()}][{self.emoji}] LLM 크로스체크: low confidence → 복구 안 함 "
                     f"(title='{selected.get('title')}')",
                     file=sys.stderr,
                 )
                 return None
 
             print(
-                f"[{_ts()}][{self.emoji}] ✅ LLM 크로스체크 성공: "
+                f"[{_ts()}][{self.emoji}] [OK] LLM 크로스체크 성공: "
                 f"title='{selected.get('title')}', conf={confidence}, "
                 f"evidence='{evidence_summary[:80]}'",
                 file=sys.stderr,
@@ -3680,7 +3663,7 @@ OUTPUT JSON:
 
         except Exception as exc:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ LLM 크로스체크 예외: {exc}",
+                f"[{_ts()}][{self.emoji}] [WARN] LLM 크로스체크 예외: {exc}",
                 file=sys.stderr,
             )
             return None
@@ -4204,8 +4187,8 @@ OUTPUT JSON:
                     if self_post_url and community_url == self_post_url:
                         continue
                     community_alias_urls.add(community_url)
-                    # Same-source alias/person discussion supports the topic only.
-                    # It does not establish this alias as the official title.
+                    # 같은 출처에서 약칭과 인물을 함께 언급했다는 사실은 주제만 뒷받침한다.
+                    # 약칭이 정식 제목인지 확인하려면 별도 근거가 필요하다.
                     if (
                         post_alias_character_context
                         and sr_url
@@ -4417,9 +4400,8 @@ OUTPUT JSON:
             rf"(?:{alias_regex}).{{0,20}}(?:{'|'.join(bridge_patterns)}).{{0,30}}(?:{re.escape(candidate)})",
             rf"(?:{re.escape(candidate)}).{{0,20}}(?:{'|'.join(bridge_patterns)}).{{0,20}}(?:{alias_regex})",
         ]
-        # Keep word-label recognition unchanged. Punctuation alone is not a declaration.
-        # Direct equals pairs are strict subsets of the previous punctuation patterns:
-        # bounded whitespace replaces their wildcard gaps without adding new positives.
+        # 단어 표지 인식은 유지한다. 문장 부호만으로는 명시적 선언으로 보지 않는다.
+        # 등호로 직접 연결한 쌍은 기존 패턴의 임의 문자열 부분을 제한된 공백으로 좁혀 판정한다.
         direct_equals_patterns = [
             rf"(?:{alias_regex})\s{{0,20}}=\s{{0,20}}(?:{re.escape(candidate)})",
             rf"(?:{re.escape(candidate)})\s{{0,20}}=\s{{0,20}}(?:{alias_regex})",
@@ -4572,9 +4554,8 @@ OUTPUT JSON:
             ]
         ).strip()
         post_direct_grounding = bool(self._surface_in_text(post_text, title))
-        # Generic-only rejection considers the full evidence, including a real
-        # title read from an image.  Source separation must not itself reject
-        # valid image-only titles in otherwise generic author text.
+        # 일반 표현만 있는지 판단할 때 이미지에서 읽은 실제 제목까지 모든 근거를 확인한다.
+        # 작성자 글이 평범해도 출처 분리 때문에 이미지에만 있는 제목을 버리지 않는다.
         generic_relation_only = self._is_generic_relation_only_mapping(
             title,
             post or {},
@@ -4665,7 +4646,7 @@ OUTPUT JSON:
             }
         except Exception as exc:
             print(
-                f"[{_ts()}][{self.emoji}] ⚠️ relation judge 예외: {exc}",
+                f"[{_ts()}][{self.emoji}] [WARN] relation judge 예외: {exc}",
                 file=sys.stderr,
             )
             return None
@@ -5530,13 +5511,13 @@ OUTPUT JSON:
         gatekeeper_result = gatekeeper_result or {}
         decoder_result = decoder_result or {}
 
-        # 🔒 작가 비평 맥락에서는 False-negative 복구를 금지한다.
+        # 작가 비평 맥락에서는 False-negative 복구를 금지한다.
         # 이유: 예시 작품명이 많아 title_reaction_link가 쉽게 성립해 FP가 발생함.
         # 단, author_discussion (작가 스타일 논의) post_type이면 lock을 적용하지 않는다.
         _gk_post_type = str(gatekeeper_result.get("post_type") or "").lower()
         _author_lock, _author_signals = _has_author_criticism_lock(verification, gatekeeper_result, post)
         if _author_lock and _gk_post_type != "author_discussion":
-            # 🔧 예외: Decoder가 게시글 제목 약어를 High confidence로 식별하고
+            # 예외: Decoder가 게시글 제목 약어를 High confidence로 식별하고
             #   코드 레벨 본문 증거도 있으면, 작가 비평이 아니라 "작품 설정 토론"일 가능성 높음
             # 예: "즉사무림은 너무 학문적인내용은 피해야할듯" → 즉사기 들고 무림에 떨어지다 설정 비판
             _override_author_lock = False
@@ -5559,14 +5540,14 @@ OUTPUT JSON:
                     break
             if not _override_author_lock:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🛡️ False-negative 복구 차단(author_criticism): "
+                    f"[{_ts()}][{self.emoji}] False-negative 복구 차단(author_criticism): "
                     f"signals={_author_signals[:4]}",
                     file=sys.stderr,
                 )
                 return False
             else:
                 print(
-                    f"[{_ts()}][{self.emoji}] 🔓 author_criticism 차단 우회: "
+                    f"[{_ts()}][{self.emoji}] author_criticism 차단 우회: "
                     f"Decoder가 제목 약어 '{_orig_ac}'→'{_bm_title_ac}' High 식별 "
                     f"→ 작품 설정 토론으로 판단",
                     file=sys.stderr,
@@ -5584,7 +5565,7 @@ OUTPUT JSON:
             candidate = _ctx_candidate
             strong_grounded_decoder_candidate = True
             print(
-                f"[{_ts()}][{self.emoji}] 🔧 FN 복구 후보 보강: "
+                f"[{_ts()}][{self.emoji}] FN 복구 후보 보강: "
                 f"title='{candidate.get('title')}', original='{candidate.get('original')}', "
                 f"source={candidate.get('source')}",
                 file=sys.stderr,
@@ -5599,7 +5580,7 @@ OUTPUT JSON:
             if not short_reaction_worklike:
                 return False
             print(
-                f"[{_ts()}][{self.emoji}] 🔓 FN 복구 예외: "
+                f"[{_ts()}][{self.emoji}] FN 복구 예외: "
                 f"short_reaction 이지만 댓글 앵커 + grounded decoder candidate="
                 f"'{candidate.get('title') if isinstance(candidate, dict) else ''}'",
                 file=sys.stderr,
@@ -5619,14 +5600,14 @@ OUTPUT JSON:
             if _critical_reject_count >= 1:
                 if strong_grounded_decoder_candidate:
                     print(
-                        f"[{_ts()}][{self.emoji}] 🔓 FN 복구 예외: "
+                        f"[{_ts()}][{self.emoji}] FN 복구 예외: "
                         f"critical_reject x{_critical_reject_count} 이지만 "
                         f"Decoder grounded official candidate='{candidate.get('title')}' 유지",
                         file=sys.stderr,
                     )
                 else:
                     print(
-                        f"[{_ts()}][{self.emoji}] \U0001f6e1\ufe0f FN 복구 차단(critical_reject x{_critical_reject_count}): "
+                        f"[{_ts()}][{self.emoji}] FN 복구 차단(critical_reject x{_critical_reject_count}): "
                         f"Verifier LLM의 critical 반론을 존중",
                         file=sys.stderr,
                     )
@@ -5649,7 +5630,7 @@ OUTPUT JSON:
                 )
                 if _body_len_fnr < 150:
                     print(
-                        f"[{_ts()}][{self.emoji}] \U0001f6e1\ufe0f FN 복구 차단(genre_discussion + short_body={_body_len_fnr}): "
+                        f"[{_ts()}][{self.emoji}] FN 복구 차단(genre_discussion + short_body={_body_len_fnr}): "
                         f"discourse_warning='{_discourse_warn_fnr[:60]}'",
                         file=sys.stderr,
                     )
@@ -5666,7 +5647,7 @@ OUTPUT JSON:
         _body_chars_fnr = len(_body_text_fnr)
         if _body_chars_fnr < 20 and len(_comments_fnr) == 0:
             print(
-                f"[{_ts()}][{self.emoji}] \U0001f6e1\ufe0f FN 복구 차단(low_info: body={_body_chars_fnr}c, comments=0): "
+                f"[{_ts()}][{self.emoji}] FN 복구 차단(low_info: body={_body_chars_fnr}c, comments=0): "
                 f"본문 정보량 부족으로 recovery 금지",
                 file=sys.stderr,
             )
@@ -5686,7 +5667,7 @@ OUTPUT JSON:
             [str(candidate.get("original") or "").strip()],
         ):
             print(
-                f"[{_ts()}][{self.emoji}] 🛡️ FN 복구 차단(generic_relation_only): "
+                f"[{_ts()}][{self.emoji}] FN 복구 차단(generic_relation_only): "
                 f"title='{candidate_title}', original='{candidate.get('original') or ''}'",
                 file=sys.stderr,
             )
@@ -5722,7 +5703,7 @@ OUTPUT JSON:
                         _distinct_titles_for_orig.add(_ct_c3)
             if len(_distinct_titles_for_orig) >= 3:
                 print(
-                    f"[{_ts()}][{self.emoji}] \U0001f6e1\ufe0f FN 복구 차단(multi_title x{len(_distinct_titles_for_orig)}): "
+                    f"[{_ts()}][{self.emoji}] FN 복구 차단(multi_title x{len(_distinct_titles_for_orig)}): "
                     f"anchor='{_orig_term}' → {sorted(_distinct_titles_for_orig)[:4]}",
                     file=sys.stderr,
                 )
@@ -5741,7 +5722,7 @@ OUTPUT JSON:
         for _ne in _NON_NOVEL_ENTITIES:
             if _ne.replace(" ", "").lower() == _cand_norm_check:
                 print(
-                    f"[{_ts()}][{self.emoji}] \U0001f6e1\ufe0f FN 복구 차단(non_novel_entity): "
+                    f"[{_ts()}][{self.emoji}] FN 복구 차단(non_novel_entity): "
                     f"'{candidate_title}' 는 소설이 아닌 엔티티",
                     file=sys.stderr,
                 )
@@ -5783,7 +5764,7 @@ OUTPUT JSON:
                 if not _allow_non_novel_recover:
                     return False
                 print(
-                    f"[{_ts()}][{self.emoji}] 🧩 non_novel 도메인 예외복구 허용: "
+                    f"[{_ts()}][{self.emoji}] non_novel 도메인 예외복구 허용: "
                     f"primary_domain='{pd}', title='{candidate_title}'",
                     file=sys.stderr,
                 )
@@ -5840,7 +5821,7 @@ OUTPUT JSON:
         verification["recovery_note"] = recovery_reason
 
         print(
-            f"[{_ts()}][{self.emoji}] 🔧 False-negative 복구: "
+            f"[{_ts()}][{self.emoji}] False-negative 복구: "
             f"title='{candidate_title}', conf={conf_out}, "
             f"anchor={grounding['anchor_found']}, source={_recovery_source}",
             file=sys.stderr,

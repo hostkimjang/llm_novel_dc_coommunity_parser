@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 import re
 import struct
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 
 WINDOWS_HANDLE_RECEIPT_SCHEMA = "p0_windows_fixed_directory_handle_receipt_v1"
@@ -178,8 +178,7 @@ class _DirectoryEntry:
     reparse_tag: int
 
     def stable_projection(self) -> dict[str, Any]:
-        # Last-access time is deliberately excluded: a read can legitimately
-        # update it on volumes where last-access tracking is enabled.
+        # 읽기만 해도 마지막 접근 시각이 바뀌는 볼륨이 있어 비교에서 제외한다.
         return {
             "name": self.name,
             "file_id": self.file_id,
@@ -631,7 +630,7 @@ def _read_handle_exact(api: _Win32, handle: int, expected_size: int, label: str)
 
 
 def _snapshot_stable(before: _ObjectSnapshot, after: _ObjectSnapshot) -> bool:
-    # LastAccessTime may change because this verifier read the file itself.
+    # 검증기가 파일을 읽으면서 LastAccessTime이 바뀔 수 있다.
     before_basic = (before.basic[0], before.basic[2], before.basic[3], before.basic[4])
     after_basic = (after.basic[0], after.basic[2], after.basic[3], after.basic[4])
     return (
@@ -686,9 +685,8 @@ def _assert_direct_final_path_descendant(
     parent_final_path: str, child_final_path: str, label: str
 ) -> None:
     prefix = parent_final_path.rstrip("\\") + "\\"
-    # Both values come from GetFinalPathNameByHandleW on the same volume, so
-    # their normalized component casing must be identical.  Exact prefixing
-    # also avoids Unicode case-fold length ambiguities during boundary slicing.
+    # 두 값은 같은 볼륨에서 GetFinalPathNameByHandleW로 얻었으므로 정규화된 경로의 대소문자도 같아야 한다.
+    # 접두사를 그대로 대조해 유니코드 대소문자 변환으로 경계 위치가 달라지는 문제를 피한다.
     if not child_final_path.startswith(prefix):
         raise P0WindowsFixedDirectoryError(
             f"{label} is outside its pinned parent final path"
@@ -889,10 +887,8 @@ def read_windows_fixed_p0_packet_directory(
                 }
             )
 
-        # Reopen the lexical root while the original root and every ancestor
-        # handle are still held.  The second handle proves that the caller's
-        # namespace still resolves to the pinned object, rather than merely
-        # showing that the first handle continued to reference an old object.
+        # 기존 루트와 상위 경로의 모든 핸들을 유지한 채 입력 경로로 루트를 다시 연다.
+        # 두 번째 핸들을 통해 호출자의 경로가 여전히 처음 고정한 객체를 가리키는지 확인한다.
         root_reopened = stack.enter_context(
             _open_handle(api, root_path, directory=True, read_data=False)
         )
@@ -1050,8 +1046,7 @@ def bind_windows_fixed_packet_observation(
     try:
         packet_manifest = json.loads(observation.manifest_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:  # pragma: no cover
-        # The pure byte validator has already rejected this case; keep this
-        # defensive branch fail-closed if its contract ever changes.
+        # 바이트 검증기가 이미 거부하는 경우지만 규칙이 바뀌어도 여기서 다시 차단한다.
         raise P0WindowsFixedDirectoryError(
             "validated packet manifest could not be projected"
         ) from exc
@@ -1098,8 +1093,7 @@ def bind_windows_fixed_packet_observation(
             )
         handle_by_name[name] = value
 
-    # Check member/raw diagnostics first to preserve the established precise
-    # mismatch error, then authenticate the complete presented receipt.
+    # 기존의 구체적인 불일치 사유가 남도록 구성원과 원본을 먼저 검사한 뒤 제출된 증빙 전체를 인증한다.
     if (
         not isinstance(declared_handle_receipt_sha, str)
         or not _SHA256.fullmatch(declared_handle_receipt_sha)
@@ -1203,8 +1197,7 @@ def validate_windows_fixed_p0_packet_directory(
 ) -> dict[str, Any]:
     """Handle-read the packet, then bind it to the pure byte validator."""
 
-    # Preserve fail-close ordering: a malformed manifest pin is rejected
-    # before any filesystem access, just as it was before bind extraction.
+    # 연결 로직을 분리하기 전과 같이 명세 고정값의 형식이 잘못되면 파일 시스템에 접근하기 전에 거부한다.
     if not isinstance(expected_manifest_sha256, str) or not _SHA256.fullmatch(
         expected_manifest_sha256
     ):

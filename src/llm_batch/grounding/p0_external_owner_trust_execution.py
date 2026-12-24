@@ -1297,8 +1297,7 @@ def _validate_nonce_inventory(nonce_dir: Path) -> None:
                 raise P0ExternalOwnerTrustExecutionError(
                     "nonce ledger contains a noncanonical entry name"
                 )
-            # Windows ``DirEntry.stat`` can report ``st_nlink=0`` even though
-            # ``os.lstat`` returns the kernel-observed link count correctly.
+            # Windows에서는 os.lstat가 실제 링크 수를 반환해도 DirEntry.stat의 st_nlink가 0일 수 있다.
             entry_info = os.lstat(entry.path)
             if (
                 not entry.is_file(follow_symlinks=False)
@@ -1341,8 +1340,7 @@ def _hold_nonce_directory(nonce_dir: Path) -> Iterator[int | None]:
         close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
         close_handle.argtypes = [ctypes.c_void_p]
         close_handle.restype = ctypes.c_int
-        # Deliberately omit FILE_SHARE_DELETE. While this handle is live,
-        # rename/delete replacement of the pinned ledger directory is denied.
+        # 핸들을 유지하는 동안 고정한 원장 디렉터리의 이름 변경과 교체를 막기 위해 FILE_SHARE_DELETE를 제외한다.
         handle = create_file(
             os.fspath(nonce_dir),
             0x0080,  # FILE_READ_ATTRIBUTES

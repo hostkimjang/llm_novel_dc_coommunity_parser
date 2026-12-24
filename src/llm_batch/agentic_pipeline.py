@@ -78,9 +78,17 @@ from .domain.rules import (
     surface_expression_reread_public_notes,
     is_novel_domain,
     is_non_novel_domain,
+    strip_tracking_query,
 )
 from .llm.client import LLMClient
+from .search.character_age import CHARACTER_AGE_QUERY, character_age_protagonist_pattern
 from .search.client import MCPClient
+from .search.failure_cause import (
+    FAILURE_CAUSE_LIMIT_PER_POST,
+    compact_headless_diagnostics,
+    search_exception_detail,
+    summarize_search_failure,
+)
 from .domain.alias_learning import (
     alias_source_from_context, build_alias_learning_terms, capture_alias_source,
 )
@@ -88,6 +96,15 @@ from .domain.batch_context import (
     BATCH_CONTEXT_LEARNING_ENVELOPE_SCHEMA,
     BatchContextMemory,
     normalize_batch_context_learning_envelope,
+)
+from .domain.confidence import (
+    canonical_confidence_label,
+    confidence_at_least,
+    confidence_is,
+    confidence_label_from_rank,
+    confidence_rank,
+    confidence_unit_score,
+    normalize_confidence_label,
 )
 from .grounding.candidate_audit import (
     TITLE_LED_WORK_CONSUMPTION_RE,
@@ -114,7 +131,6 @@ from .grounding.claim_scope_contract import (
 from .grounding.context_projection_contract import (
     ExpertSignals,
     RowState,
-    filter_entity_roles,
     project_context_native,
     NativeRawLine, NativeSourceCarrier, NativeSignalOrigin,
     render_context_block,
@@ -159,14 +175,13 @@ from .promotion_gate import (
     candidate_inventory_evidence_from_sources,
     edition_markers_in_text,
     edition_markers_for_candidate_from_sources,
-    edition_current_relation_from_sources,
+    unnamed_edition_suffix_markers,
     EditionPublicationState,
     EvidenceRecord,
     GroundingState,
     PublishContract,
     SemanticPublicationState,
     ScopeState,
-    apply_publish_contract,
     evaluate_publish_contract,
     normalize_blocked_resolution_state,
     semantic_publication_state_from_dict,
@@ -178,7 +193,7 @@ from .runtime.pipeline_stage_shadow import PipelineSearchStageShadow
 from .runtime.pipeline_stage_runtime_adapter import PipelineSearchRuntimeShadowAdapter
 from .experts.utils import (
     _ts, set_worker_context,
-    _norm_domain_text, _detect_domain_groups, _has_domain_conflict_for_mapping,
+    _detect_domain_groups, _has_domain_conflict_for_mapping,
     _has_curated_alias_work_discussion_cue,
     KNOWN_TITLE_ABBREVIATIONS,
     _DOMAIN_SIGNAL_GROUPS,
@@ -1197,6 +1212,8 @@ class AgenticPipeline:
             "direct_search_count": 0,
             "direct_search_providers": [],
             "direct_search_errors": [],
+            "search_request_id": "",
+            "headless_error": "",
             "suppressed_degraded_zero": False,
         }
         if receipt_digest:
@@ -1288,7 +1305,7 @@ class AgenticPipeline:
             with self._search_cache_lock:
                 self._last_search_meta = dict(search_meta)
             print(
-                  f"[{_ts()}] 🔁 검색 캐시 히트: '{query}' -> {len(cached_results)}건 "
+                  f"[{_ts()}] 검색 캐시 히트: '{query}' -> {len(cached_results)}건 "
                   f"(hit {hit_count}/{hit_count + miss_count})",
                   file=sys.stderr)
             self._observe_search_stage_shadow(query, purpose, cached_results, search_meta, stage_started)
@@ -1337,7 +1354,7 @@ class AgenticPipeline:
             with self._search_cache_lock:
                 self._last_search_meta = dict(search_meta)
             print(
-                f"[{_ts()}] 🛑 검색 degraded-zero 재시도 억제: '{query}' "
+                f"[{_ts()}] [STOP] 검색 degraded-zero 재시도 억제: '{query}' "
                 f"(suppressed_hit {suppression_hit_count})",
                 file=sys.stderr,
             )
@@ -1350,7 +1367,7 @@ class AgenticPipeline:
         if _consecutive_degraded >= 3:
             _backoff_sec = min(2.0, 0.5 * _consecutive_degraded)
             print(
-                f"[{_ts()}] ⏳ 검색 적응 백오프: {_backoff_sec:.1f}s "
+                f"[{_ts()}] 검색 적응 백오프: {_backoff_sec:.1f}s "
                 f"(연속저하 {_consecutive_degraded}회)",
                 file=sys.stderr,
             )
@@ -1378,6 +1395,10 @@ class AgenticPipeline:
                 self._observe_search_stage_shadow(query, purpose, [], search_meta, stage_started)
                 return [], dict(search_meta)
             results = raw.get("results", []) if isinstance(raw, dict) else []
+            same_shard_character_age_recovered = (
+                purpose_key == "character_age_probe" and isinstance(raw, dict)
+                and raw.get("same_shard_character_age_recovered") is True
+            )
             if isinstance(raw, dict):
                 raw_status = str(
                     raw.get("status") or raw.get("error_status") or ""
@@ -1422,6 +1443,9 @@ class AgenticPipeline:
                         "headless_reason": raw.get("headless_reason") or "",
                         "headless_count": int(raw.get("headless_count") or 0),
                         "headless_blocked": bool(raw.get("headless_blocked")),
+                        "headless_error": str(raw.get("headless_error") or "")[:300],
+                        "headless_diagnostics": compact_headless_diagnostics(raw.get("headless_diagnostics")),
+                        "search_request_id": str(raw.get("search_request_id") or "")[:64],
                         "fallback_recovered": bool(raw.get("fallback_recovered")),
                         "degraded_recovered": bool(raw.get("degraded_recovered")),
                         "direct_search_used": bool(raw.get("direct_search_used")),
@@ -1466,11 +1490,13 @@ class AgenticPipeline:
                         self._consecutive_degraded += 1
                         _current_consecutive = self._consecutive_degraded
                     print(
-                        f"[{_ts()}] ⚠️ 검색 품질 저하 감지: query='{query}', "
+                        f"[{_ts()}] [WARN] 검색 품질 저하 감지: query='{query}', "
                         f"attempts={search_meta['attempts']}, "
                         f"degraded={search_meta['degraded']}, "
                         f"possible_throttle={search_meta['possible_throttle']}, "
-                        f"consecutive_degraded={_current_consecutive}",
+                        f"consecutive_degraded={_current_consecutive}, "
+                        f"id={search_meta.get('search_request_id') or '-'}, "
+                        f"cause={summarize_search_failure(search_meta) or '-'}",
                         file=sys.stderr,
                     )
                 elif results:
@@ -1501,9 +1527,12 @@ class AgenticPipeline:
                     content = content[:max_content] + "..."
                 compact_row = {
                     "title": item.get("title"),
-                    "url": item.get("url"),
+                    # 추적용 쿼리(노벨피아 ?sid= 등)는 검색 근거와 공식 URL로 이어지지 않게 여기서 지운다.
+                    "url": strip_tracking_query(item.get("url")),
                     "content": content,
                 }
+                if same_shard_character_age_recovered and item.get("engine") == "naver":
+                    compact_row["_same_shard_character_age_recovered"] = True
                 if (
                     source_binding is not None
                     and (
@@ -1561,16 +1590,19 @@ class AgenticPipeline:
                 self._last_search_meta = dict(search_meta)
             if not _cache_zero_ok:
                 print(
-                    f"[{_ts()}] 🧹 빈결과 캐시 생략: query='{query}', "
+                    f"[{_ts()}] 빈결과 캐시 생략: query='{query}', "
                     f"raw_total={search_meta.get('raw_total')}, "
                     f"lang_filtered={search_meta.get('lang_filtered')}, "
                     f"degraded={search_meta.get('degraded')}, "
-                    f"suppressed_next={_suppress_degraded_zero_ok}",
+                    f"suppressed_next={_suppress_degraded_zero_ok}, "
+                    f"id={search_meta.get('search_request_id') or '-'}, "
+                    f"cause={summarize_search_failure(search_meta) or '-'}",
                     file=sys.stderr,
                 )
             self._observe_search_stage_shadow(query, purpose, compacted, search_meta, stage_started)
             return compacted, dict(search_meta)
         except Exception as e:
+            error_detail = search_exception_detail(e)
             search_meta.update(
                 {
                     "degraded": True,
@@ -1578,11 +1610,19 @@ class AgenticPipeline:
                     "enumeration_finished": False,
                     "error_status": "ERROR",
                     "error": str(e),
+                    "error_type": type(e).__name__,
+                    "error_detail": error_detail,
+                    "search_request_id": str(error_detail.get("search_request_id") or ""),
                 }
             )
             with self._search_cache_lock:
                 self._last_search_meta = dict(search_meta)
-            print(f"[{_ts()}] 🔎 검색 오류: {e}", file=sys.stderr)
+            print(
+                f"[{_ts()}] 검색 오류: {summarize_search_failure(search_meta) or e} "
+                f"(query='{query}', id={search_meta.get('search_request_id') or '-'}, "
+                f"endpoint={error_detail.get('url') or '-'})",
+                file=sys.stderr,
+            )
             self._observe_search_stage_shadow(query, purpose, [], search_meta, stage_started)
             return [], dict(search_meta)
 
@@ -1926,7 +1966,7 @@ class AgenticPipeline:
                 cached_meta = self._url_fetch_cache_meta.get(cache_key)
                 total = self._url_fetch_cache_hits + self._url_fetch_cache_misses
                 print(
-                    f"[{_ts()}] 🔁 fetch 캐시 히트: {url[:80]} "
+                    f"[{_ts()}] fetch 캐시 히트: {url[:80]} "
                     f"(hit {self._url_fetch_cache_hits}/{total})",
                     file=sys.stderr,
                 )
@@ -1959,7 +1999,7 @@ class AgenticPipeline:
                     self._url_fetch_cache_meta[cache_key] = dict(disk_meta)
                 total = self._url_fetch_cache_hits + self._url_fetch_cache_misses
             print(
-                f"[{_ts()}] 🔁 fetch 디스크 캐시 히트: {url[:80]} "
+                f"[{_ts()}] fetch 디스크 캐시 히트: {url[:80]} "
                 f"(hit {self._url_fetch_cache_hits}/{total})",
                 file=sys.stderr,
             )
@@ -2038,7 +2078,7 @@ class AgenticPipeline:
                 cached_meta = self._url_fetch_cache_meta.get(cache_key)
                 total = self._url_fetch_cache_hits + self._url_fetch_cache_misses
                 print(
-                    f"[{_ts()}] 🔁 fetch 대기 후 캐시 히트: {url[:80]} "
+                    f"[{_ts()}] fetch 대기 후 캐시 히트: {url[:80]} "
                     f"(hit {self._url_fetch_cache_hits}/{total})",
                     file=sys.stderr,
                 )
@@ -2145,7 +2185,7 @@ class AgenticPipeline:
                     "degraded": True,
                 }
             )
-            print(f"[{_ts()}] 🔗 fetch error: {url} -> {e}", file=sys.stderr)
+            print(f"[{_ts()}] fetch error: {url} -> {e}", file=sys.stderr)
             return None, dict(fetch_meta)
         finally:
             with self._url_fetch_cache_lock:
@@ -2167,7 +2207,7 @@ class AgenticPipeline:
             return True
         if not self._vlm_warning_emitted:
             print(
-                f"[{_ts()}] ⚠️ VLM/OCR는 remote vLLM 경로에서만 지원됩니다. "
+                f"[{_ts()}] [WARN] VLM/OCR는 remote vLLM 경로에서만 지원됩니다. "
                 f"(backend='{backend or '?'}', server_type='{server_type or '?'}') -> 텍스트 경로로 계속 진행",
                 file=sys.stderr,
             )
@@ -3920,7 +3960,7 @@ class AgenticPipeline:
         guarded["ocr_text"] = ""
         guarded["work_cues"] = []
         guarded["evidence_type"] = "unknown"
-        if str(guarded.get("confidence") or "").strip() not in {"None", "Low"}:
+        if not confidence_is(str(guarded.get("confidence") or "").strip(), "none", "low"):
             guarded["confidence"] = "Low"
         guarded["visual_summary"] = (
             "웹소설 플랫폼 앱 목록/홈 화면 캡처로 보입니다. 노출된 작품 제목들은 배경 목록이며 "
@@ -4031,7 +4071,7 @@ class AgenticPipeline:
             if self._truncate_vlm_text(item, 140)
         ]
         print(
-            f"[{_ts()}] 🖼️ VLM chunk result: post_id={post_dict.get('post_id')} "
+            f"[{_ts()}] VLM chunk result: post_id={post_dict.get('post_id')} "
             f"chunk={chunk_idx}/{chunk_count}, images={len(images)}"
             + (f", summary={chunk_summary}" if chunk_summary else ""),
             file=sys.stderr,
@@ -4093,7 +4133,7 @@ class AgenticPipeline:
     def _log_vlm_merged_result(self, *, post_dict: Dict[str, Any], merged_images: List[Dict[str, Any]]) -> None:
         summary = self._truncate_vlm_text(post_dict.get("image_enrichment_summary"), 240)
         print(
-            f"[{_ts()}] 🖼️ VLM merged evidence: post_id={post_dict.get('post_id')} "
+            f"[{_ts()}] VLM merged evidence: post_id={post_dict.get('post_id')} "
             f"images={len(merged_images)}"
             + (f", summary={summary}" if summary else ""),
             file=sys.stderr,
@@ -4255,16 +4295,7 @@ class AgenticPipeline:
 
     @staticmethod
     def _normalize_vlm_confidence(value: Any) -> str:
-        label = str(value or "").strip().lower()
-        mapping = {
-            "max": "Max",
-            "high": "High",
-            "medium": "Medium",
-            "mid": "Medium",
-            "low": "Low",
-            "none": "None",
-        }
-        return mapping.get(label, "None")
+        return canonical_confidence_label(value)
 
     def _normalize_vlm_chunk_response(
         self,
@@ -4400,8 +4431,8 @@ class AgenticPipeline:
 
     def _merge_vlm_item(self, base: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
         merged = dict(base)
-        current_rank = {"None": 0, "Low": 1, "Medium": 2, "High": 3, "Max": 4}.get(str(base.get("confidence") or "None"), 0)
-        incoming_rank = {"None": 0, "Low": 1, "Medium": 2, "High": 3, "Max": 4}.get(str(incoming.get("confidence") or "None"), 0)
+        current_rank = confidence_rank(base.get("confidence"), numeric=False)
+        incoming_rank = confidence_rank(incoming.get("confidence"), numeric=False)
         incoming_has_text_evidence = bool(
             str(incoming.get("ocr_text") or "").strip()
             or str(incoming.get("explicit_work_title") or "").strip()
@@ -4590,6 +4621,11 @@ class AgenticPipeline:
                 new_blocks.extend(by_index[idx])
         post_data["content_blocks"] = new_blocks
 
+    def _emit_worker_activity(self, post_id, activity, state):
+        emit = getattr(getattr(self, "orchestrator", None), "_emit_worker_activity", None)
+        if emit is not None:
+            emit(post_id, activity, state)
+
     def _maybe_enrich_post_images(
         self,
         *,
@@ -4617,50 +4653,72 @@ class AgenticPipeline:
         limitations: List[str] = []
         total_bytes = 0
 
-        for image in image_blocks:
-            post_dict["image_fetch_count"] += 1
-            fetched = self._fetch_image_binary(
-                source_url=str(image.get("source_url") or ""),
-                referer=referer,
-                fetch_cache=fetch_cache,
-            )
-            if not isinstance(fetched, dict):
-                limitations.append(f"fetch_missing:{image.get('source_url')}")
-                continue
-            if fetched.get("error"):
-                limitations.append(str(fetched.get("error")))
-                continue
-            size = int(fetched.get("size") or 0)
-            if total_bytes + size > self.vlm_max_total_bytes:
-                limitations.append(
-                    f"total_image_budget_exceeded:{self.vlm_max_total_bytes}:{image.get('source_url')}:{size}"
+        post_id = post_dict.get("post_id")
+        self._emit_worker_activity(post_id, "image_fetch", "start")
+        try:
+            for image in image_blocks:
+                post_dict["image_fetch_count"] += 1
+                fetched = self._fetch_image_binary(
+                    source_url=str(image.get("source_url") or ""),
+                    referer=referer,
+                    fetch_cache=fetch_cache,
                 )
-                continue
-            total_bytes += size
-            post_dict["image_fetch_success"] += 1
-            fetched_images.append(
-                {
-                    **image,
-                    "mime_type": fetched.get("mime_type") or "image/jpeg",
-                    "data": fetched.get("data") or b"",
-                    "size": size,
-                    "width": fetched.get("width"),
-                    "height": fetched.get("height"),
-                }
-            )
+                if not isinstance(fetched, dict):
+                    limitations.append(f"fetch_missing:{image.get('source_url')}")
+                    continue
+                if fetched.get("error"):
+                    limitations.append(str(fetched.get("error")))
+                    continue
+                size = int(fetched.get("size") or 0)
+                if total_bytes + size > self.vlm_max_total_bytes:
+                    limitations.append(
+                        f"total_image_budget_exceeded:{self.vlm_max_total_bytes}:{image.get('source_url')}:{size}"
+                    )
+                    continue
+                total_bytes += size
+                post_dict["image_fetch_success"] += 1
+                fetched_images.append(
+                    {
+                        **image,
+                        "mime_type": fetched.get("mime_type") or "image/jpeg",
+                        "data": fetched.get("data") or b"",
+                        "size": size,
+                        "width": fetched.get("width"),
+                        "height": fetched.get("height"),
+                    }
+                )
+        finally:
+            self._emit_worker_activity(post_id, "image_fetch", "done")
 
         post_dict["vlm_total_bytes"] = total_bytes
         if not fetched_images:
             post_dict["image_enrichment_limitations"] = list(dict.fromkeys(limitations))
             return post_dict
 
+        self._emit_worker_activity(post_id, "image_analysis", "start")
+        try:
+            return self._analyze_fetched_post_images(
+                post_dict, comments, fetched_images, limitations, image_count=len(image_blocks),
+            )
+        finally:
+            self._emit_worker_activity(post_id, "image_analysis", "done")
+
+    def _analyze_fetched_post_images(
+        self,
+        post_dict: Dict[str, Any],
+        comments: List[str],
+        fetched_images: List[Dict[str, Any]],
+        limitations: List[str],
+        *,
+        image_count: int,
+    ) -> Dict[str, Any]:
         chunks = self._chunk_vlm_images(fetched_images)
         merged_by_url: Dict[str, Dict[str, Any]] = {}
         chunk_summaries: List[str] = []
         for chunk_idx, chunk in enumerate(chunks):
             chunk_total_bytes = sum(max(0, int(item.get("size") or 0)) for item in chunk)
             print(
-                f"[{_ts()}] 🖼️ VLM chunk request: post_id={post_dict.get('post_id')} "
+                f"[{_ts()}] VLM chunk request: post_id={post_dict.get('post_id')} "
                 f"chunk={chunk_idx + 1}/{len(chunks)}, images={len(chunk)}, bytes={chunk_total_bytes}",
                 file=sys.stderr,
             )
@@ -4681,7 +4739,7 @@ class AgenticPipeline:
             alias_conflict_retry = (
                 image_title_alias_conflict_retry_records(
                     normalized, post_dict, KNOWN_TITLE_ABBREVIATIONS or {}
-                ) if self.enable_ocr and len(image_blocks) == 1 else []
+                ) if self.enable_ocr and image_count == 1 else []
             )
             if self._should_retry_vlm_ocr_chunk(normalized) or alias_conflict_retry:
                 if alias_conflict_retry:
@@ -4690,7 +4748,7 @@ class AgenticPipeline:
                         "conflicts": alias_conflict_retry, "first_read": normalized,
                     }, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
                 print(
-                    f"[{_ts()}] 🖼️ VLM OCR retry request: post_id={post_dict.get('post_id')} "
+                    f"[{_ts()}] VLM OCR retry request: post_id={post_dict.get('post_id')} "
                     f"chunk={chunk_idx + 1}/{len(chunks)}, images={len(chunk)}",
                     file=sys.stderr,
                 )
@@ -4798,7 +4856,7 @@ class AgenticPipeline:
         self._inject_image_enrichment_blocks(post_dict)
         self._log_vlm_merged_result(post_dict=post_dict, merged_images=merged_images)
         print(
-            f"[{_ts()}] 🖼️ VLM image enrichment: post_id={post_dict.get('post_id')} "
+            f"[{_ts()}] VLM image enrichment: post_id={post_dict.get('post_id')} "
             f"fetch={post_dict['image_fetch_success']}/{post_dict['image_fetch_count']}, "
             f"chunks={post_dict['vlm_chunks_sent']}, total_bytes={post_dict['vlm_total_bytes']}",
             file=sys.stderr,
@@ -5246,7 +5304,7 @@ class AgenticPipeline:
         set_worker_context(self.worker_id, self.parallel_count)
         
         print(f"\n{'='*70}", file=sys.stderr)
-        print(f"[{_ts()}] 🚀 Agentic Pipeline start: Post {post_id} - {post.title[:50]}...", file=sys.stderr)
+        print(f"[{_ts()}] Agentic Pipeline start: Post {post_id} - {post.title[:50]}...", file=sys.stderr)
         print(f"{'='*70}", file=sys.stderr)
         
         # Prepare post payload for experts
@@ -5276,10 +5334,17 @@ class AgenticPipeline:
         post_dict = self._maybe_enrich_post_images(post_dict=post_dict, comments=comments)
         ctx = None
         
+        preparing_result = False
+
         try:
             # Run orchestrator
             community_kwargs = {"community_knowledge_context": community_receipt,
                                 "community_knowledge_original_inputs": original_source_inputs} if community_receipt is not None else {}
+            reviewed_work, _ = self._match_reviewed_work_source(
+                ConversationContext(post_id=post_id, post_data=post_dict, comments=comments),
+            )
+            if reviewed_work is not None:
+                community_kwargs["reviewed_work"] = reviewed_work
             ctx = self.orchestrator.process(
                 post_data=post_dict,
                 comments=comments,
@@ -5344,6 +5409,8 @@ class AgenticPipeline:
                             f"{type(_dump_exc).__name__}: {_dump_exc}",
                             file=sys.stderr,
                         )
+            self._emit_worker_activity(post_id, "result_prepare", "start")
+            preparing_result = True
             try:
                 result = self._context_to_output(ctx)
                 result.batch_context_learning_envelope = (
@@ -5393,7 +5460,7 @@ class AgenticPipeline:
             
             # Token usage summary
             if hasattr(ctx, 'token_usage'):
-                print(f"\n[{_ts()}] 📊 Post {post_id} token usage", file=sys.stderr)
+                print(f"\n[{_ts()}] Post {post_id} token usage", file=sys.stderr)
                 print(f"  prompt_tokens:     {ctx.token_usage['prompt_tokens']:,}", file=sys.stderr)
                 print(f"  completion_tokens: {ctx.token_usage['completion_tokens']:,}", file=sys.stderr)
                 print(f"  total_tokens:      {ctx.token_usage['total_tokens']:,}", file=sys.stderr)
@@ -5416,7 +5483,7 @@ class AgenticPipeline:
             
         except Exception as e:
             elapsed = time.time() - start_time
-            print(f"[{_ts()}] ❌ processing error ({elapsed:.1f}s): {e}", file=sys.stderr)
+            print(f"[{_ts()}] [ERR] processing error ({elapsed:.1f}s): {e}", file=sys.stderr)
             import traceback
             traceback.print_exc(file=sys.stderr)
             result = self._attach_community_knowledge(self._attach_candidate_retrieval_shadow(
@@ -5426,6 +5493,9 @@ class AgenticPipeline:
             result = self._attach_candidate_reranker_shadow(result, candidate_reranker_receipt)
             result = self._attach_candidate_calibration_observations(result, candidate_capture, candidate_calibration_receipt)
             return self._attach_candidate_inference(result, candidate_inference_observation)
+        finally:
+            if preparing_result:
+                self._emit_worker_activity(post_id, "result_prepare", "done")
     
     def _build_batch_context_learning_envelope(
         self,
@@ -5624,7 +5694,7 @@ class AgenticPipeline:
             )
             return
 
-        # 🆕 session_knowledge 저장 조건 완화:
+        # session_knowledge 저장 조건 완화:
         # character_mention 앵커가 있으면, 캐릭터가 검색에서 작품과 연결 검증됐을 가능성이 높으므로 저장 허용
         # 또한 제목에 key_term이 있고 그 key_term이 약칭으로 해석된 경우도 허용
         _has_character_anchor = anchor_found == "character_mention" and _strong_char_links
@@ -5656,16 +5726,7 @@ class AgenticPipeline:
             decoded_terms = []
 
         def _conf_rank(value: Any) -> int:
-            if isinstance(value, str):
-                return {
-                    "max": 4,
-                    "high": 3,
-                    "medium": 2,
-                    "mid": 2,
-                    "low": 1,
-                    "none": 0,
-                }.get(value.strip().lower(), 0)
-            return 0
+            return confidence_rank(value, numeric=False)
 
         current_conf_rank = _conf_rank(confidence)
 
@@ -6317,7 +6378,7 @@ class AgenticPipeline:
             if _norm_author_meta and _norm_author_meta != _raw_author_meta:
                 metadata["detected_author"] = _norm_author_meta
                 print(
-                    f"[{_ts()}] 🧹 detected_author 정규화: "
+                    f"[{_ts()}] detected_author 정규화: "
                     f"'{_raw_author_meta}' -> '{_norm_author_meta}'",
                     file=sys.stderr,
                 )
@@ -6353,7 +6414,7 @@ class AgenticPipeline:
         _arb_official_title = final_decision.get("official_title")
         _arb_official_novel_title = final_decision.get("official_novel_title")
         
-        # 🔧 꺾쇠 패턴 오버라이드: 게시글 제목에 <작품명>이 명시되어 있으면
+        # 꺾쇠 패턴 오버라이드: 게시글 제목에 <작품명>이 명시되어 있으면
         # _title_deliberately_null(제목 도용 차단에 의한 null)을 무시하고 복원
         _post_data = ctx.post_data or {}
         if _title_deliberately_null and _post_data:
@@ -6386,7 +6447,7 @@ class AgenticPipeline:
                     _title_deliberately_null = False
                     _arb_official_title = _vf_title_candidate
                     print(
-                        f"[{_ts()}] 🔧 꺾쇠 패턴 오버라이드: "
+                        f"[{_ts()}] 꺾쇠 패턴 오버라이드: "
                         f"<{_bkt_title}> 명시 + Verifier '{_vf_title_candidate}' 확인 "
                         f"→ _title_deliberately_null 해제",
                         file=sys.stderr,
@@ -6473,14 +6534,14 @@ class AgenticPipeline:
                         "raw_llm_title + official_url + question_plot_support",
                     )
                     print(
-                        f"[{_ts()}] 🔧 recommendation guard 오버라이드: "
+                        f"[{_ts()}] recommendation guard 오버라이드: "
                         f"title='{_raw_llm_title}', support_url='{_support_url}' "
                         f"→ _title_deliberately_null 해제",
                         file=sys.stderr,
                     )
                 elif _recommendation_override_ready:
                     print(
-                        f"[{_ts()}] 🛡️ recommendation guard 오버라이드 차단: "
+                        f"[{_ts()}] recommendation guard 오버라이드 차단: "
                         f"title='{_raw_llm_title}' semantic_seed_no_work direct anchor 없음",
                         file=sys.stderr,
                     )
@@ -6490,7 +6551,7 @@ class AgenticPipeline:
                     except Exception:
                         pass
                     print(
-                        f"[{_ts()}] 🛡️ recommendation guard 오버라이드 차단: "
+                        f"[{_ts()}] recommendation guard 오버라이드 차단: "
                         f"title_lookup/memory_query without direct resolution edge, "
                         f"title='{_raw_llm_title}'",
                         file=sys.stderr,
@@ -6536,7 +6597,7 @@ class AgenticPipeline:
                     vf_result["novel_identity"]["official_title"] = _contextual_null_title
                     vf_result["novel_identity"]["confidence"] = vf_result["novel_identity"].get("confidence") or "High"
                 print(
-                    f"[{_ts()}] 🔓 contextual alias official-detail null override: "
+                    f"[{_ts()}] contextual alias official-detail null override: "
                     f"title='{_contextual_null_title}', url='{_contextual_null_url or ''}' "
                     f"→ _title_deliberately_null 해제",
                     file=sys.stderr,
@@ -6591,7 +6652,7 @@ class AgenticPipeline:
                             _chosen = _arb_official_novel_title
                     official_title = _chosen
                     print(
-                        f"[{_ts()}] 🛡️ Arbiter title 충돌 해결: "
+                        f"[{_ts()}] Arbiter title 충돌 해결: "
                         f"official_novel_title='{_arb_official_novel_title}' vs official_title='{_arb_official_title}' "
                         f"→ '{official_title}' 선택(근거기반)",
                         file=sys.stderr,
@@ -6639,7 +6700,7 @@ class AgenticPipeline:
                         and (not _arb_in_post_dec)
                     ):
                         print(
-                            f"[{_ts()}] 🔄 Arbiter/Verifier 제목 충돌 교정: "
+                            f"[{_ts()}] Arbiter/Verifier 제목 충돌 교정: "
                             f"'{official_title}' -> '{_vf_title_dec}' "
                             f"(verifier_conf={_vf_conf_dec}, verifier_anchor={_vf_anchor_dec})",
                             file=sys.stderr,
@@ -6700,7 +6761,7 @@ class AgenticPipeline:
                 _title_corrected_from = _before_final_title_fix
             if official_title and self._is_platform_branding_title(official_title):
                 print(
-                    f"[{_ts()}] 🚫 platform branding title 제거: '{official_title}'",
+                    f"[{_ts()}] platform branding title 제거: '{official_title}'",
                     file=sys.stderr,
                 )
                 official_title = None
@@ -6724,7 +6785,7 @@ class AgenticPipeline:
             _trace_context_output("after_refine_final_title")
             if _refined_reason == "character_to_series" and _refined_title and _refined_title != official_title:
                 print(
-                    f"[{_ts()}] 🔄 캐릭터→작품 제목 교정: '{official_title}' -> '{_refined_title}'",
+                    f"[{_ts()}] 캐릭터→작품 제목 교정: '{official_title}' -> '{_refined_title}'",
                     file=sys.stderr,
                 )
                 official_title = _refined_title
@@ -6732,7 +6793,7 @@ class AgenticPipeline:
                 confidence = _refined_confidence or confidence
             elif _refined_reason == "author_new_work_null" and official_title:
                 print(
-                    f"[{_ts()}] 🛡️ 작가신작 제목 보류: '{official_title}' -> official_title=null",
+                    f"[{_ts()}] 작가신작 제목 보류: '{official_title}' -> official_title=null",
                     file=sys.stderr,
                 )
                 ctx._j7_shinwork_reason_fix = {
@@ -6746,7 +6807,7 @@ class AgenticPipeline:
                 _title_null_block_reasons.add("author_new_work_guard")
                 final_decision["discussion_type"] = "author_talk"
         
-        # 🆕 FIX: is_relevant=True + official_title=None → title_candidates에서 자동 승격
+        # FIX: is_relevant=True + official_title=None → title_candidates에서 자동 승격
         # Arbiter가 is_relevant=True로 판정했지만 LLM 출력에서 official_title을 세팅하지
         # 않은 경우(unresolved_title), Verifier/Decoder 후보 중 High confidence + 증거가
         # 있는 것을 자동 승격하여 resolved_title로 전환한다.
@@ -6760,12 +6821,12 @@ class AgenticPipeline:
                 if _p_conf:
                     confidence = _p_conf
                 print(
-                    f"[{_ts()}] 🏆 title 자동 승격: '{_p_title}' "
+                    f"[{_ts()}] title 자동 승격: '{_p_title}' "
                     f"(source={_p_src}, conf={_p_conf}, url={bool(_p_url)})",
                     file=sys.stderr,
                 )
 
-        # 🛡️ FIX: _title_deliberately_null + no title → 구조적 추출 시도 후 비관련 전환
+        # FIX: _title_deliberately_null + no title → 구조적 추출 시도 후 비관련 전환
         # Arbiter/Decoder가 신중하게 title=null을 결정한 경우,
         # 먼저 Gatekeeper possible_titles가 커뮤니티 검색 결과에 다수 등장하는지 확인.
         # LLM nondeterminism으로 생긴 오판을 구조적 증거로 보정.
@@ -6824,7 +6885,7 @@ class AgenticPipeline:
 
             if _skip_structural_rescue_reason:
                 print(
-                    f"[{_ts()}] 🛡️ 구조적 제목 추출 스킵: reason={_skip_structural_rescue_reason}",
+                    f"[{_ts()}] 구조적 제목 추출 스킵: reason={_skip_structural_rescue_reason}",
                     file=sys.stderr,
                 )
                 _multi_work_deliberated_release_title = ""
@@ -6896,7 +6957,7 @@ class AgenticPipeline:
                     if "multi_work_guard_released_by_deliberated_convergence" not in flags:
                         flags.append("multi_work_guard_released_by_deliberated_convergence")
                     print(
-                        f"[{_ts()}] 🧭 multi_work_guard 해제: "
+                        f"[{_ts()}] multi_work_guard 해제: "
                         f"deliberated character/setting convergence title='{official_title}'",
                         file=sys.stderr,
                     )
@@ -7016,7 +7077,7 @@ class AgenticPipeline:
                         _cand_norm = _struct_norm(_cand_str)
                         if _cand_norm in _author_alias_norms_struct:
                             print(
-                                f"[{_ts()}] 🛡️ 구조적 제목 추출 기각: '{_cand_str}' "
+                                f"[{_ts()}] 구조적 제목 추출 기각: '{_cand_str}' "
                                 f"— author alias 후보",
                                 file=sys.stderr,
                             )
@@ -7029,7 +7090,7 @@ class AgenticPipeline:
                             support_kinds=_support_kinds_struct,
                         ):
                             print(
-                                f"[{_ts()}] 🛡️ 구조적 제목 추출 기각: '{_cand_str}' "
+                                f"[{_ts()}] 구조적 제목 추출 기각: '{_cand_str}' "
                                 f"— explicit title support 부족 {_support_kinds_struct}",
                                 file=sys.stderr,
                             )
@@ -7046,7 +7107,7 @@ class AgenticPipeline:
                             break
 
             if _structural_title_rescued:
-                # 🛡️ 배심원 전원 비관련 시 구조적 추출 기각
+                # 배심원 전원 비관련 시 구조적 추출 기각
                 # Jury Panel 3명이 전원 irrelevant로 판정한 경우,
                 # 단순 검색 매칭보다 LLM 합의를 존중한다.
                 # (예: '엘루깐' = 캐릭터 그룹 약칭이지 소설 제목이 아님)
@@ -7057,7 +7118,7 @@ class AgenticPipeline:
                 _jury_rel_struct = _jury_v_struct.get("relevant", 0)
                 if _jury_irr_struct > 0 and _jury_rel_struct == 0:
                     print(
-                        f"[{_ts()}] 🛡️ 구조적 제목 추출 기각: '{_structural_title_rescued}' "
+                        f"[{_ts()}] 구조적 제목 추출 기각: '{_structural_title_rescued}' "
                         f"— 배심원 전원 비관련 ({_jury_rel_struct}:{_jury_irr_struct}), "
                         f"expert 합의 존중",
                         file=sys.stderr,
@@ -7074,7 +7135,7 @@ class AgenticPipeline:
                 ):
                     flags.append("structural_title_semantic_no_work_blocked")
                     print(
-                        f"[{_ts()}] 🛡️ 구조적 제목 추출 차단: "
+                        f"[{_ts()}] 구조적 제목 추출 차단: "
                         f"'{_structural_title_rescued}' — semantic no-work direct anchor 없음",
                         file=sys.stderr,
                     )
@@ -7086,14 +7147,14 @@ class AgenticPipeline:
                 is_relevant = True
                 confidence = "Low"
                 _title_deliberately_null = False
-                # 🆕 discussion_type도 work 타입으로 보정  
+                # discussion_type도 work 타입으로 보정
                 # (noise 유지 시 하류 일관성 보정에서 is_relevant=False로 리셋됨)
                 _raw_disc_type = str(final_decision.get("discussion_type") or "").lower()
                 if _raw_disc_type in ("noise", "off_topic", "community_banter", ""):
                     # final_decision의 discussion_type을 work type으로 강제 보정
                     final_decision["discussion_type"] = "general"
                 print(
-                    f"[{_ts()}] 🏗️ 구조적 제목 추출: '{_structural_title_rescued}' "
+                    f"[{_ts()}] 구조적 제목 추출: '{_structural_title_rescued}' "
                     f"(gatekeeper possible_titles + 커뮤니티 검색 증거 ≥2건) "
                     f"→ is_relevant=True 복원, discussion_type='{final_decision.get('discussion_type')}', "
                     f"title_deliberately_null 해제",
@@ -7150,7 +7211,7 @@ class AgenticPipeline:
                 # 공식 제목 미확인이라도 is_relevant=True를 유지한다.
                 # (DC 관습: "개돌 신작 초대남이 너무…"처럼 작가 약칭만 사용)
                 if _alias_bridge_keep:
-                    if confidence in ("High", "Medium"):
+                    if confidence_is(confidence, "high", "medium"):
                         confidence = "Low"
                     if str(final_decision.get("discussion_type") or "").strip().lower() in {
                         "noise",
@@ -7160,13 +7221,13 @@ class AgenticPipeline:
                     }:
                         final_decision["discussion_type"] = "general"
                     print(
-                        f"[{_ts()}] 🛡️ title_deliberately_null + alias_bridge_pending 예외: "
+                        f"[{_ts()}] title_deliberately_null + alias_bridge_pending 예외: "
                         f"anchor='{_alias_bridge_anchor}', is_relevant=True 유지 (제목 미확인)",
                         file=sys.stderr,
                     )
                 elif _author_talk_rescue:
                     # 작가 토론: title 없이 relevant 유지
-                    if confidence in ("High", "Medium"):
+                    if confidence_is(confidence, "high", "medium"):
                         confidence = "Low"
                     # Arbiter가 원문 신작의 서사·인물 비평을 확인한 경우에는
                     # 작가명 앵커만으로 이미 분리된 작품 담론을 되돌리지 않는다.
@@ -7176,7 +7237,7 @@ class AgenticPipeline:
                     ):
                         final_decision["discussion_type"] = "author_talk"
                     print(
-                        f"[{_ts()}] 🛡️ title_deliberately_null + author_talk 예외: "
+                        f"[{_ts()}] title_deliberately_null + author_talk 예외: "
                         f"작가='{_found_author_name}', is_relevant=True 유지 (제목 미확인)",
                         file=sys.stderr,
                     )
@@ -7212,7 +7273,7 @@ class AgenticPipeline:
                         )
                     )
                 ):
-                    if confidence in ("High", "Medium"):
+                    if confidence_is(confidence, "high", "medium"):
                         confidence = "Low"
                     if str(final_decision.get("discussion_type") or "").strip().lower() in {
                         "noise",
@@ -7222,7 +7283,7 @@ class AgenticPipeline:
                     }:
                         final_decision["discussion_type"] = "general"
                     print(
-                        f"[{_ts()}] 🛡️ title_deliberately_null + comparison 예외: "
+                        f"[{_ts()}] title_deliberately_null + comparison 예외: "
                         f"comparison_target='{_comp_target_j}', is_relevant=True 유지 "
                         f"(비교 대상은 언급작품, 주제 작품은 미확정)",
                         file=sys.stderr,
@@ -7303,7 +7364,7 @@ class AgenticPipeline:
                         and (_worklike_reference_keep or _source_discussion_keep)
                     )
                     if _generic_unresolved_keep:
-                        if confidence in ("High", "Medium"):
+                        if confidence_is(confidence, "high", "medium"):
                             confidence = "Low"
                         if str(final_decision.get("discussion_type") or "").strip().lower() in {
                             "noise",
@@ -7313,7 +7374,7 @@ class AgenticPipeline:
                         }:
                             final_decision["discussion_type"] = "author_talk" if _found_author_name else "general"
                         print(
-                            f"[{_ts()}] 🛡️ title_deliberately_null + worklike_unresolved 예외: "
+                            f"[{_ts()}] title_deliberately_null + worklike_unresolved 예외: "
                             f"domain='{_primary_domain_keep}', coherent={_coherent_keep}, "
                             f"title_body_consistency={_title_body_cons_keep}, "
                             f"title_body_continuation={_title_body_cont_keep}, "
@@ -7329,7 +7390,7 @@ class AgenticPipeline:
                             else "specific_work_unidentified"
                         )
                         print(
-                            f"[{_ts()}] 🛡️ title_deliberately_null + relevant + no_title "
+                            f"[{_ts()}] title_deliberately_null + relevant + no_title "
                             f"→ is_relevant=False 전환 ({_block_reason})",
                             file=sys.stderr,
                         )
@@ -7340,7 +7401,7 @@ class AgenticPipeline:
                             _block_reason,
                         )
                         is_relevant = False
-                        if confidence in ("High", "Medium"):
+                        if confidence_is(confidence, "high", "medium"):
                             confidence = "Low"
         
         # Discussion type normalization
@@ -7462,7 +7523,7 @@ class AgenticPipeline:
             ):
                 _vf_strong_positive_j05 = False
                 print(
-                    f"[{_ts()}] 🛑 J0.5 승격 차단: weak/platform signal "
+                    f"[{_ts()}] [STOP] J0.5 승격 차단: weak/platform signal "
                     f"(title_branding={_vf_title_is_branding_j05}, "
                     f"weak_anchor={_vf_anchor_is_weak_recovery_j05}, "
                     f"platform_meta={_post_platform_meta_j05}, anchor='{_vf_anchor_j05}')",
@@ -7475,7 +7536,7 @@ class AgenticPipeline:
             ):
                 _vf_strong_positive_j05 = False
                 print(
-                    f"[{_ts()}] 🛑 J0.5 승격 차단: genre_discussion 경고 + 약한 앵커 "
+                    f"[{_ts()}] [STOP] J0.5 승격 차단: genre_discussion 경고 + 약한 앵커 "
                     f"(anchor='{_vf_anchor_j05}', title_literal={_vf_title_literal_in_post_j05}, "
                     f"abbrev_stable={_vf_abbrev_stable_j05})",
                     file=sys.stderr,
@@ -7508,7 +7569,7 @@ class AgenticPipeline:
                 if str(confidence).strip().lower() in {"none", "low", ""}:
                     confidence = "High"
                 print(
-                    f"[{_ts()}] 🔄 Arbiter drift 복구(J0.5): "
+                    f"[{_ts()}] Arbiter drift 복구(J0.5): "
                     f"arbiter is_relevant=false -> verifier strong evidence 채택 "
                     f"(title='{official_title}', dt='{_old_dt_j05}'→'{discussion_type}', "
                     f"decoder_unstable={_decoder_unstable_j05}, synth_platform_claim={_syn_platform_claim_j05})",
@@ -7585,7 +7646,7 @@ class AgenticPipeline:
             ) if _dec_title_j06 else False
             if _first_key_j06 and (_first_key_low_spec_j06 or _has_genre_warn_j06):
                 print(
-                    f"[{_ts()}] 🛡️ J0.6 rescue 후보 차단: "
+                    f"[{_ts()}] J0.6 rescue 후보 차단: "
                     f"key='{_first_key_j06}', low_specific={_first_key_low_spec_j06}, "
                     f"discourse_warning='{_disc_warn_j06[:80]}'",
                     file=sys.stderr,
@@ -7620,7 +7681,7 @@ class AgenticPipeline:
                 _j06_source_key = _first_key_j06
                 _j06_source_key_low_specificity = _first_key_low_spec_j06
                 print(
-                    f"[{_ts()}] 🏷️ 커뮤니티 약칭 구제 후보 감지(J0.6): "
+                    f"[{_ts()}] 커뮤니티 약칭 구제 후보 감지(J0.6): "
                     f"chars={_gk_chars_j06}, key='{_first_key_j06}', "
                     f"community_mentions={_community_mention_count_j06}, "
                     f"synth_is_work={_syn_is_work_j06}, synth_conf='{_syn_conf_j06}' "
@@ -7647,7 +7708,7 @@ class AgenticPipeline:
                 _j06_source_key = _first_key_j06 or _dec_title_j06
                 _j06_source_key_low_specificity = _first_key_low_spec_j06
                 print(
-                    f"[{_ts()}] 🏷️ 커뮤니티 약칭 제목구제 후보 감지(J0.6b): "
+                    f"[{_ts()}] 커뮤니티 약칭 제목구제 후보 감지(J0.6b): "
                     f"title='{_dec_title_j06}', key='{_first_key_j06}', "
                     f"community_mentions={_community_mention_count_j06}, "
                     f"official_ev={_dec_title_has_official_ev_j06}, "
@@ -7721,7 +7782,7 @@ class AgenticPipeline:
                             _j07_tagged_rescue = True
                             _j07_rescue_title = _abbr_j07
                             print(
-                                f"[{_ts()}] 🏷️ DC 갤러리 태그 패턴 구제 감지(J0.7): "
+                                f"[{_ts()}] DC 갤러리 태그 패턴 구제 감지(J0.7): "
                                 f"tag='{_tag_j07}', abbr='{_abbr_j07}', "
                                 f"gk_type='{_gk_pt_j07}', disc_domain='{_disc_domain_j07}', "
                                 f"narrative={_has_narrative_j07} "
@@ -7747,7 +7808,7 @@ class AgenticPipeline:
                 )
                 discussion_type = "trope_discussion"
         
-        # ━━ 🆕 Phase 11j: Post-Arbiter 가드 — 장르토론/추천요청 오탐 방지 ━━
+        # ━━ Phase 11j: Post-Arbiter 가드 — 장르토론/추천요청 오탐 방지 ━━
         gk_context_clues_j = gatekeeper_out.get("context_clues") or {}
 
         # ── 가드 J1: Verifier 거부권 코드 레벨 시행 ──
@@ -7937,7 +7998,7 @@ class AgenticPipeline:
             if _deliberated_convergence_override_j:
                 _has_strong_override_j = True
                 print(
-                    f"[{_ts()}] ⚖️ Verifier 거부권 예외(J1-deliberated): "
+                    f"[{_ts()}] Verifier 거부권 예외(J1-deliberated): "
                     f"title='{official_title}' character/setting cluster converged across Synth/Jury/search",
                     file=sys.stderr,
                 )
@@ -7962,7 +8023,7 @@ class AgenticPipeline:
             if _multi_source_work_consensus_j and not _has_strong_override_j:
                 _has_strong_override_j = True
                 print(
-                    f"[{_ts()}] ⚖️ Verifier 거부권 예외(J1-multi): "
+                    f"[{_ts()}] Verifier 거부권 예외(J1-multi): "
                     f"title_or_abbrev_in_post={_title_or_abbrev_in_context_j}, "
                     f"dec_strong={_dec_strong_j}, abbrev_stable={_abbrev_stable_j}, "
                     f"abbrev_hard={_abbrev_hard_support_j}, "
@@ -7991,7 +8052,7 @@ class AgenticPipeline:
             if _vf_has_critical_reject_j and not _critical_reject_override_j:
                 if _verifier_contradiction_j and (_dec_strong_j or _official_evidence_j):
                     print(
-                        f"[{_ts()}] ⚖️ Verifier 거부권 예외(J1): "
+                        f"[{_ts()}] Verifier 거부권 예외(J1): "
                         f"본문 캐릭터 앵커 {len(set(_char_hits_j))}개 / 본문길이 {_actual_body_chars_j}자 "
                         f"+ 거부 사유 모순 감지 "
                         f"→ Arbiter 판정 유지 후보",
@@ -8003,7 +8064,7 @@ class AgenticPipeline:
             elif _vf_has_critical_reject_j and _critical_reject_override_j:
                 _has_strong_override_j = True
                 print(
-                    f"[{_ts()}] ⚖️ Verifier 거부권 예외(J1-abbrev): "
+                    f"[{_ts()}] Verifier 거부권 예외(J1-abbrev): "
                     f"official={_official_evidence_j}, title_or_abbrev={_title_or_abbrev_in_context_j}, "
                     f"dec_strong={_dec_strong_j}, abbrev_stable={_abbrev_stable_j}, "
                     f"abbrev_hard={_abbrev_hard_support_j}, "
@@ -8013,7 +8074,7 @@ class AgenticPipeline:
                     file=sys.stderr,
                 )
 
-            # 🆕 구조적 제목 추출 rescue 예외:
+            # 구조적 제목 추출 rescue 예외:
             # Gatekeeper possible_titles + 커뮤니티 검색 증거 ≥2건으로 복원된 제목은
             # LLM Verifier의 비결정적 오판으로 기각되면 안 된다.
             # 구조적 증거(코드레벨 검색 매칭)는 LLM 의견보다 안정적이다.
@@ -8034,7 +8095,7 @@ class AgenticPipeline:
                     and (not _structural_rescue_allowed_j)
                 ):
                     print(
-                        f"[{_ts()}] 🛡️ Verifier 거부권 유지(J1-structural-skip): "
+                        f"[{_ts()}] Verifier 거부권 유지(J1-structural-skip): "
                         f"critical reject + gk_post_type='{gk_post_type}' + "
                         f"strong_anchor={_has_strong_anchor_j}, "
                         f"snippet_abbrev={_snippet_abbrev_match_j}, "
@@ -8047,7 +8108,7 @@ class AgenticPipeline:
                 else:
                     _has_strong_override_j = True
                     print(
-                        f"[{_ts()}] ⚖️ Verifier 거부권 예외(J1-structural): "
+                        f"[{_ts()}] Verifier 거부권 예외(J1-structural): "
                         f"구조적 제목 추출 '{_structural_title_rescued}' "
                         f"(gk possible_titles + 커뮤니티 검색 ≥2건) → 거부권 무효화",
                         file=sys.stderr,
@@ -8057,7 +8118,7 @@ class AgenticPipeline:
                 # Verifier 거부 사유 추출
                 _vf_reason = str(vf_result.get("reason") or vf_result.get("assessment") or "")[:100]
                 print(
-                    f"[{_ts()}] 🛡️ Verifier 거부권 시행: "
+                    f"[{_ts()}] Verifier 거부권 시행: "
                     f"Verifier=False + 강한 앵커 없음 → Arbiter 판정('{official_title}') 기각. "
                     f"Verifier 사유: {_vf_reason}",
                     file=sys.stderr,
@@ -8087,7 +8148,7 @@ class AgenticPipeline:
             if not _has_title_or_char:
                 _d_conf_j = str(getattr(ctx, "discourse_confidence", "medium")).lower()
                 print(
-                    f"[{_ts()}] 🛡️ Discourse 장르토론 시행: "
+                    f"[{_ts()}] Discourse 장르토론 시행: "
                     f"discuss_genre({_d_conf_j}) + 강한 앵커 없음 → "
                     f"'{official_title}' 기각",
                     file=sys.stderr,
@@ -8108,7 +8169,7 @@ class AgenticPipeline:
             # "소신발언" → "소신발언2025" 같은 유사 매칭도 차단
             if _norm_title.startswith(_norm_opinion) or _norm_opinion in _norm_title:
                 print(
-                    f"[{_ts()}] 🛡️ DC 의견 접두사 가드: "
+                    f"[{_ts()}] DC 의견 접두사 가드: "
                     f"'{_dc_opinion_kw}' == '{official_title}'의 기반 → "
                     f"의견 태그를 작품명으로 오인 차단",
                     file=sys.stderr,
@@ -8172,7 +8233,7 @@ class AgenticPipeline:
             
             if _body_len_j < 20 and not _has_plot_mention and not _allow_question_work_j4:
                 print(
-                    f"[{_ts()}] 🛡️ 추천 요청 가드: "
+                    f"[{_ts()}] 추천 요청 가드: "
                     f"추천 요청 패턴 + 본문 {_body_len_j}자 + 앵커 없음 → "
                     f"'{official_title}' 기각 (댓글 추천을 주제로 오인 차단)",
                     file=sys.stderr,
@@ -8202,7 +8263,7 @@ class AgenticPipeline:
                 if "multi_work_guard_released_by_deliberated_convergence" not in flags:
                     flags.append("multi_work_guard_released_by_deliberated_convergence")
                 print(
-                    f"[{_ts()}] 🧭 multi_work_guard title clear skipped: "
+                    f"[{_ts()}] multi_work_guard title clear skipped: "
                     f"deliberated character/setting convergence title='{official_title}'",
                     file=sys.stderr,
                 )
@@ -8228,12 +8289,12 @@ class AgenticPipeline:
                 final_decision["official_novel_title"] = None
                 final_decision["_multi_work_guard_cleared_title"] = _old_multi_guard_title
                 final_decision["discussion_type"] = discussion_type
-                if confidence in ("High", "Max"):
+                if confidence_at_least(confidence, "high"):
                     confidence = "Medium"
                 if "multi_work_title_cleared" not in flags:
                     flags.append("multi_work_title_cleared")
                 print(
-                    f"[{_ts()}] 🛡️ multi_work_guard resurrected title cleared: "
+                    f"[{_ts()}] multi_work_guard resurrected title cleared: "
                     f"'{_old_multi_guard_title}' → official_title=null",
                     file=sys.stderr,
                 )
@@ -8253,7 +8314,7 @@ class AgenticPipeline:
                 # 비교 대상을 주제로 오인 → 비관련으로 버리지 말고 제목 미확정 관련 게시글로 보존.
                 _old_title_j5 = official_title
                 print(
-                    f"[{_ts()}] ⚖️ 비교 패턴 보류: "
+                    f"[{_ts()}] 비교 패턴 보류: "
                     f"비교 대상 '{_comp_target_j}' ≈ official_title '{official_title}' "
                     f"→ 비교 대상을 주제로 오인, official_title=null 유지",
                     file=sys.stderr,
@@ -8270,13 +8331,13 @@ class AgenticPipeline:
                 official_title = None
                 heretic_url = None
                 _title_deliberately_null = True
-                if confidence in ("High", "Medium", "Max"):
+                if confidence_at_least(confidence, "medium"):
                     confidence = "Low"
                 if discussion_type in ("noise", "off_topic", "community_banter", "", None):
                     discussion_type = "general"
-            elif confidence in ("High", "Max"):
+            elif confidence_at_least(confidence, "high"):
                 print(
-                    f"[{_ts()}] ⚖️ 비교 패턴 보정: "
+                    f"[{_ts()}] 비교 패턴 보정: "
                     f"'{official_title}' confidence {confidence}→Low "
                     f"(비교 대상이 주제가 아닐 수 있음)",
                     file=sys.stderr,
@@ -8297,7 +8358,7 @@ class AgenticPipeline:
                 # 작가의 실제 작품이 official_title과 다르면 비교 대상 오인
                 if _is_comparison_j:
                     print(
-                        f"[{_ts()}] 🔢 숫자작가+비교 복합 기각: "
+                        f"[{_ts()}] 숫자작가+비교 복합 기각: "
                         f"작가닉={_num_author_id}, 비교대상='{_comp_target_j}', "
                         f"official_title='{official_title}' → 비교 대상을 주제로 오인",
                         file=sys.stderr,
@@ -8324,7 +8385,7 @@ class AgenticPipeline:
                 )
                 if not _has_character_or_plot:
                     print(
-                        f"[{_ts()}] 🛡️ 플랫폼 기능 가드(J6): "
+                        f"[{_ts()}] 플랫폼 기능 가드(J6): "
                         f"Decoder가 플랫폼 기능 글로 판정 → Arbiter의 '{official_title}' 기각. "
                         f"(플랫폼 구독콘/뱃지/이모티콘 등에 대한 글)",
                         file=sys.stderr,
@@ -8417,7 +8478,7 @@ class AgenticPipeline:
                 ):
                     _old_title_j7 = official_title
                     print(
-                        f"[{_ts()}] 🛡️ 작가 신작/스타트 가드(J7): "
+                        f"[{_ts()}] 작가 신작/스타트 가드(J7): "
                         f"제목에 작가 '{_j7_author}' + "
                         f"{'신작' if _has_shinwork_in_title else '스타트/초반'} 맥락 식별 + "
                         f"매칭 제목 '{_old_title_j7}'가 본문에 미등장 → "
@@ -8453,7 +8514,7 @@ class AgenticPipeline:
                 and (not _abbrev_hard_j9)
             ):
                 print(
-                    f"[{_ts()}] 🛡️ 작가 신작/스타트-비공식 근거 차단(J9): "
+                    f"[{_ts()}] 작가 신작/스타트-비공식 근거 차단(J9): "
                     f"title='{official_title}' is not in post title and no official platform evidence",
                     file=sys.stderr,
                 )
@@ -8469,13 +8530,13 @@ class AgenticPipeline:
                 _old_title_j85 = official_title
                 official_title = None
                 heretic_url = None
-                if confidence in ("High", "Max"):
+                if confidence_at_least(confidence, "high"):
                     confidence = "Medium"
-                elif confidence in ("None", "", None):
+                elif confidence in ("", None) or confidence_is(confidence, "none"):
                     confidence = "Low"
                 discussion_type = "general"
                 print(
-                    f"[{_ts()}] 🧭 다작/순서질문 가드(J8.5): "
+                    f"[{_ts()}] 다작/순서질문 가드(J8.5): "
                     f"single-title '{_old_title_j85}' 강제 고정 해제 "
                     f"(decoded_titles={_multi_ctx.get('decoded_title_count')}, "
                     f"order_kw={_multi_ctx.get('has_order_keyword')}, arrow={_multi_ctx.get('has_arrow_chain')})",
@@ -8559,7 +8620,7 @@ class AgenticPipeline:
                 
                 if not _has_title_anchor_j8 and not _dec_has_title_mention_j8:
                     print(
-                        f"[{_ts()}] 🛡️ 작가비교 가드(J8): "
+                        f"[{_ts()}] 작가비교 가드(J8): "
                         f"2+명 작가 감지 ({_all_authors_j8}) + "
                         f"앵커 약함(anchor={_vf_anchor_j8}) → "
                         f"'{official_title}' 매칭 기각 (작가 품평 글)",
@@ -8591,9 +8652,9 @@ class AgenticPipeline:
                 _old_title_j87 = official_title
                 official_title = None
                 heretic_url = None
-                if confidence in ("High", "Max"):
+                if confidence_at_least(confidence, "high"):
                     confidence = "Medium"
-                elif confidence in ("None", "", None):
+                elif confidence in ("", None) or confidence_is(confidence, "none"):
                     confidence = "Low"
                 if _vf_author_criticism_j87:
                     _audit_override("J8.7", is_relevant, False, "작가비평 맥락")
@@ -8602,7 +8663,7 @@ class AgenticPipeline:
                 elif discussion_type in {"review", "spoiler", "character_talk", "meme"}:
                     discussion_type = "general"
                 print(
-                    f"[{_ts()}] 🧭 단일제목 고정 억제(J8.7): "
+                    f"[{_ts()}] 단일제목 고정 억제(J8.7): "
                     f"title='{_old_title_j87}' 해제 "
                     f"(comparison={_is_comparison_j}, multi_work={_multi_ctx_j87.get('is_multi_work_order')}, "
                     f"author_criticism={_vf_author_criticism_j87}, official_ev={_official_ev_j87}, "
@@ -8668,7 +8729,7 @@ class AgenticPipeline:
                         f"작가명 '{_old_title_jat}' 이 제목으로 설정됨 → title null 전환"
                     )
                     print(
-                        f"[{_ts()}] 🛡️ 작가명=제목 가드(J-author-title): "
+                        f"[{_ts()}] 작가명=제목 가드(J-author-title): "
                         f"official_title='{_old_title_jat}' 은 작가명 "
                         f"(detected_authors={_detected_author_names_jat}) "
                         f"→ title=None, identity_state=unresolved_title",
@@ -8676,7 +8737,7 @@ class AgenticPipeline:
                     )
                     official_title = None
                     heretic_url = None
-                    if confidence in ("High", "Max"):
+                    if confidence_at_least(confidence, "high"):
                         confidence = "Medium"
 
         _work_identified_types = {
@@ -8691,19 +8752,7 @@ class AgenticPipeline:
         suspected_titles = getattr(ctx, "suspected_titles", []) or []
 
         def _confidence_rank(conf_val: Any) -> int:
-            if isinstance(conf_val, (int, float)):
-                value = float(conf_val)
-                if value >= 0.7:
-                    return 3
-                if value >= 0.5:
-                    return 2
-                if value >= 0.3:
-                    return 1
-                return 0
-            if isinstance(conf_val, str):
-                mapping = {"high": 3, "max": 3, "medium": 2, "mid": 2, "low": 1, "none": 0}
-                return mapping.get(conf_val.strip().lower(), 0)
-            return 0
+            return confidence_rank(conf_val, collapse_max=True)
 
         strong_suspected_titles = [
             st for st in suspected_titles
@@ -8751,7 +8800,7 @@ class AgenticPipeline:
             if "direct_image_suspect_preserved" not in flags:
                 flags.append("direct_image_suspect_preserved")
             print(
-                f"[{_ts()}] 🖼️ direct image OCR suspect preserved: "
+                f"[{_ts()}] direct image OCR suspect preserved: "
                 f"title='{_direct_image_suspect_override_title}'",
                 file=sys.stderr,
             )
@@ -8805,7 +8854,7 @@ class AgenticPipeline:
                     if _flag not in flags:
                         flags.append(_flag)
                 print(
-                    f"[{_ts()}] 🖼️ direct image OCR work-surface lock: "
+                    f"[{_ts()}] direct image OCR work-surface lock: "
                     f"title='{official_title}', heretic_url=preserved_null",
                     file=sys.stderr,
                 )
@@ -8904,7 +8953,7 @@ class AgenticPipeline:
             except Exception:
                 pass
             print(
-                f"[{_ts()}] 🛡️ canonical suspect 보정 스킵: "
+                f"[{_ts()}] canonical suspect 보정 스킵: "
                 f"multi_work_guard + deliberate null-title + direct title proof 없음",
                 file=sys.stderr,
             )
@@ -8915,7 +8964,7 @@ class AgenticPipeline:
             except Exception:
                 pass
             print(
-                f"[{_ts()}] 🛡️ canonical suspect 보정 스킵: "
+                f"[{_ts()}] canonical suspect 보정 스킵: "
                 f"image/OCR scene hold + direct title proof 없음",
                 file=sys.stderr,
             )
@@ -8926,7 +8975,7 @@ class AgenticPipeline:
             except Exception:
                 pass
             print(
-                f"[{_ts()}] 🛡️ canonical suspect 보정 스킵: "
+                f"[{_ts()}] canonical suspect 보정 스킵: "
                 f"direct image work-surface title '{strong_suspected_title}' 유지",
                 file=sys.stderr,
             )
@@ -8937,7 +8986,7 @@ class AgenticPipeline:
             except Exception:
                 pass
             print(
-                f"[{_ts()}] 🛡️ canonical suspect 보정 스킵: "
+                f"[{_ts()}] canonical suspect 보정 스킵: "
                 f"memory_query + deliberate null-title + direct title proof 없음",
                 file=sys.stderr,
             )
@@ -8952,6 +9001,7 @@ class AgenticPipeline:
                 ] or None,
             )
         _best_canonical_title = str(_best_canonical_candidate.get("title") or "").strip()
+        _contested_canonical_suspect = None
         _canonical_rescue_overrode_weak_image_title = False
         _canonical_rescue_image_override_from = ""
         if _best_canonical_title:
@@ -8972,13 +9022,8 @@ class AgenticPipeline:
                 if isinstance(_best_canonical_candidate, dict)
                 else {}
             ) or {}
-            _strong_snippet_alias_lock = bool(
-                strong_suspected_title
-                and self._has_snippet_canonical_alias_lock_support(
-                    ctx,
-                    strong_suspected_title,
-                )
-            )
+            _strong_snippet_alias = self._snippet_canonical_locked_alias(ctx, strong_suspected_title)
+            _strong_snippet_alias_lock = bool(_strong_snippet_alias)
             _best_generic_profile = self._compute_title_genericness_profile(
                 ctx,
                 _best_canonical_title,
@@ -9145,9 +9190,13 @@ class AgenticPipeline:
                     vf_result=vf_result,
                 )
             )
+            if _strong_norm and _strong_norm != _best_norm and not _title_null_canonical_restore_blocked:
+                _contested_canonical_suspect = self._source_bound_canonical_suspect_hold(
+                    ctx, strong_suspected_title, locked_snippet_alias=_strong_snippet_alias,
+                )
             if _title_null_canonical_restore_blocked:
                 print(
-                    f"[{_ts()}] 🛡️ canonical suspect 보정 차단: "
+                    f"[{_ts()}] canonical suspect 보정 차단: "
                     f"title_deliberately_null + 약앵커 후보 '{_best_canonical_title}' "
                     f"post-side title/alias support 부족",
                     file=sys.stderr,
@@ -9159,7 +9208,7 @@ class AgenticPipeline:
                 if getattr(ctx, "_canonical_body_verified_competing_work_blocked", False):
                     _body_compete_note = " (body_verified_character_work_competes)"
                 print(
-                    f"[{_ts()}] 🛡️ canonical suspect 보정 스킵: "
+                    f"[{_ts()}] canonical suspect 보정 스킵: "
                     f"'{strong_suspected_title}' 유지, "
                     f"후보 '{_best_canonical_title}' 차단"
                     f"{' (snippet_alias_lock)' if _strong_snippet_alias_lock else ''}"
@@ -9169,7 +9218,7 @@ class AgenticPipeline:
             else:
                 if not strong_suspected_title or self._normalize_match_text(_best_canonical_title) != self._normalize_match_text(strong_suspected_title or ""):
                     print(
-                        f"[{_ts()}] 🔁 canonical suspect 보정: "
+                        f"[{_ts()}] canonical suspect 보정: "
                         f"'{strong_suspected_title or '(none)'}' -> '{_best_canonical_title}'",
                         file=sys.stderr,
                     )
@@ -9287,7 +9336,7 @@ class AgenticPipeline:
                             },
                         )
                         print(
-                            f"[{_ts()}] 🛡️ weak image/OCR title canonical rescue: "
+                            f"[{_ts()}] weak image/OCR title canonical rescue: "
                             f"'{_canonical_rescue_image_override_from}' -> '{official_title}' "
                             f"(alias/official support stronger than verifier-nullified image title)",
                             file=sys.stderr,
@@ -9403,7 +9452,7 @@ class AgenticPipeline:
             ):
                 _fallback_unresolved = "meta" if _platform_meta_unresolved else "noise"
                 print(
-                    f"[{_ts()}] 🛡️ unresolved relevant 차단(J10.5): "
+                    f"[{_ts()}] unresolved relevant 차단(J10.5): "
                     f"anchor='{vf_anchor}', body={_body_chars_u}, comments={_comment_chars_u}, "
                     f"platform_meta={_platform_meta_unresolved} -> is_relevant=false/{_fallback_unresolved}",
                     file=sys.stderr,
@@ -9483,7 +9532,7 @@ class AgenticPipeline:
         _canonical_relevance_lock_score = 0
 
         if discussion_type in always_irrelevant_types:
-            # 🔧 Phase27-C: is_relevant=True + 제목/증거 있음 → irrelevant 타입이어도 rescue
+            # Phase27-C: is_relevant=True + 제목/증거 있음 → irrelevant 타입이어도 rescue
             _official_evidence_rescue = self._has_official_title_evidence(ctx, official_title) if official_title else False
             _bucket_rescue = self._get_candidate_evidence_bucket(ctx, official_title) if official_title else {}
             _bucket_score_rescue = self._score_candidate_evidence_bucket(_bucket_rescue) if official_title else 0
@@ -9879,14 +9928,14 @@ class AgenticPipeline:
                     ctx._source_role_acceptance_rejections = _role_receipts
             if _official_canonical_blocked:
                 print(
-                    f"[{_ts()}] 🛡️ irrelevant canonical rescue 차단: "
+                    f"[{_ts()}] irrelevant canonical rescue 차단: "
                     f"title='{official_title}', discourse_warning='{_disc_warn_ir[:80]}', "
                     f"acceptance='{(_official_acceptance_ir or {}).get('decision', '')}'",
                     file=sys.stderr,
                 )
             if _suspected_canonical_blocked:
                 print(
-                    f"[{_ts()}] 🛡️ suspected canonical rescue 차단: "
+                    f"[{_ts()}] suspected canonical rescue 차단: "
                     f"title='{strong_suspected_title}', discourse_warning='{_disc_warn_ir[:80]}', "
                     f"acceptance='{(_suspected_acceptance_ir or {}).get('decision', '')}'",
                     file=sys.stderr,
@@ -9995,14 +10044,14 @@ class AgenticPipeline:
                 ):
                     _rescue_irrelevant_with_evidence = False
                     print(
-                        f"[{_ts()}] 🛡️ verifier_veto_exempt rescue 차단: "
+                        f"[{_ts()}] verifier_veto_exempt rescue 차단: "
                         f"title='{official_title}', anchor='{vf_anchor}', "
                         f"hard_proof={_arb_veto_hard_proof}, "
                         f"genre_warning={_has_genre_warn_ir}, critical_counter={_critical_counter_ir}",
                         file=sys.stderr,
                     )
 
-            # 🆕 author_talk + is_author_criticism → rescue 전면 차단
+            # author_talk + is_author_criticism → rescue 전면 차단
             # 작가 품평/조언 글은 예시 작품명이 자주 포함되어 FP가 매우 쉽게 발생한다.
             if _rescue_irrelevant_with_evidence and discussion_type == "author_talk":
                 _vf_is_author_criticism = False
@@ -10023,7 +10072,7 @@ class AgenticPipeline:
                 if _vf_is_author_criticism:
                     _rescue_irrelevant_with_evidence = False
                     print(
-                        f"[{_ts()}] 🛡️ author_talk rescue 차단: "
+                        f"[{_ts()}] author_talk rescue 차단: "
                         f"is_author_criticism=True, decoder_titles={len(_decoder_titles)}건 "
                         f"→ 작가 품평/조언 글의 단일 작품 강제 매칭 방지",
                         file=sys.stderr,
@@ -10459,7 +10508,7 @@ class AgenticPipeline:
                     final_decision["_unresolved_worklike_preserve_intent"] = _preserve_intent_unres
                 _audit_override("unresolved_worklike_preserve", False, True, "검색/합성 근거 있는 미확정 작품담론 보존")
                 print(
-                    f"[{_ts()}] 🧭 unresolved worklike preserve: "
+                    f"[{_ts()}] unresolved worklike preserve: "
                     f"post_type='{_gk_post_type_guard}', discourse={_disc_domain_unres}/{_disc_intent_unres}/{_disc_speech_unres}, "
                     f"title_terms={_disc_terms_unres[:4]}, official_candidates={len(_search_official_candidates_unres)}",
                     file=sys.stderr,
@@ -10526,12 +10575,12 @@ class AgenticPipeline:
                 )
                 if _worklike_hint_cc and not _strong_non_novel_cc and not _hard_unresolved_reject_cc:
                     is_relevant = True
-                    if confidence in ("High", "Medium"):
+                    if confidence_is(confidence, "high", "medium"):
                         confidence = "Low"
                     if discussion_type in {"noise", "off_topic", "community_banter", "", "undecodable_reference"}:
                         discussion_type = "author_talk" if (_author_hint_cc or _author_new_work_cc) else "general"
                     print(
-                        f"[{_ts()}] 🛡️ consistency correction skipped: "
+                        f"[{_ts()}] consistency correction skipped: "
                         f"title_deliberately_null unresolved worklike post 유지 "
                         f"(discussion_type='{discussion_type}', author='{_author_hint_cc}', "
                         f"author_new_work={_author_new_work_cc}, decoded='{_decoded_keep_cc}')",
@@ -10540,7 +10589,7 @@ class AgenticPipeline:
                     _rescued_unresolved = True
                 elif _hard_unresolved_reject_cc:
                     print(
-                        f"[{_ts()}] 🛡️ unresolved worklike rescue 차단: "
+                        f"[{_ts()}] unresolved worklike rescue 차단: "
                         f"relation_target='{_relation_target_cc}', promotion='{_relation_promotion_cc}', "
                         f"domain='{str(_da_cc.get('primary_domain') or '').strip().lower()}', "
                         f"synth_identified_work={_synth_identified_work_cc}",
@@ -10556,7 +10605,7 @@ class AgenticPipeline:
                 )
                 discussion_type = _fallback
         
-        # ━━ 🆕 Gatekeeper context_clues 기반 confidence calibration ━━
+        # ━━ Gatekeeper context_clues 기반 confidence calibration ━━
         # 마스킹/회차 감지 결과를 활용하여 Decoder 결과의 신뢰도를 보정
         gk_context_clues = gatekeeper_out.get("context_clues") or {}
         _has_title_masking = gk_context_clues.get("has_title_masking", False)
@@ -10566,9 +10615,9 @@ class AgenticPipeline:
         if _has_title_masking and is_relevant and official_title:
             # 마스킹된 제목인데 작품을 특정했다면 → confidence 하향
             # (실제로 특정할 수 있는 정보가 충분하지 않을 가능성)
-            if confidence in ("High", "Max") and not has_work_anchor:
+            if confidence_at_least(confidence, "high") and not has_work_anchor:
                 print(
-                    f"[{_ts()}] 🔒 마스킹 calibration: title_masked=True, "
+                    f"[{_ts()}] 마스킹 calibration: title_masked=True, "
                     f"'{official_title}' confidence {confidence}→Medium "
                     f"(마스킹 제목에서 강한 앵커 없이 매칭됨)",
                     file=sys.stderr,
@@ -10582,22 +10631,22 @@ class AgenticPipeline:
             if discussion_type == "noise":
                 discussion_type = "undecodable_reference"
                 print(
-                    f"[{_ts()}] 🔒 마스킹→undecodable_reference: title_masked=True, "
+                    f"[{_ts()}] 마스킹→undecodable_reference: title_masked=True, "
                     f"작품 언급 있으나 마스킹으로 특정 불가 (noise에서 분리)",
                     file=sys.stderr,
                 )
         
         if _has_episode_ref and not _has_title_masking:
             # 회차 참조 있음 + 마스킹 없음 → 작품 논의 가능성 매우 높음
-            if is_relevant and confidence in ("Low", "None", "Medium"):
+            if is_relevant and confidence_is(confidence, "low", "none", "medium"):
                 ep_info = gk_context_clues.get("episode_info", {})
                 ep_text = ep_info.get("matched_text", "")
                 print(
-                    f"[{_ts()}] 📺 회차 calibration: episode='{ep_text}', "
+                    f"[{_ts()}] 회차 calibration: episode='{ep_text}', "
                     f"confidence {confidence}→Medium (연재 작품 앵커 부스트)",
                     file=sys.stderr,
                 )
-                if confidence in ("Low", "None"):
+                if confidence_is(confidence, "low", "none"):
                     confidence = "Medium"
 
         # ── 가드 J10: 비소설 도메인 + 공식 근거 부재 시 오매칭 차단 ──
@@ -10623,7 +10672,7 @@ class AgenticPipeline:
                 is_non_novel_domain(_primary_domain_j10)
                 and _domain_conf_j10 in {"high", "max"}
             )
-            # 🛡️ Fix B: non_novel(high) + decoder not-grounded + 본문 미언급 → 강화 차단
+            # Fix B: non_novel(high) + decoder not-grounded + 본문 미언급 → 강화 차단
             # 기존 J10: anchor_weak 필수 → 새 J10b: non_novel(high)이면 anchor 불문 차단 가능
             _title_in_main_j10 = self._title_mentioned_in_post_main_context(ctx, official_title)
             _decoder_grounded_j10 = False
@@ -10667,7 +10716,7 @@ class AgenticPipeline:
                 and not _fanart_alias_exempt_j10
             ):
                 print(
-                    f"[{_ts()}] 🚫 비소설 도메인 오매칭 차단(J10): "
+                    f"[{_ts()}] 비소설 도메인 오매칭 차단(J10): "
                     f"domain={_primary_domain_j10}, title='{official_title}', anchor='{vf_anchor}', "
                     f"canonical_strong={bool(_canonical_rescue_pre_j10.get('strong'))}",
                     file=sys.stderr,
@@ -10689,7 +10738,7 @@ class AgenticPipeline:
                 # Fix B: non_novel(high)이면 anchor가 약하지 않아도 차단
                 # 조건: 공식증거 없음 + 제목 본문 미등장 + decoder grounded 아님
                 print(
-                    f"[{_ts()}] 🚫 non_novel(high) 강화 차단(J10b): "
+                    f"[{_ts()}] non_novel(high) 강화 차단(J10b): "
                     f"domain={_primary_domain_j10}, conf={_domain_conf_j10}, "
                     f"title='{official_title}', anchor='{vf_anchor}', "
                     f"title_in_main={_title_in_main_j10}, decoder_grounded={_decoder_grounded_j10}, "
@@ -10703,7 +10752,7 @@ class AgenticPipeline:
                 discussion_type = "noise"
             elif _fanart_alias_exempt_j10 and is_non_novel_domain(_primary_domain_j10):
                 print(
-                    f"[{_ts()}] 🛡️ J10 예외: fanart/alias bridge 유지 "
+                    f"[{_ts()}] J10 예외: fanart/alias bridge 유지 "
                     f"(domain={_primary_domain_j10}, title='{official_title}', "
                     f"relation={_vf_relation_type_j10}/{_vf_relation_promotion_j10}, "
                     f"image_primary={bool(_commit_j10.get('image_primary_support'))})",
@@ -10748,7 +10797,7 @@ class AgenticPipeline:
                 _veto_hard_proof_j10 = False
             if self._is_title_commitment_strong(_commit_j10) and _veto_hard_proof_j10:
                 print(
-                    f"[{_ts()}] 🔒 Verifier 거부권 재적용 스킵: "
+                    f"[{_ts()}] Verifier 거부권 재적용 스킵: "
                     f"_verifier_veto_exempt=True + strong_commitment "
                     f"(title='{official_title}', score={_commit_j10.get('score')}, "
                     f"official={_commit_j10.get('official_evidence')}, "
@@ -10769,7 +10818,7 @@ class AgenticPipeline:
                 confidence = "None"
                 discussion_type = _fallback_type_j10
                 print(
-                    f"[{_ts()}] 🚫 Verifier 거부권 재적용(J10.5): "
+                    f"[{_ts()}] Verifier 거부권 재적용(J10.5): "
                     f"_verifier_veto_exempt=True지만 commitment/증거 불충분 "
                     f"(title='{_old_title_j10}', score={_commit_j10.get('score')}, "
                     f"official={_commit_j10.get('official_evidence')}, "
@@ -10782,7 +10831,7 @@ class AgenticPipeline:
         
         # ━━ 개선: relevant=true 코드 레벨 하드 게이트 ━━
         # 3단계 증거등급(강/중/약) 기반 판정 (수치 0~1 대신 이산값)
-        from .domain.rules import EVIDENCE_GRADE_MAP, EVIDENCE_GRADE_STRONG, EVIDENCE_GRADE_MEDIUM, EVIDENCE_GRADE_WEAK
+        from .domain.rules import EVIDENCE_GRADE_MAP, EVIDENCE_GRADE_MEDIUM, EVIDENCE_GRADE_WEAK
         
         # 현재 앵커의 증거등급 산출
         _evidence_grade = EVIDENCE_GRADE_MAP.get(vf_anchor, EVIDENCE_GRADE_WEAK)
@@ -10951,7 +11000,7 @@ class AgenticPipeline:
                 # 강한 suspected_title이나 작가 증거가 있으면 예외
                 _rescue = has_strong_suspected_title and has_work_anchor
                 
-                # 🆕 Decoder grounding 기반 추가 rescue:
+                # Decoder grounding 기반 추가 rescue:
                 # Verifier가 anchor='none'이라 해도, Decoder가 title_mention 앵커를
                 # 보고했고 high-confidence best_match가 있으면 rescue
                 if not _rescue and has_strong_suspected_title:
@@ -10984,14 +11033,14 @@ class AgenticPipeline:
                                 continue
                             _rescue = True
                             print(
-                                f"[{_ts()}] 🔄 Decoder title_mention rescue: "
+                                f"[{_ts()}] Decoder title_mention rescue: "
                                 f"'{_dt_hg.get('original')}' → '{_bm_hg.get('title')}' "
                                 f"(anchor={_anchor_hg}, conf={_conf_hg})",
                                 file=sys.stderr,
                             )
                             break
                 
-                # 🆕 캐릭터-작품 검색 검증 완료 시 하드 게이트 rescue
+                # 캐릭터-작품 검색 검증 완료 시 하드 게이트 rescue
                 if (
                     not _rescue
                     and getattr(ctx, 'verified_character_work_links', [])
@@ -11003,12 +11052,12 @@ class AgenticPipeline:
                     _rescue = True
                     _vcwl_t = [v.get("title", "") for v in ctx.verified_character_work_links]
                     print(
-                        f"[{_ts()}] 🔄 캐릭터-작품 검증 rescue: "
+                        f"[{_ts()}] 캐릭터-작품 검증 rescue: "
                         f"verified_character_work_links={_vcwl_t}",
                         file=sys.stderr,
                     )
 
-                # 🆕 약칭 안정 + 공식 근거가 함께 있는 경우 하드 게이트 rescue
+                # 약칭 안정 + 공식 근거가 함께 있는 경우 하드 게이트 rescue
                 # (커뮤니티 축약어 글에서 Verifier anchor가 none으로 떨어져도,
                 #  제목 약칭 반복 + 공식 플랫폼 증거가 있으면 과차단을 피한다)
                 if not _rescue and official_title:
@@ -11022,13 +11071,13 @@ class AgenticPipeline:
                     if _official_ev_hg and _abbrev_hard_hg:
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 약칭안정+공식근거 rescue: "
+                            f"[{_ts()}] 약칭안정+공식근거 rescue: "
                             f"title='{official_title}', anchor='{vf_anchor}', grounded={_vf_decoder_grounded}, "
                             f"abbrev_stable={_abbrev_stable_hg}, abbrev_hard={_abbrev_hard_hg}",
                             file=sys.stderr,
                         )
 
-                # 🆕 commitment 기반 rescue:
+                # commitment 기반 rescue:
                 # Verifier anchor가 약해도, 여러 근거가 함께 맞는 정도가 높으면 과차단을 피한다.
                 if not _rescue and official_title:
                     _commit_hg = self._compute_title_commitment(ctx, official_title, vf_result)
@@ -11044,7 +11093,7 @@ class AgenticPipeline:
                     )
                     if _commit_blocked_hg:
                         print(
-                            f"[{_ts()}] 🛡️ commitment rescue 차단: "
+                            f"[{_ts()}] commitment rescue 차단: "
                             f"title='{official_title}', discourse_warning='{_disc_warn_hg[:80]}', "
                             f"score={_commit_hg.get('score')}, bucket={_commit_hg.get('bucket_score')}",
                             file=sys.stderr,
@@ -11059,7 +11108,7 @@ class AgenticPipeline:
                     ):
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 commitment rescue: "
+                            f"[{_ts()}] commitment rescue: "
                             f"title='{official_title}', score={_commit_hg.get('score')}, "
                             f"official={_commit_hg.get('official_evidence')}, "
                             f"decoder_strong={_commit_hg.get('decoder_strong')}, "
@@ -11067,7 +11116,7 @@ class AgenticPipeline:
                             file=sys.stderr,
                         )
 
-                # 🆕 title switch / ambiguity top candidate rescue:
+                # title switch / ambiguity top candidate rescue:
                 # Verifier가 다른 제목으로 grounding 했더라도, 후반에 선택된 현재 제목이
                 # 후보군 최상단이며 근거 일치도가 충분하면 stale grounding 때문에 noise로 죽이지 않는다.
                 if not _rescue and official_title:
@@ -11103,7 +11152,7 @@ class AgenticPipeline:
                     ):
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 title-switch/top-candidate rescue: "
+                            f"[{_ts()}] title-switch/top-candidate rescue: "
                             f"title='{official_title}', switched={_title_switched_hg}, "
                             f"score={_commit_switch_hg.get('score')}, "
                             f"top_gap={_amb_support_hg.get('top_gap')}, "
@@ -11111,7 +11160,7 @@ class AgenticPipeline:
                             file=sys.stderr,
                         )
 
-                # 🆕 Arbiter 고신뢰 + 검증된 소설플랫폼 URL rescue:
+                # Arbiter 고신뢰 + 검증된 소설플랫폼 URL rescue:
                 # Arbiter LLM이 High confidence + evidence_chain 고가중치 2건 이상이고,
                 # heretic_url fetch로 소설 플랫폼에서 제목이 검증됐으면
                 # Decoder 에러와 관계없이 rescue (11718075 패턴)
@@ -11153,13 +11202,13 @@ class AgenticPipeline:
                     ):
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 Arbiter 고신뢰+URL rescue: "
+                            f"[{_ts()}] Arbiter 고신뢰+URL rescue: "
                             f"title='{official_title}', arbiter_conf={_arb_conf_url_hg}, "
                             f"high_evidence={_arb_high_ec_cnt}, url_verified=True",
                             file=sys.stderr,
                         )
 
-                # 🆕 붙여쓰기(작품약칭+캐릭터) 패턴 rescue:
+                # 붙여쓰기(작품약칭+캐릭터) 패턴 rescue:
                 # Verifier anchor가 search_only여도, 제목과의 연결이 강하고 비소설 도메인이 아니면
                 # 하드 게이트 과차단을 피한다. (예: 즉사무림이유백)
                 if not _rescue and official_title:
@@ -11173,7 +11222,7 @@ class AgenticPipeline:
                             _compound_tc_hg = self._has_compound_title_character_signal(ctx, _vf_title_hg)
                             if _compound_tc_hg:
                                 print(
-                                    f"[{_ts()}] 🔄 붙여쓰기 제목+캐릭터 rescue(vf_title): "
+                                    f"[{_ts()}] 붙여쓰기 제목+캐릭터 rescue(vf_title): "
                                     f"official='{official_title}' -> verifier='{_vf_title_hg}'",
                                     file=sys.stderr,
                                 )
@@ -11193,13 +11242,13 @@ class AgenticPipeline:
                     if _compound_tc_hg and (_arb_unanimous_hg or _fd_work_like_hg):
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 붙여쓰기 제목+캐릭터 rescue: "
+                            f"[{_ts()}] 붙여쓰기 제목+캐릭터 rescue: "
                             f"title='{official_title}', anchor='{vf_anchor}', "
                             f"arbiter_unanimous={_arb_unanimous_hg}, dt='{_fd_dt_hg}'",
                             file=sys.stderr,
                         )
                 
-                # 🆕 Multi-Expert Deliberation rescue:
+                # Multi-Expert Deliberation rescue:
                 # 심의 시스템이 강한 합의(투표 비율 ≥ 70% + evidence_score ≥ 3)를 보이면
                 # 하드 게이트를 무시한다. N개 독립 LLM + 코드레벨 증거가 합의한 결과를 존중.
                 if not _rescue and official_title:
@@ -11219,7 +11268,7 @@ class AgenticPipeline:
                     _fd_delib = _arb_out_delib.get("final_decision") or {}
                     _delib_relevant = _fd_delib.get("is_relevant") is True
 
-                    # 🆕 P1-6: genre_discussion + Verifier critical 반론이 있으면
+                    # P1-6: genre_discussion + Verifier critical 반론이 있으면
                     # Deliberation rescue를 차단한다. evidence_score는 "작품 존재"를
                     # 반영하지 "게시글이 그 작품을 논의하는가"를 반영하지 않기 때문.
                     _delib_genre_block = False
@@ -11241,7 +11290,7 @@ class AgenticPipeline:
                             if _critical_count_delib >= 1:
                                 _delib_genre_block = True
                                 print(
-                                    f"[{_ts()}] 🛡️ Deliberation rescue 차단(genre+critical): "
+                                    f"[{_ts()}] Deliberation rescue 차단(genre+critical): "
                                     f"discourse_warning='{_disc_warn_delib[:50]}', "
                                     f"critical_counter={_critical_count_delib}",
                                     file=sys.stderr,
@@ -11250,7 +11299,7 @@ class AgenticPipeline:
                     if _delib_relevant and _delib_method and (_jury_strong or _ev_strong) and not _delib_genre_block:
                         _rescue = True
                         print(
-                            f"[{_ts()}] 🔄 Deliberation rescue: "
+                            f"[{_ts()}] Deliberation rescue: "
                             f"method={_delib_method}, jury={_jury_for}/{_jury_total}, "
                             f"ev_score={_delib_ev_score}, title='{official_title}'",
                             file=sys.stderr,
@@ -11298,7 +11347,7 @@ class AgenticPipeline:
                     )
                     if _switched_title_supported_mcb:
                         print(
-                            f"[{_ts()}] ℹ️ J-meme rescue 취소 스킵: "
+                            f"[{_ts()}] J-meme rescue 취소 스킵: "
                             f"title='{official_title}', switched={_title_switched_current_mcb}, "
                             f"score={_commit_current_mcb.get('score')}, "
                             f"top_title='{_amb_support_current_mcb.get('top_title')}'",
@@ -11315,7 +11364,7 @@ class AgenticPipeline:
                             ):
                                 _rescue = False
                                 print(
-                                    f"[{_ts()}] 🛡️ 밈합성약어 rescue 취소(J-meme): "
+                                    f"[{_ts()}] 밈합성약어 rescue 취소(J-meme): "
                                     f"abbrev='{_am_abbr}' full='{_am_full}' ≠ "
                                     f"title='{official_title}', grounded={_vf_decoder_grounded}",
                                     file=sys.stderr,
@@ -11347,7 +11396,7 @@ class AgenticPipeline:
                         )
                         if _canonical_lock_blocked_hg:
                             print(
-                                f"[{_ts()}] 🛡️ canonical rescue lock 차단: "
+                                f"[{_ts()}] canonical rescue lock 차단: "
                                 f"title='{_canonical_lock_title_hg}', discourse_warning='{_disc_warn_hg[:80]}'",
                                 file=sys.stderr,
                             )
@@ -11358,7 +11407,7 @@ class AgenticPipeline:
                         ):
                             _rescue = True
                             print(
-                                f"[{_ts()}] 🔒 canonical rescue lock 유지: "
+                                f"[{_ts()}] canonical rescue lock 유지: "
                                 f"title='{_canonical_lock_title_hg}', score={_canonical_lock_rescue_hg.get('score')}, "
                                 f"official={_canonical_lock_rescue_hg.get('official_ev')}, "
                                 f"bucket={_canonical_lock_rescue_hg.get('bucket_score')}",
@@ -11369,7 +11418,7 @@ class AgenticPipeline:
                     # 하드 게이트 발동 시, 마스킹 제목이면 noise가 아닌 undecodable_reference
                     _fallback_type = "undecodable_reference" if _has_title_masking else "noise"
                     print(
-                        f"[{_ts()}] 🚫 하드 게이트 발동: is_relevant=true→false "
+                        f"[{_ts()}] 하드 게이트 발동: is_relevant=true→false "
                         f"({_block_reason}, anchor='{vf_anchor}', "
                         f"grounded={_vf_decoder_grounded}, association={_is_association})"
                         f" → discussion_type='{_fallback_type}'"
@@ -11382,7 +11431,7 @@ class AgenticPipeline:
                     discussion_type = _fallback_type
                 else:
                     print(
-                        f"[{_ts()}] ⚠️ 하드 게이트 면제: {_block_reason}이지만 "
+                        f"[{_ts()}] [WARN] 하드 게이트 면제: {_block_reason}이지만 "
                         f"suspected_title='{strong_suspected_title}' + work_anchor 존재",
                         file=sys.stderr,
                     )
@@ -11402,7 +11451,7 @@ class AgenticPipeline:
             )
             if _drift.get("same_work_surface"):
                 print(
-                    f"[{_ts()}] 🔒 제목 드리프트 스킵(J11-same-work-surface): "
+                    f"[{_ts()}] 제목 드리프트 스킵(J11-same-work-surface): "
                     f"title='{official_title}', surface='{_drift.get('same_work_surface')}', "
                     f"reason={_drift.get('reason')}",
                     file=sys.stderr,
@@ -11524,7 +11573,7 @@ class AgenticPipeline:
                 or _source_anticipation_lock_j11
             ):
                 print(
-                    f"[{_ts()}] 🔒 제목 드리프트 스킵(J11-official-anchor): "
+                    f"[{_ts()}] 제목 드리프트 스킵(J11-official-anchor): "
                     f"title='{official_title}', known_alias={_known_alias_lock_j11}, "
                     f"title_body={_title_body_detail_lock_j11}, "
                     f"post_alias_detail={_post_alias_detail_lock_j11}, "
@@ -11547,7 +11596,7 @@ class AgenticPipeline:
                 )
                 discussion_type = "anticipation"
                 print(
-                    f"[{_ts()}] 🧭 J11 source-bound alias anticipation HOLD: "
+                    f"[{_ts()}] J11 source-bound alias anticipation HOLD: "
                     f"title='{_recorded_title}' → title=None, discussion_type=anticipation",
                     file=sys.stderr,
                 )
@@ -11601,7 +11650,7 @@ class AgenticPipeline:
                     if confidence in ("High", "Max"):
                         confidence = "Medium"
                     print(
-                        f"[{_ts()}] 🔄 제목 드리프트 교정(J11): '{_old_title}' → '{official_title}' "
+                        f"[{_ts()}] 제목 드리프트 교정(J11): '{_old_title}' → '{official_title}' "
                         f"(anchor_kw={_anchor_kw}, title_kw={_title_kw}, "
                         f"official_ev={_official_title_evidence_j11}, replacement_official={_replacement_has_official})",
                         file=sys.stderr,
@@ -11617,7 +11666,7 @@ class AgenticPipeline:
                         if discussion_type in {"review", "spoiler", "character_talk", "meme", "anticipation"}:
                             discussion_type = "general"
                         print(
-                            f"[{_ts()}] 🧭 제목 드리프트 보류(J11): decoder_anchor_conflict "
+                            f"[{_ts()}] 제목 드리프트 보류(J11): decoder_anchor_conflict "
                             f"title='{_old_title}' 해제 (overlap={_drift_overlap}, "
                             f"anchor_kw={_anchor_kw}, title_kw={_title_kw})",
                             file=sys.stderr,
@@ -11669,7 +11718,7 @@ class AgenticPipeline:
                                     confidence = self._confidence_label_from_rank(min(_rank, 2))
                                 _j11_recovered = True
                                 print(
-                                    f"[{_ts()}] 🔄 제목 드리프트 대체 복구(J11-official): "
+                                    f"[{_ts()}] 제목 드리프트 대체 복구(J11-official): "
                                     f"'{_old_title}' → '{_j11_alt}' "
                                     f"(alt_overlap={_alt_overlap:.2f}, alt_drift={_alt_is_drift}, "
                                     f"alt_evidence={_alt_has_ev})",
@@ -11686,7 +11735,7 @@ class AgenticPipeline:
                             if discussion_type in {"review", "spoiler", "character_talk", "meme", "anticipation"}:
                                 discussion_type = "general"
                             print(
-                                f"[{_ts()}] 🧭 제목 드리프트 보류(J11-official): title='{_old_title}', "
+                                f"[{_ts()}] 제목 드리프트 보류(J11-official): title='{_old_title}', "
                                 f"anchor_kw={_anchor_kw}, title_kw={_title_kw}, overlap={_cur_overlap:.2f} "
                                 f"→ title=None",
                                 file=sys.stderr,
@@ -11694,7 +11743,7 @@ class AgenticPipeline:
                     else:
                         _fallback_type = "undecodable_reference" if _has_title_masking else "noise"
                         print(
-                            f"[{_ts()}] 🚫 제목 드리프트 차단(J11): title='{official_title}', "
+                            f"[{_ts()}] 제목 드리프트 차단(J11): title='{official_title}', "
                             f"anchor_kw={_anchor_kw}, title_kw={_title_kw} "
                             f"→ is_relevant=false, discussion_type='{_fallback_type}'",
                             file=sys.stderr,
@@ -11724,7 +11773,7 @@ class AgenticPipeline:
             ):
                 _fallback_type = "undecodable_reference" if _has_title_masking else "noise"
                 print(
-                    f"[{_ts()}] 🚫 evidence bucket 차단(J12): title='{official_title}', "
+                    f"[{_ts()}] evidence bucket 차단(J12): title='{official_title}', "
                     f"bucket_score={_bucket_score}, anchor='{vf_anchor}', "
                     f"official_evidence={_official_title_evidence_j12} "
                     f"→ is_relevant=false, discussion_type='{_fallback_type}'",
@@ -11771,14 +11820,14 @@ class AgenticPipeline:
                 official_title = None
                 heretic_url = None
                 _title_deliberately_null = True
-                if confidence in ("High", "Max"):
+                if confidence_at_least(confidence, "high"):
                     confidence = "Medium"
-                elif confidence in ("None", "", None):
+                elif confidence in ("", None) or confidence_is(confidence, "none"):
                     confidence = "Low"
                 if discussion_type in {"review", "spoiler", "character_talk", "meme"}:
                     discussion_type = "general"
                 print(
-                    f"[{_ts()}] 🧭 모호도 가드(J12.5): "
+                    f"[{_ts()}] 모호도 가드(J12.5): "
                     f"weak_anchor + ambiguous_candidates → single-title 고정 해제 "
                     f"('{_old_title_j125}' -> null, top_gap={_amb_j125.get('top_gap')}, "
                     f"candidate_count={_amb_j125.get('candidate_count')})",
@@ -11786,13 +11835,13 @@ class AgenticPipeline:
                 )
             elif _weak_anchor_j125 and _amb_j125.get("is_ambiguous", False) and _abbrev_stable_j125:
                 print(
-                    f"[{_ts()}] 🛡️ 모호도 가드 면제(J12.5): "
+                    f"[{_ts()}] 모호도 가드 면제(J12.5): "
                     f"title='{official_title}' abbreviation stability signal=true",
                     file=sys.stderr,
                 )
             elif _weak_anchor_j125 and _amb_j125.get("is_ambiguous", False) and _top_supported_j125:
                 print(
-                    f"[{_ts()}] 🛡️ 모호도 가드 면제(J12.5): "
+                    f"[{_ts()}] 모호도 가드 면제(J12.5): "
                     f"title='{official_title}' top-candidate commitment 유지 "
                     f"(score={_commit_j125.get('score')}, top_gap={_amb_support_j125.get('top_gap')})",
                     file=sys.stderr,
@@ -11806,11 +11855,11 @@ class AgenticPipeline:
             )
             if _general_word_signal:
                 print(
-                    f"[{_ts()}] 🚫 일반어 부정 신호: '{official_title}' → "
+                    f"[{_ts()}] 일반어 부정 신호: '{official_title}' → "
                     f"고유 앵커 없이 일반어 패턴만으로 매칭됨 → confidence 하향",
                     file=sys.stderr,
                 )
-                if confidence in ("High", "Max"):
+                if confidence_at_least(confidence, "high"):
                     confidence = "Low"
                 if not has_strong_suspected_title:
                     _audit_override("일반어부정", is_relevant, False, "고유 앵커 없이 일반어만 매칭")
@@ -11860,13 +11909,13 @@ class AgenticPipeline:
                         old_title = official_title
                         official_title = fetched_title
                         print(
-                            f"[{_ts()}] 🔄 heretic_url 제목 교정: "
+                            f"[{_ts()}] heretic_url 제목 교정: "
                             f"'{old_title}' -> '{official_title}' "
                             f"(url={heretic_url}, conf={confidence})",
                             file=sys.stderr,
                         )
 
-        # 🆕 heretic_url 크롤링 검증: URL 페이지 제목과 official_title 교차 검증
+        # heretic_url 크롤링 검증: URL 페이지 제목과 official_title 교차 검증
         # URL이 가리키는 페이지 제목이 official_title과 전혀 다르면 URL-제목 불일치
         if is_relevant and official_title and heretic_url:
             import re as _re_hv
@@ -11896,7 +11945,7 @@ class AgenticPipeline:
                         and _fetched_norm_hv not in _bracket_norm_hv
                     ):
                         print(
-                            f"[{_ts()}] 🔍 heretic_url 크롤링 검증 실패: "
+                            f"[{_ts()}] heretic_url 크롤링 검증 실패: "
                             f"URL제목='{_fetched_hv}' ≠ 꺾쇠제목='{_bracket_title_hv}' ≠ "
                             f"official='{official_title}' → 꺾쇠 제목으로 교정",
                             file=sys.stderr,
@@ -11910,7 +11959,7 @@ class AgenticPipeline:
                         if _matched_url_hv:
                             heretic_url = _matched_url_hv
                             print(
-                                f"[{_ts()}] 🔗 꺾쇠 제목 매칭 URL 발견: {_matched_url_hv}",
+                                f"[{_ts()}] 꺾쇠 제목 매칭 URL 발견: {_matched_url_hv}",
                                 file=sys.stderr,
                             )
                         else:
@@ -11921,7 +11970,7 @@ class AgenticPipeline:
                     ):
                         # URL 페이지 제목이 꺾쇠 제목과 일치 → official_title을 꺾쇠로 교정
                         print(
-                            f"[{_ts()}] 🔍 heretic_url 크롤링 검증: URL 페이지 제목이 "
+                            f"[{_ts()}] heretic_url 크롤링 검증: URL 페이지 제목이 "
                             f"꺾쇠 제목과 일치, official 교정: '{official_title}' → '{_bracket_title_hv}'",
                             file=sys.stderr,
                         )
@@ -11969,7 +12018,7 @@ class AgenticPipeline:
                 if _validated_j65:
                     heretic_url = _validated_j65
                     print(
-                        f"[{_ts()}] 🔗 heretic_url 최종 복구(J6.5): "
+                        f"[{_ts()}] heretic_url 최종 복구(J6.5): "
                         f"title='{official_title}', url='{heretic_url}'",
                         file=sys.stderr,
                     )
@@ -12024,10 +12073,10 @@ class AgenticPipeline:
                 _audit_override("J13", is_relevant, False, "약칭+커뮤니티 단독 고정")
                 is_relevant = False
                 official_title = None
-                confidence = "Low" if confidence in ("High", "Max", "Medium") else confidence
+                confidence = "Low" if confidence_at_least(confidence, "medium") else confidence
                 discussion_type = "undecodable_reference" if _has_title_masking else "noise"
                 print(
-                    f"[{_ts()}] 🚫 약칭-커뮤니티 단독 고정 차단(J13): "
+                    f"[{_ts()}] 약칭-커뮤니티 단독 고정 차단(J13): "
                     f"title='{_old_title_j13}', anchor='{vf_anchor}', "
                     f"evidence_type='{_vf_ev_type_j13}', syn_about_work={_syn_about_work_j13}, "
                     f"official_evidence={_official_ev_j13}, heretic_url={bool(heretic_url)} "
@@ -12080,7 +12129,7 @@ class AgenticPipeline:
                     confidence = "None"
                     discussion_type = "undecodable_reference" if _has_title_masking else "noise"
                     print(
-                        f"[{_ts()}] 🚫 URL 단독 승격 차단(J13.5): "
+                        f"[{_ts()}] URL 단독 승격 차단(J13.5): "
                         f"title='{_old_title_j135}', evidence_type='{_vf_ev_type_j13}', "
                         f"anchor='{vf_anchor}', decoder_has_title={_dec_has_title_j135}, "
                         f"full_title_literal={_has_full_title_literal_j13}, "
@@ -12122,26 +12171,26 @@ class AgenticPipeline:
                 and not self._has_strong_verified_character_work_links(ctx, official_title)
             ):
                 print(
-                    f"[{_ts()}] 🧹 삭제 작품 단독 title 확정 해제: "
+                    f"[{_ts()}] 삭제 작품 단독 title 확정 해제: "
                     f"title='{official_title}' (deleted_detail_only)",
                     file=sys.stderr,
                 )
                 official_title = None
                 heretic_url = None
-                if confidence in ("High", "Max", "Medium"):
+                if confidence_at_least(confidence, "medium"):
                     confidence = "Low"
 
         # [Phase28] 코드레벨 오버라이드 최종 감사 요약
         if _llm_original_relevant != is_relevant:
             _direction = f"{_llm_original_relevant}→{is_relevant}"
             print(
-                f"[{_ts()}] 📋 [OVERRIDE AUDIT] post_id={ctx.post_id}: LLM={_llm_original_relevant} → final={is_relevant} "
+                f"[{_ts()}] [OVERRIDE AUDIT] post_id={ctx.post_id}: LLM={_llm_original_relevant} → final={is_relevant} "
                 f"(overrides: {len(_override_audit)}건)",
                 file=sys.stderr,
             )
             for _oa in _override_audit:
                 print(
-                    f"[{_ts()}] 📋   - {_oa['guard']}: {_oa['before']}→{_oa['after']} ({_oa.get('reason', '')})",
+                    f"[{_ts()}] - {_oa['guard']}: {_oa['before']}→{_oa['after']} ({_oa.get('reason', '')})",
                     file=sys.stderr,
                 )
 
@@ -12168,12 +12217,12 @@ class AgenticPipeline:
             if _norm_final_title and _norm_final_title != _raw_final_title:
                 official_title = _norm_final_title
                 print(
-                    f"[{_ts()}] 🧹 final title normalize: '{_raw_final_title}' -> '{official_title}'",
+                    f"[{_ts()}] final title normalize: '{_raw_final_title}' -> '{official_title}'",
                     file=sys.stderr,
                 )
             if self._is_platform_branding_title(official_title) or self._looks_like_listing_title(official_title):
                 print(
-                    f"[{_ts()}] 🧹 final title branding/listing 제거: '{official_title}' -> None",
+                    f"[{_ts()}] final title branding/listing 제거: '{official_title}' -> None",
                     file=sys.stderr,
                 )
                 official_title = None
@@ -12182,7 +12231,7 @@ class AgenticPipeline:
         # (작품 URL 오매칭이 결과로 고정되는 것을 방지)
         if is_relevant and (not official_title) and heretic_url:
             print(
-                f"[{_ts()}] 🧹 title 미확정 + heretic_url 단독 상태 정리: "
+                f"[{_ts()}] title 미확정 + heretic_url 단독 상태 정리: "
                 f"url='{heretic_url}' 제거",
                 file=sys.stderr,
             )
@@ -12414,7 +12463,7 @@ class AgenticPipeline:
             )
             if _j06_effective_title and self._normalize_match_text(_j06_effective_title) != self._normalize_match_text(_j06_rescue_title):
                 print(
-                    f"[{_ts()}] 🔁 커뮤니티 약칭 rescue canonical 승격: "
+                    f"[{_ts()}] 커뮤니티 약칭 rescue canonical 승격: "
                     f"'{_j06_rescue_title}' → '{_j06_effective_title}'",
                     file=sys.stderr,
                 )
@@ -12426,7 +12475,7 @@ class AgenticPipeline:
                 and (_j06_can_promote_title or _j06_can_rescue_relevance_only)
             ):
                 print(
-                    f"[{_ts()}] 🔓 커뮤니티 약칭 구제로 deliberate-null 해제(J0.6-final): "
+                    f"[{_ts()}] 커뮤니티 약칭 구제로 deliberate-null 해제(J0.6-final): "
                     f"title='{_j06_rescue_title}', reasons={sorted(_title_null_block_reasons)}",
                     file=sys.stderr,
                 )
@@ -12447,14 +12496,14 @@ class AgenticPipeline:
                               f"chars={_j06_rescue_chars}"
                 })
                 print(
-                    f"[{_ts()}] 🔄 커뮤니티 약칭 최종 구제(J0.6-final): "
+                    f"[{_ts()}] 커뮤니티 약칭 최종 구제(J0.6-final): "
                     f"title='{official_title}', chars={_j06_rescue_chars} "
                     f"→ is_relevant=True, confidence=Low",
                     file=sys.stderr,
                 )
         if _j06_community_rescue and _j06_rescue_title and _j06_rescue_blocked and not is_relevant:
             print(
-                f"[{_ts()}] 🛡️ 커뮤니티 약칭 최종 구제 차단(J0.6-final): "
+                f"[{_ts()}] 커뮤니티 약칭 최종 구제 차단(J0.6-final): "
                 f"title='{_j06_rescue_title}', key='{_j06_source_key}', "
                 f"low_specific={_j06_source_key_low_specificity or _j06_rescue_title_low_specific}, "
                 f"genre_warning={_j06_has_genre_warning}, assoc_post={_j06_assoc_post}, anchor='{_j06_anchor}', "
@@ -12508,7 +12557,7 @@ class AgenticPipeline:
                 "reason": f"DC 갤러리 태그 패턴 구제: abbr='{_j07_rescue_title}', verified_title='{_j07_verified_title}'"
             })
             print(
-                f"[{_ts()}] 🔄 DC 갤러리 태그 패턴 최종 구제(J0.7-final): "
+                f"[{_ts()}] DC 갤러리 태그 패턴 최종 구제(J0.7-final): "
                 f"abbr='{_j07_rescue_title}', verified_title='{_j07_verified_title}' "
                 f"→ is_relevant=True, official_title='{official_title}', confidence=Low",
                 file=sys.stderr,
@@ -12529,7 +12578,7 @@ class AgenticPipeline:
                     "reason": f"게시글 제목 '작가번호+신작' 패턴: '{_post_title_authnum}'"
                 })
                 print(
-                    f"[{_ts()}] 🛡️ 작가번호+신작 패턴 감지: '{_post_title_authnum}' "
+                    f"[{_ts()}] 작가번호+신작 패턴 감지: '{_post_title_authnum}' "
                     f"→ is_relevant=False 전환 (작가 메타 언급, 특정 작품 토론 아님)",
                     file=sys.stderr,
                 )
@@ -12560,7 +12609,7 @@ class AgenticPipeline:
                         "reason": f"밈 합성 약칭 '{_amf_abbr}'(={_amf_full})이 제목으로 사용됨"
                     })
                     print(
-                        f"[{_ts()}] 🛡️ 밈합성약칭 제목 감지(J-meme-title): "
+                        f"[{_ts()}] 밈합성약칭 제목 감지(J-meme-title): "
                         f"'{official_title}'=abbrev of '{_amf_full}' "
                         f"→ is_relevant=False (밈 약칭 ≠ 소설 제목)",
                         file=sys.stderr,
@@ -12575,7 +12624,7 @@ class AgenticPipeline:
         # 구성 소설 중 하나(예: 매도당하고 싶은 엘프님)로 풀었지만,
         # 본문에 해당 소설의 직접 증거가 없는 경우(decoder_grounded=false)
         # → 실제로는 밈/캐릭터 토론이지 특정 소설 토론이 아님 → noise
-        # ⚠️ 예외: 약어가 작가명인 경우("개돌"→"개돌청년") 이 가드를 건너뜀.
+        # 예외: 약어가 작가명인 경우("개돌"→"개돌청년") 이 가드를 건너뜀.
         if is_relevant and official_title:
             _lsa_meme_dec = getattr(ctx, "llm_snippet_analysis", None) or {}
             _abbr_maps_meme_dec = _lsa_meme_dec.get("abbreviation_mappings") or []
@@ -12650,7 +12699,7 @@ class AgenticPipeline:
             if not _vf_grounded_meme_dec and _abbr_maps_meme_dec:
                 if _strong_grounding_meme_dec:
                     print(
-                        f"[{_ts()}] ℹ️ J-meme-decode 스킵: "
+                        f"[{_ts()}] J-meme-decode 스킵: "
                         f"anchor={_vf_anchor_meme_dec}, title_abbrev={_title_abbrev_meme_dec}, "
                         f"body_abbrev={_body_abbrev_meme_dec}, official={_official_ev_meme_dec}, "
                         f"explicit={_explicit_support_meme_dec}, locked={_locked_title_meme_dec}, "
@@ -12701,7 +12750,7 @@ class AgenticPipeline:
                             )
                             if _is_author_abbr:
                                 print(
-                                    f"[{_ts()}] ℹ️ J-meme-decode 스킵: "
+                                    f"[{_ts()}] J-meme-decode 스킵: "
                                     f"'{_amd_abbr}'은 작가명 축약어 (authors={_author_abbr_set_md}) "
                                     f"→ 밈 가드 미적용",
                                     file=sys.stderr,
@@ -12709,7 +12758,7 @@ class AgenticPipeline:
                                 continue
                             if _known_abbr_match:
                                 print(
-                                    f"[{_ts()}] ℹ️ J-meme-decode 스킵: "
+                                    f"[{_ts()}] J-meme-decode 스킵: "
                                     f"'{_amd_abbr}'은 KNOWN_ABBREVIATIONS 확정쌍 → 밈 가드 미적용",
                                     file=sys.stderr,
                                 )
@@ -12725,7 +12774,7 @@ class AgenticPipeline:
                                 ),
                             })
                             print(
-                                f"[{_ts()}] 🛡️ 밈합성약어 디코딩 차단(J-meme-decode): "
+                                f"[{_ts()}] 밈합성약어 디코딩 차단(J-meme-decode): "
                                 f"제목 약어='{_amd_abbr}', 디코딩='{official_title}', "
                                 f"grounded=False → is_relevant=False",
                                 file=sys.stderr,
@@ -12880,7 +12929,7 @@ class AgenticPipeline:
                     )
                 reason += f" [신작 가드: 검색에서 '{_old_t}'을(를) 찾았으나, 게시글이 '{_auth} 신작'으로만 언급하여 정확한 제목을 확정할 수 없음]"
                 print(
-                    f"[{_ts()}] 🛡️ J7 reason 동기화: '{_old_t}' → '작가 {_auth}의 신작 (미확정)'",
+                    f"[{_ts()}] J7 reason 동기화: '{_old_t}' → '작가 {_auth}의 신작 (미확정)'",
                     file=sys.stderr,
                 )
         
@@ -12905,7 +12954,7 @@ class AgenticPipeline:
                         reason = reason.replace(_orig_arb_title, _replacement)
                     reason += f" [시간참조 가드: '{_orig_arb_title}'은(는) 본문에 미등장하여 제목 불확정]"
                     print(
-                        f"[{_ts()}] 🛡️ 시간참조 reason 동기화: '{_orig_arb_title}' 교정 완료",
+                        f"[{_ts()}] 시간참조 reason 동기화: '{_orig_arb_title}' 교정 완료",
                         file=sys.stderr,
                     )
 
@@ -12926,7 +12975,7 @@ class AgenticPipeline:
                 if _arb_official_novel_title in reason:
                     reason = reason.replace(_arb_official_novel_title, _arb_official_title)
                     print(
-                        f"[{_ts()}] 🛡️ reason 제목 동기화: "
+                        f"[{_ts()}] reason 제목 동기화: "
                         f"'{_arb_official_novel_title}' -> '{_arb_official_title}'",
                         file=sys.stderr,
                     )
@@ -12947,7 +12996,7 @@ class AgenticPipeline:
             ):
                 reason = reason.replace(_title_corrected_from, official_title)
                 print(
-                    f"[{_ts()}] 🛡️ reason 제목 동기화(최종교정): "
+                    f"[{_ts()}] reason 제목 동기화(최종교정): "
                     f"'{_title_corrected_from}' -> '{official_title}'",
                     file=sys.stderr,
                 )
@@ -13054,14 +13103,14 @@ class AgenticPipeline:
         ):
             if self._should_preserve_title_against_author_anchor_conflict(ctx, official_title):
                 print(
-                    f"[{_ts()}] 🛡️ 작가앵커-후보작가 충돌 보류 스킵: "
+                    f"[{_ts()}] 작가앵커-후보작가 충돌 보류 스킵: "
                     f"title='{official_title}', url='{heretic_url}' "
                     f"(alias/filtered-official lock)",
                     file=sys.stderr,
                 )
             else:
                 print(
-                    f"[{_ts()}] 🛡️ 작가앵커-후보작가 충돌 title 보류: "
+                    f"[{_ts()}] 작가앵커-후보작가 충돌 title 보류: "
                     f"title='{official_title}', url='{heretic_url}'",
                     file=sys.stderr,
                 )
@@ -13083,7 +13132,7 @@ class AgenticPipeline:
             )
         ):
             print(
-                f"[{_ts()}] 🛡️ 작가접두+개념어 title 보류: "
+                f"[{_ts()}] 작가접두+개념어 title 보류: "
                 f"title='{official_title}', url='{heretic_url}'",
                 file=sys.stderr,
             )
@@ -13105,7 +13154,7 @@ class AgenticPipeline:
             )
         ):
             print(
-                f"[{_ts()}] 🛡️ 추상 감정어 title 보류: "
+                f"[{_ts()}] 추상 감정어 title 보류: "
                 f"title='{official_title}', url='{heretic_url}'",
                 file=sys.stderr,
             )
@@ -13129,7 +13178,7 @@ class AgenticPipeline:
             )
             if self._is_namu_general_concept_candidate(ctx=ctx, candidate=_official_candidate_probe):
                 print(
-                    f"[{_ts()}] 🛡️ 나무위키 일반 개념어 title 보류: "
+                    f"[{_ts()}] 나무위키 일반 개념어 title 보류: "
                     f"title='{official_title}', url='{heretic_url}'",
                     file=sys.stderr,
                 )
@@ -13883,7 +13932,7 @@ class AgenticPipeline:
                     _flags_direct_block.append("direct_full_title_structural_nonwork_blocked")
                 extended_identity["consistency_flags"] = _flags_direct_block
                 print(
-                    f"[{_ts()}] 🛡️ direct full-title rescue 차단: "
+                    f"[{_ts()}] direct full-title rescue 차단: "
                     f"structural_nonwork title='{_direct_full_title_text}'",
                     file=sys.stderr,
                 )
@@ -15239,7 +15288,7 @@ class AgenticPipeline:
                         _surface_acceptance,
                     ):
                         print(
-                            f"[{_ts()}] 🧭 title-surface rescue 보류(non-novel media): "
+                            f"[{_ts()}] title-surface rescue 보류(non-novel media): "
                             f"title='{_surface_title}'",
                             file=sys.stderr,
                         )
@@ -16175,7 +16224,7 @@ class AgenticPipeline:
                 )
             )
             print(
-                f"[{_ts()}] 🧠 final semantic reread demotion blocked by "
+                f"[{_ts()}] final semantic reread demotion blocked by "
                 f"{'verified alias' if _guard_flag.endswith('verified_alias_guarded_resolution') else ('official recall' if _guard_flag.endswith('official_recall_guarded_resolution') else ('locked official' if _guard_flag.endswith('locked_official_guarded_resolution') else ('batch alias' if _guard_flag.endswith('batch_alias_guarded_resolution') else 'batch support cheer')))} support: "
                 f"title='{official_title}'",
                 file=sys.stderr,
@@ -16206,7 +16255,7 @@ class AgenticPipeline:
                     or "최종 의미 재독해에서 원문/evidence가 후보 작품 확정을 직접 지지하지 않는다고 판정했습니다."
                 )
                 print(
-                    f"[{_ts()}] 🧠 final semantic reread demotion: "
+                    f"[{_ts()}] final semantic reread demotion: "
                     f"title='{_old_title_sem}' -> null ({_reread_reason[:100]})",
                     file=sys.stderr,
                 )
@@ -16336,7 +16385,7 @@ class AgenticPipeline:
                         _fd_flags_relation_guard.append("relation_hold_official_recall_guarded_resolution")
                     final_decision["consistency_flags"] = _fd_flags_relation_guard
                 print(
-                    f"[{_ts()}] 🛡️ relation hold title block bypassed by official recall anchor: "
+                    f"[{_ts()}] relation hold title block bypassed by official recall anchor: "
                     f"title='{official_title}'",
                     file=sys.stderr,
                 )
@@ -16371,7 +16420,7 @@ class AgenticPipeline:
                         _fd_flags_relation_guard.append("relation_hold_locked_official_guarded_resolution")
                     final_decision["consistency_flags"] = _fd_flags_relation_guard
                 print(
-                    f"[{_ts()}] 🛡️ relation hold title block bypassed by locked official rescue: "
+                    f"[{_ts()}] relation hold title block bypassed by locked official rescue: "
                     f"title='{official_title}'",
                     file=sys.stderr,
                 )
@@ -16405,7 +16454,7 @@ class AgenticPipeline:
                     DetectedTitle(
                         official_title=_blocked_title,
                         heretic_url=_blocked_url,
-                        confidence=confidence if confidence in {"Low", "Medium", "High", "Max"} else "Medium",
+                        confidence=canonical_confidence_label(confidence) if confidence_at_least(confidence, "low") else "Medium",
                         source_tier="official_detail" if _blocked_url else "mixed",
                         page_type="novel_page" if _blocked_url else None,
                         reference_role="candidate",
@@ -16415,7 +16464,7 @@ class AgenticPipeline:
                 primary_work = DetectedTitle(
                     official_title=_blocked_title,
                     heretic_url=_blocked_url,
-                    confidence=confidence if confidence in {"Low", "Medium", "High", "Max"} else "Medium",
+                    confidence=canonical_confidence_label(confidence) if confidence_at_least(confidence, "low") else "Medium",
                     source_tier="official_detail" if _blocked_url else "mixed",
                     page_type="novel_page" if _blocked_url else None,
                     reference_role="candidate",
@@ -16462,7 +16511,7 @@ class AgenticPipeline:
         if is_relevant and official_title and _contextual_alias_alternative:
             _old_surface_title = str(official_title or "").strip()
             _old_surface_url = str(heretic_url or "").strip() or None
-            _old_surface_conf = confidence if confidence in {"Low", "Medium", "High", "Max"} else "Medium"
+            _old_surface_conf = canonical_confidence_label(confidence) if confidence_at_least(confidence, "low") else "Medium"
             _existing_title_norms = {
                 self._normalize_match_text(getattr(item, "official_title", None))
                 for item in (title_candidates or [])
@@ -16533,7 +16582,7 @@ class AgenticPipeline:
                 final_decision["title_resolution_state"] = "resolved"
                 final_decision["consistency_flags"] = list(_flags_contextual_alias)
             print(
-                f"[{_ts()}] 🧩 contextual alias bridge override: "
+                f"[{_ts()}] contextual alias bridge override: "
                 f"'{_old_surface_title}' → '{official_title}'",
                 file=sys.stderr,
             )
@@ -16861,6 +16910,20 @@ class AgenticPipeline:
                         _alias_lock_flags.append("weak_public_title_bridge_source_bound_full_title_exempt")
                         _weak_bridge_identity["consistency_flags"] = _alias_lock_flags
                         extended_identity["consistency_flags"] = _alias_lock_flags
+                if _weak_bridge_reasons == ["weak_source_exact_title_without_official_support_public_title_bridge"]:
+                    # 공식 상세가 기본 제목에 게시글이 말하지 않은 판본 표시만 덧붙여 보여 주면
+                    # 판본 수정으로 URL 쌍은 끊겼어도 그 제목의 공식 근거는 남아 있다.
+                    # 이 사유 하나만 풀고 다른 약한 브리지 사유와 이후 게이트는 그대로 둔다.
+                    _edition_variant_support = self._official_detail_edition_variant_title_support(ctx, official_title)
+                    if _edition_variant_support:
+                        print("[weak_bridge_edition_variant_exempt] " + json.dumps({
+                            "post_id": getattr(ctx, "post_id", None), **_edition_variant_support,
+                        }, ensure_ascii=False, sort_keys=True, default=str), file=sys.stderr)
+                        _weak_bridge_reasons = []
+                        _alias_lock_flags = list(_weak_bridge_identity.get("consistency_flags") or [])
+                        _alias_lock_flags.append("weak_public_title_bridge_official_detail_edition_variant_exempt")
+                        _weak_bridge_identity["consistency_flags"] = _alias_lock_flags
+                        extended_identity["consistency_flags"] = _alias_lock_flags
                 if _stable_alias_weak_relation_bridge and not _weak_bridge_reasons:
                     _weak_bridge_reasons = ["stable_alias_conflict_weak_relation_bridge"]
             if _weak_bridge_reasons:
@@ -16892,7 +16955,7 @@ class AgenticPipeline:
                         DetectedTitle(
                             official_title=_blocked_title,
                             heretic_url=_blocked_url or None,
-                            confidence=_blocked_confidence if _blocked_confidence in {"Low", "Medium", "High", "Max"} else "Medium",
+                            confidence=canonical_confidence_label(_blocked_confidence) if confidence_at_least(_blocked_confidence, "low") else "Medium",
                             source_tier=_blocked_tier or "mixed",
                             page_type="novel_page" if _blocked_url else None,
                             locked=False,
@@ -17939,8 +18002,41 @@ class AgenticPipeline:
                         "official_novel_title": None, "heretic_url": None,
                         "title_resolution_allowed": False,
                     })
+        previous_publish = getattr(ctx, "_last_publish_contract", None)
+        if not source_native_identity:
+            reviewed = self._recover_reviewed_official_detail(
+                ctx, title_candidates, selected_title=official_title,
+                previous_publish=previous_publish,
+            )
+            if reviewed:
+                rule, primary_work, reason = reviewed
+                official_title, heretic_url = primary_work.official_title, primary_work.heretic_url
+                is_relevant, confidence = True, "High"
+                discussion_type = rule.discussion_type
+                raw_analysis_notes = reason
+                title_candidates = [
+                    primary_work,
+                    *(item for item in title_candidates or [] if isinstance(item, DetectedTitle)
+                      and not exact_title_integrity_match(item.official_title, official_title)),
+                ]
+                extended_identity.update(
+                    official_title=official_title, heretic_url=heretic_url, primary_work=primary_work,
+                    is_relevant=True, work_resolution="resolved", title_resolution_state="resolved",
+                    topicality="core_relevant", relevance_scope="core", subtype="resolved_work",
+                    primary_subject_type="work_discussion", primary_subject_text=reason,
+                    anchor_type=rule.anchor_type,
+                    anchor_strength="high", discussion_type=discussion_type, title_resolution_allowed=True,
+                )
+                flags = list(extended_identity.get("consistency_flags") or [])
+                extended_identity["consistency_flags"] = [*flags, "reviewed_source_official_detail_recovered"]
+                resolution_scope_fields.update(
+                    is_novel_related=True, is_resolved_work_discussion=True, title_resolution_allowed=True,
+                    title_resolution_state="resolved", work_resolution="resolved",
+                )
+                reason_lines = self._reason_to_lines(reason, width=self.reason_wrap_width)
         boundary_candidate_title = str(official_title or "").strip()
         boundary_candidate_url = str(heretic_url or "").strip()
+        judged_pair = (boundary_candidate_title, boundary_candidate_url)
         publish_contract = getattr(ctx, "_last_publish_contract", None)
         self._trace_publish_contract_boundary(
             ctx, "serializer_consumed", candidate_title=boundary_candidate_title,
@@ -17971,6 +18067,58 @@ class AgenticPipeline:
                         "serializer_mismatch_candidate_inventory_preserved"
                     )
                 extended_identity["consistency_flags"] = _flags_mismatch_preservation
+        corrected = None
+        verified_alias_hold = None
+        if is_relevant and not official_title and not source_native_identity:
+            corrected = self._verify_held_candidate_title_correction(ctx, vf_result, title_candidates)
+            if corrected:
+                previous, title, url, author = corrected
+
+                def corrected_candidates(candidates):
+                    return [
+                        item.model_copy(update={"official_title": title})
+                        if isinstance(item, DetectedTitle) and not item.heretic_url
+                        and exact_title_integrity_match(item.official_title, previous)
+                        else item
+                        for item in candidates or []
+                    ]
+
+                title_candidates = corrected_candidates(title_candidates)
+                mentioned_works = corrected_candidates(mentioned_works)
+                extended_identity["secondary_reference_works"] = corrected_candidates(
+                    extended_identity.get("secondary_reference_works"),
+                )
+                extended_identity["candidate_ledger"] = {
+                    **(extended_identity.get("candidate_ledger") or {}),
+                    "verifier_held_title_correction": {
+                        "original_title": previous, "corrected_title": title,
+                        "official_url": url, "official_author": author,
+                        "supports_publish": False,
+                    },
+                }
+                print(f"[{_ts()}] verifier held candidate correction: {previous!r} -> {title!r}", file=sys.stderr)
+            else:
+                verified_alias_hold = self._verified_held_alias_candidate(ctx, vf_result)
+                if verified_alias_hold:
+                    hold_candidate, hold_author = verified_alias_hold
+                    if not any(
+                        isinstance(item, DetectedTitle)
+                        and exact_title_integrity_match(item.official_title, hold_candidate.official_title)
+                        and self._normalize_url_for_match(item.heretic_url or "")
+                        == self._normalize_url_for_match(hold_candidate.heretic_url or "")
+                        for item in title_candidates or []
+                    ):
+                        title_candidates = [hold_candidate, *(title_candidates or [])]
+                    extended_identity["candidate_ledger"] = {
+                        **(extended_identity.get("candidate_ledger") or {}),
+                        "verifier_held_alias_candidate": {
+                            "official_title": hold_candidate.official_title,
+                            "official_url": hold_candidate.heretic_url,
+                            "official_author": hold_author, "alias": hold_candidate.alias_or_mention,
+                            "supports_publish": False,
+                        },
+                    }
+                    print(f"[{_ts()}] verifier official alias candidate retained: {hold_candidate.official_title!r}", file=sys.stderr)
         same_run_detail_holds = self._same_run_search_fetched_detail_preservation_sources(
             ctx, title_candidates=title_candidates, is_relevant=is_relevant,
             existing_references=(
@@ -17978,6 +18126,34 @@ class AgenticPipeline:
                 extended_identity.get("secondary_reference_works"),
             ),
         )
+        if corrected:
+            _, corrected_title, corrected_url, _ = corrected
+            same_run_detail_holds.append({
+                "official_title": corrected_title, "heretic_url": corrected_url,
+                "source_tier": "official_detail", "page_type": "novel_page", "content_status": "active",
+                "reference_role": "candidate", "supports_publish": False,
+                "fetched_full_title": corrected_title,
+                "negative_evidence": ["verifier_held_title_correction_without_promotion"],
+            })
+        if verified_alias_hold:
+            same_run_detail_holds.append({**hold_candidate.model_dump(exclude_none=True), "supports_publish": False})
+        character_age_candidate = None
+        if not official_title and not source_native_identity and not corrected and not verified_alias_hold:
+            character_age_hold = self._character_age_official_candidate(ctx)
+            if character_age_hold:
+                character_age_candidate, receipt = character_age_hold
+                same_run_detail_holds.append({
+                    **character_age_candidate.model_dump(exclude_none=True), "supports_publish": False,
+                })
+                extended_identity["candidate_ledger"] = {
+                    **(extended_identity.get("candidate_ledger") or {}),
+                    "character_age_official_candidate": receipt,
+                }
+                print(
+                    f"[{_ts()}] character age official candidate retained: {character_age_candidate.official_title!r} "
+                    f"({character_age_candidate.heretic_url})",
+                    file=sys.stderr,
+                )
         for _original_receipt in getattr(
             ctx, "_source_bound_original_detail_verifications", []
         ) or []:
@@ -18038,6 +18214,7 @@ class AgenticPipeline:
             preservation_only_sources=same_run_detail_holds,
             fanart_preservation_sources=fanart_detail_holds,
             local_diagnostic_sources=local_diagnostic_holds,
+            canonical_suspect_hold=_contested_canonical_suspect if not official_title else None,
         )
         candidate_preservation_sources = list(
             candidate_generation_snapshot.retained_sources or ()
@@ -18686,6 +18863,21 @@ class AgenticPipeline:
                 else False
             ),
             novel_identity=novel_identity,
+            **self._confidence_meaning_fields(
+                ctx=ctx,
+                contract_identity=contract_identity,
+                judged_pair=judged_pair,
+                candidates=[
+                    primary_work,
+                    *(title_candidates or []),
+                    *(mentioned_works or []),
+                    future_watch_target,
+                    comparison_target,
+                    *(recommendation_candidates or []),
+                ],
+                preserved_sources=candidate_preservation_sources,
+                consistency_flags=extended_identity.get("consistency_flags"),
+            ),
             discussion_type=discussion_type,  # normalized discussion type
             slang_insight=_slang_insight_obj,
             title_candidates=title_candidates if title_candidates else None,
@@ -18814,6 +19006,21 @@ class AgenticPipeline:
             comparison_target=comparison_target,
             recommendation_candidates=recommendation_candidates,
         )
+        if (
+            character_age_candidate is not None
+            and isinstance(publish_contract, PublishContract)
+            and publish_contract.decision.status == "candidate_only"
+            and publish_contract.state.source == "serializer_candidate_inventory_preserved"
+            and not _role_source_rejected(character_age_candidate)
+            and "source_bound_community_nonwork_relation_veto" not in (extended_identity.get("consistency_flags") or [])
+            and not any(
+                exact_title_integrity_match(item.official_title, character_age_candidate.official_title)
+                and self._normalize_url_for_match(item.heretic_url or "")
+                == self._normalize_url_for_match(character_age_candidate.heretic_url or "")
+                for item in title_candidates or []
+            )
+        ):
+            title_candidates = [character_age_candidate, *(title_candidates or [])]
         unsupported_headline_norms = {
             self._normalize_match_text(candidate.official_title or "")
             for candidate in title_candidates or []
@@ -20487,6 +20694,10 @@ class AgenticPipeline:
             health["status"] = "SEARCH_DEGRADED_RECOVERED"
         else:
             health["status"] = "ok"
+        failure_causes = stats.get("failure_causes")
+        if isinstance(failure_causes, list) and failure_causes:
+            # 실패·저하로 끝난 검색의 원인 요약이다. bridge 기록과 browser-search 근거는 id로 찾는다.
+            health["failure_causes"] = [str(item) for item in failure_causes[:FAILURE_CAUSE_LIMIT_PER_POST]]
         return health
 
     def _record_context_search_outcome_from_meta(
@@ -20685,16 +20896,7 @@ class AgenticPipeline:
 
     @staticmethod
     def _confidence_label_from_rank(rank: int) -> str:
-        r = int(rank)
-        if r >= 4:
-            return "Max"
-        if r >= 3:
-            return "High"
-        if r >= 2:
-            return "Medium"
-        if r >= 1:
-            return "Low"
-        return "None"
+        return confidence_label_from_rank(rank)
 
     @staticmethod
     def _select_adjacent_subtype(
@@ -20734,13 +20936,7 @@ class AgenticPipeline:
         label = str(confidence or "Low").strip() or "Low"
         if not verification_failed or has_official_title_evidence:
             return label, False
-        rank = {
-            "none": 0,
-            "low": 1,
-            "medium": 2,
-            "high": 3,
-            "max": 4,
-        }.get(label.lower(), 1)
+        rank = confidence_rank(label, default=1)
         capped = AgenticPipeline._confidence_label_from_rank(min(rank, 2))
         return capped, capped != label
 
@@ -20759,6 +20955,84 @@ class AgenticPipeline:
         if AgenticPipeline._is_verifier_failure_result(verification_result):
             return "technical_inconclusive"
         return "non_relevant"
+
+    _EVIDENCE_TIERS = frozenset({
+        "official_detail", "official_search", "listing", "community", "mixed", "llm_only",
+    })
+    _SOURCE_NATIVE_FLAGS = frozenset({
+        "source_native_official_detail_precedence",
+        "source_native_official_detail_conflict_held",
+    })
+
+    def _confidence_meaning_fields(
+        self,
+        *,
+        ctx: Any,
+        contract_identity: Mapping[str, Any],
+        judged_pair: Tuple[str, str],
+        candidates: Iterable[Any],
+        preserved_sources: Optional[Iterable[Any]],
+        consistency_flags: Optional[Iterable[str]],
+    ) -> Dict[str, Any]:
+        """confidence 하나에 섞여 있던 판단 등급·근거 종류·공개 여부를 나눠 기록한다.
+
+        판단 대상은 공개된 제목이고, 공개하지 않았으면 공개 계약이 보류한 후보 제목이다.
+        ``identity_confidence``는 공개 게이트 전 confidence를 None/Low/Medium/High로 읽은 값이다.
+        Max는 게시글 속 공식 URL로 확정했다는 표시라서 High로 접고 ``evidence_tier``에
+        ``post_official_url``로 남긴다. 기존 ``novel_identity.confidence``는 바꾸지 않는다.
+        """
+        novel = contract_identity.get("novel_identity")
+        novel = novel if isinstance(novel, Mapping) else {}
+        fields: Dict[str, Any] = {
+            "publication_status": contract_identity.get("publication_status"),
+            "identity_confidence": None,
+            "evidence_tier": "none",
+        }
+        public_title = novel.get("official_title")
+        subject = str(public_title or contract_identity.get("blocked_official_title") or "").strip()
+        if not subject:
+            return fields
+        subject_url = (
+            novel.get("heretic_url") if public_title else contract_identity.get("blocked_official_title_url")
+        )
+        title_key = self._normalize_match_text(subject)
+        url_key = self._normalize_url_for_match(subject_url)
+        same_judgment = title_key == self._normalize_match_text(judged_pair[0]) and (
+            not url_key or url_key == self._normalize_url_for_match(judged_pair[1])
+        )
+        if same_judgment and normalize_confidence_label(novel.get("confidence")):
+            fields["identity_confidence"] = canonical_confidence_label(novel.get("confidence"), collapse_max=True)
+
+        fields["evidence_tier"] = "unknown"
+        native = getattr(ctx, "_source_native_official_detail_identity", None)
+        if (
+            self._SOURCE_NATIVE_FLAGS & set(consistency_flags or ())
+            and isinstance(native, Mapping)
+            and self._normalize_match_text(native.get("title")) == title_key
+            and (not url_key or self._normalize_url_for_match(native.get("url")) == url_key)
+        ):
+            fields["evidence_tier"] = "post_official_url"
+
+        for item in [*candidates, *(preserved_sources or [])]:
+            if isinstance(item, DetectedTitle):
+                title, url, label, tier = item.official_title, item.heretic_url, item.confidence, item.source_tier
+            elif isinstance(item, Mapping):
+                title = item.get("official_title") or item.get("title")
+                url = item.get("heretic_url") or item.get("url") or item.get("official_url")
+                label, tier = item.get("confidence"), item.get("source_tier")
+            else:
+                continue
+            if self._normalize_match_text(title) != title_key or (
+                url_key and self._normalize_url_for_match(url) != url_key
+            ):
+                continue
+            if fields["identity_confidence"] is None and normalize_confidence_label(label):
+                fields["identity_confidence"] = canonical_confidence_label(label, collapse_max=True)
+            if fields["evidence_tier"] == "unknown" and isinstance(tier, str) and tier in self._EVIDENCE_TIERS:
+                fields["evidence_tier"] = tier
+            if fields["identity_confidence"] is not None and fields["evidence_tier"] != "unknown":
+                break
+        return fields
 
     def _relation_hold_should_block_title_resolution(
         self,
@@ -21785,7 +22059,7 @@ class AgenticPipeline:
             if (not isinstance(interpretations, list) or not interpretations
                     or any(not isinstance(x, dict) or x.get("type") not in {"slang", "general_noun"} for x in interpretations)
                     or not isinstance(best, dict) or "title" not in best or best["title"] is not None
-                    or best.get("confidence") != "none" or not isinstance(candidates, list)
+                    or not confidence_is(best.get("confidence"), "none") or not isinstance(candidates, list)
                     or any(not isinstance(x, dict) or any(x.get(k) for k in
                         ("title", "official_title", "official_novel_title", "url", "heretic_url", "author", "character"))
                         for x in candidates)):
@@ -22026,8 +22300,8 @@ class AgenticPipeline:
                 domain_evidence = disc.get("domain_evidence")
                 source_evidence = [e for e in (domain_evidence or ()) if isinstance(e,str) and len(e)>=2
                     and any(e in line for line in lines)]
-                if (disc.get("primary_domain") != "novel_literature" or disc.get("domain_confidence") not in {"high","max"}
-                        or disc.get("intent") != "discuss_genre" or disc.get("intent_confidence") not in {"high","max"}
+                if (disc.get("primary_domain") != "novel_literature" or not confidence_at_least(disc.get("domain_confidence"), "high")
+                        or disc.get("intent") != "discuss_genre" or not confidence_at_least(disc.get("intent_confidence"), "high")
                         or disc.get("target_kind") not in {"genre","genre_general","trope"}
                         or gate.get("post_type") not in {"genre_discussion","trope_discussion"}
                         or len(set(source_evidence))<2
@@ -22086,7 +22360,7 @@ class AgenticPipeline:
                             or not isinstance(term.get("original"),str) or not any(term["original"] in line for line in lines)):
                         return None
                     best=term.get("best_match")
-                    if not isinstance(best,dict) or best.get("confidence") not in {"none","low"}:
+                    if not isinstance(best,dict) or not confidence_is(best.get("confidence"), "none", "low"):
                         return None
                     if not collect_proposal_names(best, ("title",)):
                         return None
@@ -22448,7 +22722,7 @@ class AgenticPipeline:
                         return self._scope_state_guard_note(ctx, "surface_title_anchor", "REJECTED", "DECODER_CANDIDATE_PROVENANCE")
                     titles.append(candidate_title)
             best = term.get("best_match")
-            if (not isinstance(best, dict) or best.get("confidence") not in ("none", "low")
+            if (not isinstance(best, dict) or not confidence_is(best.get("confidence"), "none", "low")
                     or (best.get("title") and best["title"] not in titles[1:])):
                 return self._scope_state_guard_note(ctx, "surface_title_anchor", "REJECTED", "DECODER_BEST_MATCH")
             if (self._has_strong_verified_character_work_links(ctx)
@@ -23181,7 +23455,7 @@ class AgenticPipeline:
                 DetectedTitle(
                     official_title=cand_title,
                     heretic_url=detail_url,
-                    confidence=confidence if confidence in {"None", "Low", "Medium", "High", "Max"} else "High",
+                    confidence=canonical_confidence_label(confidence) if normalize_confidence_label(confidence) else "High",
                     source_tier="official_detail",
                     page_type="novel_page",
                     negative_evidence=["comment_url_recommendation_context_only"],
@@ -23781,7 +24055,7 @@ class AgenticPipeline:
                     )
                 if not canonical_url:
                     print(
-                        f"[{_ts()}] 🛡️ bracket alias recall 보류: "
+                        f"[{_ts()}] bracket alias recall 보류: "
                         f"alias='{alias_text}', candidate='{title}', canonical='{canonical_title}', "
                         "canonical_url=missing",
                         file=sys.stderr,
@@ -23794,7 +24068,7 @@ class AgenticPipeline:
                 normalized_new_url = self._normalize_url_for_match(canonical_url)
                 if normalized_old_url and normalized_old_url == normalized_new_url:
                     print(
-                        f"[{_ts()}] 🛡️ bracket alias recall 보류: "
+                        f"[{_ts()}] bracket alias recall 보류: "
                         f"alias='{alias_text}', candidate='{title}', canonical='{canonical_title}', "
                         "canonical_url_conflicts_with_variant",
                         file=sys.stderr,
@@ -23813,7 +24087,7 @@ class AgenticPipeline:
                     }
                 )
                 print(
-                    f"[{_ts()}] 🧩 bracket alias recall canonicalized: "
+                    f"[{_ts()}] bracket alias recall canonicalized: "
                     f"'{title}' -> '{canonical_title}', alias='{alias_text}', url='{canonical_url}'",
                     file=sys.stderr,
                 )
@@ -24312,7 +24586,7 @@ class AgenticPipeline:
                         )
                     except Exception as exc:
                         print(
-                            f"[{_ts()}] ⚠️ OCR phrase official recall search 실패: "
+                            f"[{_ts()}] [WARN] OCR phrase official recall search 실패: "
                             f"query='{query}', error={exc}",
                             file=sys.stderr,
                         )
@@ -24383,7 +24657,7 @@ class AgenticPipeline:
                         )
                     except Exception as exc:
                         print(
-                            f"[{_ts()}] ⚠️ title alias official recall search 실패: "
+                            f"[{_ts()}] [WARN] title alias official recall search 실패: "
                             f"query='{query}', error={exc}",
                             file=sys.stderr,
                         )
@@ -25576,7 +25850,7 @@ class AgenticPipeline:
                     DetectedTitle(
                         official_title=title,
                         heretic_url=url,
-                        confidence=blocked_confidence if blocked_confidence in {"None", "Low", "Medium", "High", "Max"} else "High",
+                        confidence=canonical_confidence_label(blocked_confidence) if normalize_confidence_label(blocked_confidence) else "High",
                         alias_or_mention=str(
                             getattr(ctx, "_title_body_official_detail_anchor_surface", "") or matched_clue or ""
                         ).strip() or None,
@@ -26921,7 +27195,7 @@ class AgenticPipeline:
             )
             if (not is_relevant) or dt in non_work_types:
                 print(
-                    f"[{_ts()}] 🧭 최종 정합성 보정: unresolved worklike preserve 유지 "
+                    f"[{_ts()}] 최종 정합성 보정: unresolved worklike preserve 유지 "
                     f"(is_relevant={is_relevant}, dt='{dt}' -> '{preserved_dt}')",
                     file=sys.stderr,
                 )
@@ -27012,7 +27286,7 @@ class AgenticPipeline:
                 except Exception:
                     pass
                 print(
-                    f"[{_ts()}] 🛡️ 최종 정합성 보정 차단: deliberation rescue "
+                    f"[{_ts()}] 최종 정합성 보정 차단: deliberation rescue "
                     f"semantic_seed_no_work title='{_delib_title_final}'",
                     file=sys.stderr,
                 )
@@ -27034,7 +27308,7 @@ class AgenticPipeline:
                     else "Medium"
                 )
                 print(
-                    f"[{_ts()}] 🔒 최종 정합성 보정: deliberation rescue 유지 "
+                    f"[{_ts()}] 최종 정합성 보정: deliberation rescue 유지 "
                     f"(title='{_delib_title_final}', method={_delib_method_final}, "
                     f"jury={_delib_for_final}/{_delib_total_final}, ev_score={_delib_ev_score_final}, "
                     f"hits={_delib_search_hit_final})",
@@ -27075,7 +27349,7 @@ class AgenticPipeline:
                     _canonical_lock_blocked = True
                 if _canonical_lock_blocked:
                     print(
-                        f"[{_ts()}] 🛡️ 최종 정합성 보정 차단: canonical rescue lock "
+                        f"[{_ts()}] 최종 정합성 보정 차단: canonical rescue lock "
                         f"title='{_canonical_lock_title}', discourse_warning='{_disc_warn_final[:80]}', "
                         f"author_benchmark={_canonical_lock_author_benchmark}",
                         file=sys.stderr,
@@ -27093,7 +27367,7 @@ class AgenticPipeline:
                         verification_result=verification_result if isinstance(verification_result, dict) else None,
                     ):
                         print(
-                            f"[{_ts()}] 🛡️ 최종 정합성 보정 차단: canonical rescue lock "
+                            f"[{_ts()}] 최종 정합성 보정 차단: canonical rescue lock "
                             f"semantic_seed_no_work title='{_canonical_lock_title}'",
                             file=sys.stderr,
                         )
@@ -27106,7 +27380,7 @@ class AgenticPipeline:
                         dt = "general"
                     recovered_conf = "Low" if str(conf_label or "").lower() in {"", "none"} else conf_label
                     print(
-                        f"[{_ts()}] 🔒 최종 정합성 보정: canonical rescue lock 유지 "
+                        f"[{_ts()}] 최종 정합성 보정: canonical rescue lock 유지 "
                         f"(title='{_canonical_lock_title}', url='{recovered_url}')",
                         file=sys.stderr,
                     )
@@ -27127,7 +27401,7 @@ class AgenticPipeline:
                 except Exception:
                     pass
                 print(
-                    f"[{_ts()}] 🛡️ 최종 정합성 보정: "
+                    f"[{_ts()}] 최종 정합성 보정: "
                     f"memory_query null-title → strongest canonical rescue 탐색 생략",
                     file=sys.stderr,
                 )
@@ -27138,7 +27412,7 @@ class AgenticPipeline:
                 except Exception:
                     pass
                 print(
-                    f"[{_ts()}] 🛡️ 최종 정합성 보정: "
+                    f"[{_ts()}] 최종 정합성 보정: "
                     f"direct image work-surface title '{official_title}' → strongest canonical rescue 탐색 생략",
                     file=sys.stderr,
                 )
@@ -27236,7 +27510,7 @@ class AgenticPipeline:
                 )
                 if _best_canonical_blocked:
                     print(
-                        f"[{_ts()}] 🛡️ 최종 정합성 보정 차단: strongest canonical rescue "
+                        f"[{_ts()}] 최종 정합성 보정 차단: strongest canonical rescue "
                         f"title='{_best_canonical_title}', discourse_warning='{_disc_warn_final[:80]}', "
                         f"acceptance='{_best_acceptance_decision}', author_benchmark={_best_author_benchmark}",
                         file=sys.stderr,
@@ -27266,7 +27540,7 @@ class AgenticPipeline:
                     recovered_conf = "Low" if str(conf_label or "").lower() in {"", "none"} else conf_label
                     recovered_dt = "general" if dt in non_work_types else dt
                     print(
-                        f"[{_ts()}] 🔒 최종 정합성 보정: strongest canonical rescue 유지 "
+                        f"[{_ts()}] 최종 정합성 보정: strongest canonical rescue 유지 "
                         f"(title='{_best_canonical_title}', score={_best_canonical.get('score')}, "
                         f"official={_best_official_ev}, convergence={_best_convergence}, "
                         f"abbrev={_best_abbrev_stable}, abbrev_hard={_best_abbrev_hard_support}, "
@@ -27278,7 +27552,7 @@ class AgenticPipeline:
                     return True, recovered_dt, _best_canonical_title, recovered_url, recovered_conf
             if official_title or heretic_url:
                 print(
-                    f"[{_ts()}] 🧹 최종 정합성 보정: is_relevant=false 이므로 "
+                    f"[{_ts()}] 최종 정합성 보정: is_relevant=false 이므로 "
                     f"title/url 제거 (title='{official_title}', url='{heretic_url}')",
                     file=sys.stderr,
                 )
@@ -27299,7 +27573,7 @@ class AgenticPipeline:
                 min(self._confidence_rank_value(conf_label), 2)
             )
             print(
-                f"[{_ts()}] 🛡️ 최종 정합성 보정: relevant + title=None + dt='{dt}' 유지 "
+                f"[{_ts()}] 최종 정합성 보정: relevant + title=None + dt='{dt}' 유지 "
                 f"(adjacent/meta unresolved preserved)",
                 file=sys.stderr,
             )
@@ -27311,7 +27585,7 @@ class AgenticPipeline:
             "off_topic",
         }:
             print(
-                f"[{_ts()}] 🛡️ 최종 정합성 보정: relevant + title=None + dt='{dt}' -> irrelevant/noise",
+                f"[{_ts()}] 최종 정합성 보정: relevant + title=None + dt='{dt}' -> irrelevant/noise",
                 file=sys.stderr,
             )
             return False, "noise", None, None, self._confidence_label_from_rank(
@@ -27321,7 +27595,7 @@ class AgenticPipeline:
         # relevant인데 비관련 타입으로 남아있으면 일반형으로 환원
         if dt in non_work_types:
             print(
-                f"[{_ts()}] 🛡️ 최종 정합성 보정: relevant + dt='{dt}' -> 'general'",
+                f"[{_ts()}] 최종 정합성 보정: relevant + dt='{dt}' -> 'general'",
                 file=sys.stderr,
             )
             dt = "general"
@@ -27349,7 +27623,7 @@ class AgenticPipeline:
                 dt = "general" if dt in work_types else dt
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 최종 미확정 모드(multi-hold): "
+                    f"[{_ts()}] 최종 미확정 모드(multi-hold): "
                     f"reason/notes indicate multi-work hold -> title '{_old_title}' 보류",
                     file=sys.stderr,
                 )
@@ -27618,7 +27892,7 @@ class AgenticPipeline:
                 heretic_url = None
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 non-novel media evidence 보류: "
+                    f"[{_ts()}] non-novel media evidence 보류: "
                     f"title='{_old_title}', explicit_webnovel_context={_explicit_webnovel_context}, "
                     f"specific_work_media_exemption={_specific_work_media_exemption}",
                     file=sys.stderr,
@@ -27640,7 +27914,7 @@ class AgenticPipeline:
                     dt = "character_talk"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 character-surface title 보류: "
+                    f"[{_ts()}] character-surface title 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', official_ev={_official_ev}",
                     file=sys.stderr,
                 )
@@ -27660,7 +27934,7 @@ class AgenticPipeline:
                 heretic_url = None
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 verifier non-novel mismatch 강제 보류: "
+                    f"[{_ts()}] verifier non-novel mismatch 강제 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', "
                     f"is_novel_discussion={_vf_is_novel_discussion_final}, "
                     f"critical_counter={_critical_counter_final}",
@@ -27679,7 +27953,7 @@ class AgenticPipeline:
                 heretic_url = None
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 non-novel IP/title drift 보류: "
+                    f"[{_ts()}] non-novel IP/title drift 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', "
                     f"explicit_webnovel_context={_explicit_webnovel_context}, "
                     f"critical_counter={_critical_counter_final}",
@@ -27710,7 +27984,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 generic character-parenthetical bridge 보류: "
+                    f"[{_ts()}] generic character-parenthetical bridge 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', strict_in_main={_strict_title_in_post_main}, "
                     f"surface_candidate={_supported_surface_in_title}, "
                     f"direct_main_url_candidate={_direct_main_url_candidate_exists}, "
@@ -27733,7 +28007,7 @@ class AgenticPipeline:
                 dt = "noise"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧹 community-meta banter guard: "
+                    f"[{_ts()}] community-meta banter guard: "
                     f"title='{_old_title}' 보류 "
                     f"(anchor='{_anchor}', title_in_main={_title_in_post_main}, "
                     f"strict_in_main={_strict_title_in_post_main}, community_meta={_community_meta_context})",
@@ -27771,7 +28045,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 title acceptance {_acceptance_decision}: title='{_old_title}', "
+                    f"[{_ts()}] title acceptance {_acceptance_decision}: title='{_old_title}', "
                     f"class='{_acceptance_class}', score={_acceptance_score}, "
                     f"notes={_acceptance_notes[:5]}",
                     file=sys.stderr,
@@ -27801,7 +28075,7 @@ class AgenticPipeline:
                 and _supported_surface_in_title
             ):
                 print(
-                    f"[{_ts()}] 🛡️ title acceptance hold 유지: title='{official_title}', "
+                    f"[{_ts()}] title acceptance hold 유지: title='{official_title}', "
                     f"surface_candidate={_supported_surface_in_title}, score={_acceptance_score}, "
                     f"notes={_acceptance_notes[:5]}",
                     file=sys.stderr,
@@ -27830,7 +28104,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 search-only zero-bucket title 보류: "
+                    f"[{_ts()}] search-only zero-bucket title 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', "
                     f"post_spans={_bucket_post_span_cnt}, official_urls={_bucket_official_urls}, "
                     f"official_nonwiki={_official_nonwiki_cnt}, bucket={_bucket_score}",
@@ -27848,7 +28122,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 thin-bridge title 보류: "
+                    f"[{_ts()}] thin-bridge title 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', "
                     f"post_spans={_bucket_post_span_cnt}, search_snippets={_bucket_snippet_cnt}, "
                     f"official_urls={_bucket_official_urls}, official_nonwiki={_official_nonwiki_cnt}",
@@ -27867,7 +28141,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 unverified alias/plot title 보류: "
+                    f"[{_ts()}] unverified alias/plot title 보류: "
                     f"title='{_old_title}', anchor='{_anchor}', official_ev={_official_ev}, "
                     f"url='{_old_url}', strict_in_main={_strict_title_in_post_main}, "
                     f"post_spans={_bucket_post_span_cnt}, official_urls={_bucket_official_urls}",
@@ -27903,7 +28177,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 구조적 비작품 title 보류: title='{_old_title}', "
+                    f"[{_ts()}] 구조적 비작품 title 보류: title='{_old_title}', "
                     f"anchor='{_anchor}', official_ev={_official_ev}, bucket={_bucket_score}, "
                     f"official_nonwiki={_official_nonwiki_cnt}, platform_meta={_platform_meta_context}, "
                     f"non_novel_high={_llm_non_novel_high}",
@@ -27929,7 +28203,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 장르/커뮤니티 약앵커 보류: title='{_old_title}', "
+                    f"[{_ts()}] 장르/커뮤니티 약앵커 보류: title='{_old_title}', "
                     f"anchor='{_anchor}', title_in_main={_title_in_post_main}, "
                     f"verified_char_links={_has_verified_char_links}, "
                     f"bucket={_bucket_score}, official_nonwiki={_official_nonwiki_cnt}, "
@@ -27955,7 +28229,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 약칭/연상 과잠금 보류: title='{_old_title}', "
+                    f"[{_ts()}] 약칭/연상 과잠금 보류: title='{_old_title}', "
                     f"anchor='{_anchor}', strict_in_main={_strict_title_in_post_main}, "
                     f"abbrev_stable={_abbrev_stable}, bucket={_bucket_score}, "
                     f"official_nonwiki={_official_nonwiki_cnt}, critical_counter={_critical_counter_final}",
@@ -27996,7 +28270,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 댓글 단독 앵커 보류: title='{_old_title}', "
+                    f"[{_ts()}] 댓글 단독 앵커 보류: title='{_old_title}', "
                     f"anchor='{_anchor}', title_in_main={_title_in_post_main}, "
                     f"main_comment_overlap={_main_comment_overlap:.2f}, "
                     f"llm_drift_score={_llm_drift_score}, "
@@ -28040,7 +28314,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 앵커 비정합 title 보류: title='{_old_title}', "
+                    f"[{_ts()}] 앵커 비정합 title 보류: title='{_old_title}', "
                     f"overlap={_anchor_overlap:.2f}, title_in_post={_title_in_post}, "
                     f"abbrev_stable={_abbrev_stable}, bucket_official_urls={_bucket_official_urls}, "
                     f"search_hits={_search_hit_cnt}, bucket_score={_bucket_score}",
@@ -28063,7 +28337,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 short-character title 보류: title='{_old_title}', "
+                    f"[{_ts()}] short-character title 보류: title='{_old_title}', "
                     f"abbrev_stable={_abbrev_stable}, overlap={_anchor_overlap:.2f}, "
                     f"char_like={_is_short_character_like_title}",
                     file=sys.stderr,
@@ -28090,7 +28364,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 검색증거 희박 title 보류: title='{_old_title}', "
+                    f"[{_ts()}] 검색증거 희박 title 보류: title='{_old_title}', "
                     f"search_hits={_search_hit_cnt}, snippet_cnt={_bucket_snippet_cnt}, "
                     f"bucket={_bucket_score}, official_nonwiki={_official_nonwiki_cnt}",
                     file=sys.stderr,
@@ -28114,7 +28388,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 도메인 앵커 미보존으로 제목 보류: "
+                    f"[{_ts()}] 도메인 앵커 미보존으로 제목 보류: "
                     f"title='{_old_title}', anchor_groups={sorted(_anchor_group_set)}, "
                     f"title_groups={sorted(_title_group_set)}, "
                     f"official_nonwiki={_official_nonwiki_cnt}, abbrev_stable={_abbrev_stable}",
@@ -28139,7 +28413,7 @@ class AgenticPipeline:
                     dt = "general"
                 conf_label = self._confidence_label_from_rank(min(self._confidence_rank_value(conf_label), 2))
                 print(
-                    f"[{_ts()}] 🧭 초단문 과적합 보류: weak_anchor='{_anchor}', body_present={_body_present}, "
+                    f"[{_ts()}] 초단문 과적합 보류: weak_anchor='{_anchor}', body_present={_body_present}, "
                     f"title_in_post={_title_in_post}, overlap={_anchor_overlap:.2f}, abbrev_stable={_abbrev_stable} "
                     f"-> title '{_old_title}' 보류",
                     file=sys.stderr,
@@ -28164,7 +28438,7 @@ class AgenticPipeline:
                 _old_rank = self._confidence_rank_value(conf_label)
                 conf_label = self._confidence_label_from_rank(min(_old_rank, 2))
                 print(
-                    f"[{_ts()}] 🧭 최종 미확정 모드: weak_anchor='{_anchor}', "
+                    f"[{_ts()}] 최종 미확정 모드: weak_anchor='{_anchor}', "
                     f"official_ev={_official_ev}, bucket={_bucket_score}, "
                     f"ambiguous={_amb.get('is_ambiguous')}, top_gap={_amb.get('top_gap')}, "
                     f"hyp_margin={_hyp_margin:.3f} -> title '{_old_title}' 보류",
@@ -28261,7 +28535,7 @@ class AgenticPipeline:
         old_label = str(current_confidence or "None")
         if new_label.lower() != old_label.strip().lower():
             print(
-                f"[{_ts()}] 📐 confidence 보정: {old_label} -> {new_label} "
+                f"[{_ts()}] confidence 보정: {old_label} -> {new_label} "
                 f"(score={score}, anchor={anchor}, hyp_margin={_hyp_margin:.3f})",
                 file=sys.stderr,
             )
@@ -29762,7 +30036,7 @@ class AgenticPipeline:
         try:
             reviewed = self.llm.review_reason_candidates(payload)
         except Exception as exc:
-            print(f"[{_ts()}] ⚠️ reason LLM review 실패: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[{_ts()}] [WARN] reason LLM review 실패: {type(exc).__name__}: {exc}", file=sys.stderr)
             return {}
 
         if not isinstance(reviewed, dict):
@@ -30347,7 +30621,7 @@ OUTPUT JSON:
             }
         except Exception as exc:
             print(
-                f"[{_ts()}] ⚠️ final semantic reread 실패: {type(exc).__name__}: {exc}",
+                f"[{_ts()}] [WARN] final semantic reread 실패: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
             return {}
@@ -31011,11 +31285,10 @@ OUTPUT JSON:
                 )
 
         def _conf_score(v: Any) -> float:
+            # 숫자는 예전처럼 그대로 정렬에 쓰고, 라벨만 공용 점수로 읽는다.
             if isinstance(v, (int, float)):
                 return float(v)
-            s = str(v or "").strip().lower()
-            table = {"high": 0.9, "medium": 0.6, "low": 0.3, "none": 0.0}
-            return table.get(s, 0.0)
+            return confidence_unit_score(v)
 
         if candidates:
             candidates.sort(key=lambda x: _conf_score(x.get("confidence")), reverse=True)
@@ -31482,7 +31755,7 @@ OUTPUT JSON:
                     if (
                         isinstance(discourse, dict)
                         and discourse.get("primary_domain") == "relationships"
-                        and discourse.get("domain_confidence") == "high"
+                        and confidence_is(discourse.get("domain_confidence"), "high")
                         and "친구" in post_text
                     ):
                         _fallback_core = (
@@ -31492,7 +31765,7 @@ OUTPUT JSON:
                     elif (
                         isinstance(discourse, dict)
                         and discourse.get("primary_domain") == "medical_health"
-                        and discourse.get("domain_confidence") == "high"
+                        and confidence_is(discourse.get("domain_confidence"), "high")
                         and self._has_medical_common_context(ctx)
                         and self._clean_reason_text(discourse.get("real_subject"))
                     ):
@@ -31995,7 +32268,7 @@ OUTPUT JSON:
                 )
                 if self._normalize_url_for_match(url) != matched_norm:
                     print(
-                        f"[{_ts()}] 🔁 heretic_url fast exact official: "
+                        f"[{_ts()}] heretic_url fast exact official: "
                         f"'{url}' → '{matched_ev.get('url')}' "
                         f"(title='{selected_title or ''}')",
                         file=sys.stderr,
@@ -32011,7 +32284,7 @@ OUTPUT JSON:
         eval_max = max(1, int(getattr(self, "heretic_url_eval_max", 8) or 8))
         if len(capped_candidates) > eval_max:
             print(
-                f"[{_ts()}] 🧯 heretic_url 후보 평가 cap: "
+                f"[{_ts()}] heretic_url 후보 평가 cap: "
                 f"{len(capped_candidates)} -> {eval_max} "
                 f"(selected='{selected_title or ''}')",
                 file=sys.stderr,
@@ -32033,7 +32306,7 @@ OUTPUT JSON:
             # 디버깅용: 왜 전부 기각됐는지 상위 2개만 로그
             for ev in evaluations[:2]:
                 print(
-                    f"[{_ts()}] ⚠️ heretic_url 후보 기각: url='{ev.get('url')}', "
+                    f"[{_ts()}] [WARN] heretic_url 후보 기각: url='{ev.get('url')}', "
                     f"score={ev.get('score')}, reason={ev.get('invalid_reason')}",
                     file=sys.stderr,
                 )
@@ -32073,7 +32346,7 @@ OUTPUT JSON:
                 selected_title=selected_title,
             ):
                 print(
-                    f"[{_ts()}] 🛡️ heretic_url 교체 차단: "
+                    f"[{_ts()}] heretic_url 교체 차단: "
                     f"selected='{selected_title or ''}', "
                     f"current_title='{current.get('representative_title') or ''}', "
                     f"replacement_title='{best.get('representative_title') or ''}'",
@@ -32083,7 +32356,7 @@ OUTPUT JSON:
 
         if best.get("url") != url:
             print(
-                f"[{_ts()}] 🔁 heretic_url 교체: '{url}' → '{best.get('url')}' "
+                f"[{_ts()}] heretic_url 교체: '{url}' → '{best.get('url')}' "
                 f"(score {current.get('score') if current else 'N/A'} → {best.get('score')}, "
                 f"title_ev={best.get('title_evidence')}, author_ev={best.get('author_evidence')})",
                 file=sys.stderr,
@@ -32564,16 +32837,19 @@ OUTPUT JSON:
         title: Optional[str],
     ) -> bool:
         """snippet canonical lock과 원문 약칭 span이 같은 title을 지지하는지 판별한다."""
+        return bool(self._snippet_canonical_locked_alias(ctx, title))
+
+    def _snippet_canonical_locked_alias(self, ctx, title: Optional[str]) -> str:
         if not ctx or not title:
-            return False
+            return ""
         title_norm = self._normalize_match_text(title)
         if not title_norm:
-            return False
+            return ""
         if self._semantic_seed_no_work_signal(ctx) and not self._has_direct_post_or_visual_work_anchor_for_no_work_search_rescue(
             ctx,
             title,
         ):
-            return False
+            return ""
 
         canonical_title = str(getattr(ctx, "canonical_title_lock", "") or "").strip()
         lsa = getattr(ctx, "llm_snippet_analysis", None) or {}
@@ -32584,12 +32860,12 @@ OUTPUT JSON:
         }
         canonical_norms.discard("")
         if title_norm not in canonical_norms:
-            return False
+            return ""
 
         try:
             source_quality = self._collect_title_source_quality(ctx, title)
             if source_quality.get("severe_negative"):
-                return False
+                return ""
         except Exception:
             pass
 
@@ -32630,9 +32906,9 @@ OUTPUT JSON:
                 or abbrev_norm in self._normalize_match_text(post_title)
                 or (len(abbrev_norm) >= 3 and abbrev_norm in main_norm)
             ):
-                return True
+                return abbrev
 
-        return False
+        return ""
 
     def _should_preserve_snippet_alias_lock_against_canonical_override(
         self,
@@ -32665,6 +32941,348 @@ OUTPUT JSON:
             return False
 
         return True
+
+    def _source_bound_canonical_suspect_hold(
+        self, ctx, title: Optional[str], *, locked_snippet_alias: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Retain a contested candidate for review without granting URL or publish authority."""
+        if not title:
+            return None
+        author_title = str((getattr(ctx, "post_data", None) or {}).get("title") or "")
+        fetched_title = getattr(ctx, "_heretic_official_url_lock_title_norm", "")
+        alias = ""
+        if (
+            locked_snippet_alias
+            and self._contains_standalone_phrase(author_title, locked_snippet_alias)
+            and fetched_title == self._normalize_match_text(title)
+            and getattr(ctx, "_heretic_official_url_lock_url", "")
+        ):
+            alias = locked_snippet_alias
+        if not alias:
+            for link in getattr(ctx, "verified_character_work_links", []) or []:
+                if (
+                    not isinstance(link, dict)
+                    or link.get("source") != "decoder"
+                    or link.get("_weak_match")
+                    or not exact_title_integrity_match(title, link.get("title"))
+                ):
+                    continue
+                candidate_alias = str(link.get("abbreviation") or "").strip()
+                if (
+                    candidate_alias
+                    and self._contains_standalone_phrase(author_title, candidate_alias)
+                    and self._has_title_abbrev_stability_signal(ctx, title)
+                    and self._has_contextual_alias_search_bridge(ctx, title, [candidate_alias])
+                ):
+                    alias = candidate_alias
+                    break
+        if not alias:
+            return None
+        return {
+            "official_title": title,
+            "alias_or_mention": alias,
+            "confidence": "Medium",
+            "source_tier": "mixed",
+            "reference_role": "candidate",
+            "negative_evidence": ["canonical_suspect_conflict_hold_without_promotion"],
+        }
+
+    def _verify_held_candidate_title_correction(
+        self, ctx, verification_result: Dict[str, Any], candidates: Optional[List[DetectedTitle]],
+    ) -> Optional[Tuple[str, str, str, str]]:
+        """Verify a character-suffixed candidate's corrected label for the held inventory."""
+        correction = getattr(ctx, "_verifier_search_title_correction", None)
+        if not isinstance(correction, tuple) or len(correction) != 2:
+            return None
+        previous, title = correction
+        novel = verification_result.get("novel_identity") or {}
+        relation = verification_result.get("relation_judgment") or {}
+        if (
+            not exact_title_integrity_match(title, novel.get("official_novel_title") or novel.get("official_title"))
+            or relation.get("discussion_target") != "specific_work"
+            or relation.get("promotion_decision") != "allow"
+            or not any(
+                isinstance(item, DetectedTitle) and not item.heretic_url
+                and exact_title_integrity_match(item.official_title, previous)
+                for item in candidates or []
+            )
+        ):
+            return None
+        gatekeeper = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
+        entities = gatekeeper.get("detected_entities") or {}
+        original_text = "\n".join(span["text"] for span in author_text_spans(ctx.post_data or {}))
+        if not any(
+            isinstance(character, str) and len(character.strip()) >= 2
+            and (suffix := f" {character.strip()}") and previous.endswith(suffix)
+            and exact_title_integrity_match(previous[:-len(suffix)].rstrip(), title)
+            and self._text_matches_phrase(original_text, character)
+            for character in entities.get("possible_characters") or []
+        ):
+            return None
+
+        if not self.enable_heretic_live_fetch:
+            return None
+        urls = self._held_verifier_official_detail_urls(ctx.search_results or [], title)
+        if not urls:
+            url = self._probe_held_verifier_official_detail(ctx, title)
+        else:
+            url = urls[0] if len(urls) == 1 else None
+        if not url:
+            return None
+        author_info = verification_result.get("author_info")
+        selected_author = str(author_info.get("detected_author") or "").strip() if isinstance(author_info, dict) else ""
+        author = self._held_verifier_official_detail_author(ctx, title, url, selected_author, allow_fetch=True)
+        return (previous, title, url, author) if author else None
+
+    def _verified_held_alias_candidate(
+        self, ctx, verification: Dict[str, Any],
+    ) -> Optional[Tuple[DetectedTitle, str]]:
+        """Retain the Verifier's fetched alias pair when publication left it unselected."""
+        novel = verification.get("novel_identity") or {}
+        relation = verification.get("relation_judgment") or {}
+        grounding = verification.get("grounding_check") or {}
+        snippet = getattr(ctx, "llm_snippet_analysis", None) or {}
+        title = str(novel.get("official_novel_title") or novel.get("official_title") or "").strip()
+        preferred_url = str(novel.get("heretic_url") or "").strip()
+        alias = str(grounding.get("matched_alias") or "").strip()
+        if (
+            verification.get("is_relevant") is not True
+            or relation.get("relation_type") != "explicit_alias"
+            or relation.get("discussion_target") != "specific_work"
+            or relation.get("promotion_decision") != "allow"
+            or not title
+            or not self._curated_alias_surface_in_text((ctx.post_data or {}).get("title"), alias)
+        ):
+            return None
+        rows = [
+            row for row in ctx.search_results or []
+            if isinstance(row, dict) and not self._is_diagnostic_search_result(row)
+        ]
+        typed_alias = (
+            isinstance(snippet, dict) and exact_title_integrity_match(title, snippet.get("identified_title"))
+            and any(
+                isinstance(hint, dict) and hint.get("role") == "work_alias"
+                and self._normalize_match_text(hint.get("term") or "") == self._normalize_match_text(alias)
+                and exact_title_integrity_match(title, hint.get("resolved_to"))
+                for hint in snippet.get("entity_role_hints") or []
+            )
+        )
+        source_bound = self._held_verifier_alias_source_matches(ctx, title, alias, rows)
+        if not (typed_alias or source_bound):
+            return None
+        urls = self._held_verifier_official_detail_urls(rows, title)
+        preferred = self._normalize_url_for_match(preferred_url)
+        url = next((item for item in urls if self._normalize_url_for_match(item) == preferred), "")
+        if not url and len(urls) == 1 and (source_bound or not preferred):
+            url = urls[0]
+        if not url and not urls and source_bound:
+            url = self._probe_held_verifier_official_detail(ctx, title) or ""
+        if not url:
+            return None
+        author_info = verification.get("author_info")
+        verifier_author = str(author_info.get("detected_author") or "").strip() if isinstance(author_info, dict) else ""
+        author = self._held_verifier_official_detail_author(ctx, title, url, verifier_author, allow_fetch=source_bound)
+        if not author:
+            return None
+        return DetectedTitle(
+            official_title=title, heretic_url=url, alias_or_mention=alias,
+            confidence="Medium", source_tier="official_detail", page_type="novel_page",
+            content_status="active", reference_role="candidate",
+            negative_evidence=["verifier_official_alias_pair_hold_without_promotion"],
+        ), author
+
+    def _held_verifier_alias_source_matches(self, ctx, title: str, alias: str, rows: List[Dict[str, Any]]) -> bool:
+        """Bind the alias to the exact work named by an independent search source."""
+        alias_norm = self._normalize_match_text(alias)
+        alias_clause = re.compile(rf"(?:약칭|줄임말|별칭)(?:은|는|이|가)?{re.escape(alias_norm)}(?:이다|입니다|임)?")
+        original = "\n".join(span["text"] for span in author_text_spans(ctx.post_data or {}))
+        gatekeeper = ctx.get_expert_output(ExpertType.GATEKEEPER) or {}
+        characters = (gatekeeper.get("detected_entities") or {}).get("possible_characters") or []
+        authored_characters = {
+            name.strip() for name in characters if isinstance(name, str) and len(name.strip()) >= 2
+            and self._text_matches_phrase(original, name)
+        }
+        decoder_bound = any(
+            isinstance(link, dict) and link.get("source") == "decoder" and not link.get("_weak_match")
+            and self._normalize_match_text(link.get("abbreviation") or "") == alias_norm
+            and exact_title_integrity_match(title, link.get("title"))
+            for link in getattr(ctx, "verified_character_work_links", None) or []
+        )
+        for row in rows:
+            raw_title = str(row.get("title") or "").strip()
+            row_url = str(row.get("url") or "")
+            if not row_url.startswith(("https://", "http://")):
+                continue
+            if not (
+                self._official_url_title_identity_matches(raw_title, title)
+                or (row_url.startswith("https://namu.wiki/w/") and raw_title.endswith(" - 나무위키")
+                    and exact_title_integrity_match(title, raw_title.removesuffix(" - 나무위키")))
+            ):
+                continue
+            if self._search_source_has_explicit_alias_title_relation(
+                alias_norm=alias_norm, candidate_title=title, search_result=row,
+            ):
+                return True
+            evidence_text = "\n".join(str(row.get(key) or "") for key in ("content", "snippet", "description"))
+            if any(alias_clause.fullmatch(self._normalize_match_text(part))
+                   for part in re.split(r"[.!?。！？\n\r;；]", evidence_text) if len(part) <= 100):
+                return True
+            if decoder_bound and sum(self._text_matches_phrase(evidence_text, name) for name in authored_characters) >= 2:
+                return True
+        return False
+
+    def _character_age_official_candidate(self, ctx) -> Optional[Tuple[DetectedTitle, Dict[str, Any]]]:
+        """Keep a source-bound character/age result in review inventory after official verification."""
+        from urllib.parse import unquote, urlsplit
+
+        rows = [
+            row for row in ctx.search_results or []
+            if isinstance(row, dict) and row.get("_purpose") == "character_age_probe"
+            and not self._is_diagnostic_search_result(row)
+        ]
+        if not rows:
+            return None
+        query = self.orchestrator._character_age_search_query(ctx)
+        match = CHARACTER_AGE_QUERY.fullmatch(query or "")
+        if not match or query not in ctx.executed_queries:
+            return None
+        character, age = match.groups()
+        protagonist = character_age_protagonist_pattern(character, age)
+        novel_context = re.compile(
+            r"웹\s*소설|(?:노벨피아|문피아|카카오페이지|네이버\s*시리즈|조아라|리디(?:북스)?)"
+            r"\s*(?:에서)?\s*(?:독점\s*)?연재",
+        )
+        matches = {}
+        for row in rows:
+            if row.get("_query") != query:
+                continue
+            source_url = str(row.get("url") or "")
+            try:
+                parsed = urlsplit(source_url)
+            except ValueError:
+                continue
+            path = unquote(parsed.path)
+            if (
+                parsed.scheme != "https" or parsed.netloc != "namu.wiki"
+                or parsed.query or parsed.fragment or not path.startswith("/w/") or "/" in path[3:]
+            ):
+                continue
+            title = str(row.get("title") or "").strip().removesuffix(" - 나무위키")
+            if not 3 <= len(title) <= 160 or not exact_title_integrity_match(title, path[3:]):
+                continue
+            for field in ("content", "snippet", "description"):
+                snippet = row.get(field)
+                if not isinstance(snippet, str) or not (
+                    row.get("_same_shard_character_age_recovered") is True or novel_context.search(snippet)
+                ):
+                    continue
+                evidence = protagonist.search(snippet)
+                if evidence:
+                    matches[self._normalize_match_text(title)] = (title, source_url, evidence[0])
+                    break
+        if len(matches) != 1:
+            return None
+        title, source_url, source_excerpt = next(iter(matches.values()))
+        urls = self._held_verifier_official_detail_urls(ctx.search_results or [], title)
+        url = urls[0] if len(urls) == 1 else self._probe_held_verifier_official_detail(ctx, title) if not urls else None
+        if not url:
+            return None
+        author = self._held_verifier_official_detail_author(ctx, title, url, "", allow_fetch=True)
+        if not author:
+            return None
+        candidate = DetectedTitle(
+            official_title=title, heretic_url=url, confidence="Medium", source_tier="official_detail",
+            page_type="novel_page", content_status="active", reference_role="candidate",
+            negative_evidence=["character_age_official_candidate_without_promotion"],
+        )
+        return candidate, {
+            "character": character, "age": int(age), "query": query,
+            "source_url": source_url, "source_excerpt": source_excerpt,
+            "official_title": title, "official_url": url, "official_author": author,
+            "supports_publish": False,
+        }
+
+    def _held_verifier_official_detail_urls(self, rows: Iterable[Dict[str, Any]], title: str) -> List[str]:
+        urls = {}
+        for row in rows:
+            if not isinstance(row, dict) or self._is_diagnostic_search_result(row):
+                continue
+            url = str(row.get("url") or "").strip()
+            if (
+                self._is_novel_detail_url(url) and self._official_url_search_row_identity_quality(row, title) == 0
+                and not self._is_derivative_fanfic_novel_detail_hit(row, title)
+                and not self._is_non_novel_media_platform_detail_hit(row, title)
+            ):
+                urls.setdefault(self._normalize_url_for_match(url), url)
+        return list(urls.values())
+
+    def _probe_held_verifier_official_detail(self, ctx, title: str) -> Optional[str]:
+        prior_probe = getattr(ctx, "_verifier_held_official_detail_probe", None)
+        if prior_probe is not None:
+            probed_title, probed_url = prior_probe
+            return probed_url if exact_title_integrity_match(title, probed_title) else None
+        if not self.enable_heretic_live_fetch:
+            return None
+        ctx._verifier_held_official_detail_probe = (title, None)
+        query_title = re.sub(r'["\\\x00-\x1f]', " ", title).strip()
+        for query in (
+            f'"{query_title}" site:novelpia.com',
+            f'"{query_title}" (site:munpia.com OR site:series.naver.com OR site:page.kakao.com OR site:ridibooks.com OR site:joara.com)',
+        ):
+            try:
+                urls = self._held_verifier_official_detail_urls(self._search(query, purpose="official_title_verify"), title)
+            except Exception:
+                continue
+            if urls:
+                if len(urls) == 1:
+                    ctx._verifier_held_official_detail_probe = (title, urls[0])
+                    return urls[0]
+                break
+        return None
+
+    def _held_verifier_official_detail_author(
+        self, ctx, title: str, url: str, expected_author: str, *, allow_fetch: bool,
+    ) -> str:
+        def verified_author(entry):
+            if not isinstance(entry, dict) or entry.get("url") != url:
+                return ""
+            info = entry.get("structured_info")
+            transport = entry.get("fetch_transport_provenance")
+            if not isinstance(info, dict) or not isinstance(transport, dict):
+                return ""
+            status = transport.get("status_code")
+            author = str(info.get("author") or "").strip()
+            if (
+                any(entry.get(key) for key in ("_candidate_preservation_untrusted_fetch", "error", "fallback", "blocked", "fetch_error", "degraded"))
+                or info.get("fallback_source") or transport.get("requested_url") != url or transport.get("final_url") != url
+                or transport.get("method") not in {"crawl4ai", "httpx"}
+                or transport.get("redirected") is not False or type(status) is not int or not 200 <= status < 300
+                or info.get("page_type") != "novel_page" or info.get("content_status") != "active"
+                or not self._official_url_title_identity_matches(info.get("title"), title)
+                or self._is_derivative_fanfic_novel_detail_hit({**entry, **info}, title)
+                or self._is_non_novel_media_platform_detail_hit({**entry, **info}, title)
+                or (expected_author and self._normalize_match_text(expected_author) != self._normalize_match_text(author))
+            ):
+                return ""
+            return author
+
+        author = next((author for entry in getattr(ctx, "fetched_page_info", None) or [] if (author := verified_author(entry))), "")
+        if author or not allow_fetch or not self.enable_heretic_live_fetch:
+            return author
+        previous_fetch = getattr(ctx, "_verifier_held_official_detail_fetch", None)
+        if previous_fetch is not None:
+            return verified_author(previous_fetch)
+        try:
+            fetched = self.mcp.fetch(url)
+        except Exception:
+            fetched = None
+        ctx._verifier_held_official_detail_fetch = fetched if isinstance(fetched, dict) else {}
+        author = verified_author(fetched)
+        self._record_context_fetch_outcome_from_meta(ctx, url, "verifier_held_title_correction", fetched if isinstance(fetched, dict) else None, {
+            "from_cache": False, "attempted_count": 1, "raw_count": int(bool(fetched)),
+            "enumeration_finished": bool(author), "error_status": "NONE" if author else "ERROR", "degraded": not author,
+        })
+        return author
 
     def _should_preserve_verified_title_against_unanchored_canonical_override(
         self,
@@ -35799,7 +36417,7 @@ OUTPUT JSON:
             proof = _character_proofs.get(getattr(candidate, "official_title", None))
             if (proof and isinstance(candidate, DetectedTitle)
                     and "source_character_work_proof:" + proof["fingerprint"] in negatives
-                    and candidate.confidence == "Low" and not candidate.heretic_url
+                    and confidence_is(candidate.confidence, "low") and not candidate.heretic_url
                     and not candidate.alias_or_mention and candidate.locked is False
                     and candidate.reference_role == "candidate"):
                 _character_holds.append(self._clone_detected_title(candidate))
@@ -46417,6 +47035,184 @@ OUTPUT JSON:
                 related_urls.add(wiki_url_norm)
         return related_urls
 
+    def _frozen_title_only_handoff_matches_work(
+        self, ctx, state: GroundingState, final: Dict[str, Any], evidence: List[EvidenceRecord],
+    ) -> bool:
+        """An unverified URL replacement need not create a second primary title."""
+        owner = final.get("primary_work")
+        handoff = getattr(ctx, "_frozen_primary_owner_handoff", None)
+        if (
+            state.source != "title_led_alias_public_title" or final.get("primary_works")
+            or not isinstance(owner, DetectedTitle) or not isinstance(handoff, dict)
+            or handoff.get("context_object_id") != id(ctx)
+            or owner.model_dump() != handoff.get("owner_snapshot")
+        ):
+            return False
+        frozen = handoff.get("frozen_primary")
+        title = state.candidate_title or ""
+        selected_url = state.candidate_url or ""
+        old_url = owner.heretic_url or ""
+        if (
+            not isinstance(frozen, DetectedTitle) or frozen.model_dump() != handoff.get("frozen_snapshot")
+            or not old_url or not selected_url or urlparse(old_url).hostname == urlparse(selected_url).hostname
+            or not self._frozen_primary_owner_handoff_matches(
+                ctx, owner=owner, primary=frozen, previous_url=selected_url, official_title=title,
+                selected_url=selected_url, emit_diagnostic=False,
+            )
+            or not all(is_official_work_detail_search_url(url) for url in (old_url, selected_url))
+        ):
+            return False
+        post = getattr(ctx, "post_data", None) or {}
+        if not any(
+            item.kind == "alias_bridge" and item.supports_publish
+            and exact_title_integrity_match(title, item.candidate_title)
+            and self._curated_alias_surface_in_text(post.get("title"), item.source_path_or_snippet)
+            for item in evidence
+        ):
+            return False
+        old_norm, new_norm = (self._normalize_url_for_match(url) for url in (old_url, selected_url))
+        bylines: Dict[str, set[str]] = {old_norm: set(), new_norm: set()}
+        metadata_synopses: Dict[str, set[str]] = {old_norm: set(), new_norm: set()}
+        kakao_home_synopses: Dict[str, set[str]] = {old_norm: set(), new_norm: set()}
+        title_header = r"\s+".join(re.escape(part) for part in title.split())
+
+        def synopsis_key(value: str) -> str:
+            words = re.findall(r"[가-힣A-Za-z0-9]+", value)
+            key = re.sub(r"\s+", "", value).rstrip(".。")
+            if len(words) < 9 or len(set(words)) < 8 or not 28 <= len(key) <= 260:
+                return ""
+            return key
+
+        for row in getattr(ctx, "search_results", None) or []:
+            if not isinstance(row, dict):
+                continue
+            url = self._normalize_url_for_match(row.get("url"))
+            if url not in bylines or self._official_url_search_row_identity_quality(row, title) != 0:
+                continue
+            # Only the seller's exact-title header can bind the byline to this URL.
+            header = str(row.get("content") or row.get("snippet") or "").split("[본문]", 1)[0][:600]
+            if re.match(r"^https?://page\.kakao\.com/home/", url) and re.search(
+                r"\s+-\s+웹소설(?:\s*[-|]\s*카카오페이지)?$", str(row.get("title") or "").strip(),
+            ):
+                key = synopsis_key(header)
+                if key:
+                    kakao_home_synopses[url].add(key)
+            if not re.search(r"웹\s*소설|#NOVEL\b", header, re.IGNORECASE):
+                continue
+            explicit = re.findall(r"(?:작가|저자)\s*[:：]\s*([\w·.-]{2,30})(?=\s|[,.;，]|$)", header)
+            branded = re.match(rf"^\s*{title_header}\s*[.。]?\s*([\w·.-]{{2,30}})\s*[·•]\s*웹\s*소설\b", header)
+            if branded:
+                explicit.append(branded[1])
+            bylines[url].update(self._normalize_match_text(name) for name in explicit)
+            synopsis = re.search(r"줄거리\s*[:：]\s*(.+?)\s*,\s*(?:작가|저자)\s*[:：]", header, re.DOTALL)
+            if synopsis and len(explicit) == 1 and (key := synopsis_key(synopsis[1])):
+                metadata_synopses[url].add(key)
+        if len(bylines[old_norm]) == 1 and bylines[old_norm] == bylines[new_norm]:
+            return True
+        for known, missing in ((old_norm, new_norm), (new_norm, old_norm)):
+            if (
+                len(bylines[known]) == 1 and not bylines[missing]
+                and len(metadata_synopses[known]) == 1
+                and metadata_synopses[known] == kakao_home_synopses[missing]
+            ):
+                for page in getattr(ctx, "fetched_page_info", None) or []:
+                    if not isinstance(page, dict) or self._normalize_url_for_match(page.get("url")) not in bylines:
+                        continue
+                    info = page.get("structured_info")
+                    if not isinstance(info, dict) or info.get("page_type") != "novel_page" or info.get("content_status") != "active":
+                        continue
+                    author = self._normalize_match_text(info.get("author") or "")
+                    fetched_title = self._normalize_authoritative_fetched_title_display(info.get("title"))
+                    if (author and author not in bylines[known]) or (
+                        fetched_title and not exact_title_integrity_match(title, fetched_title)
+                    ):
+                        return False
+                # The whole structured synopsis and the other seller's whole excerpt agree.
+                # This accounts for the same work only; it never verifies either URL.
+                return True
+        return False
+
+    def _authored_reading_alias_corroboration(
+        self, ctx, state: GroundingState, evidence: List[EvidenceRecord],
+    ) -> Optional[EvidenceRecord]:
+        """Resolve a body reading alias from independent source text and an exact novel search hit."""
+        if (
+            state.source != "title_led_alias_public_title" or state.scope is None
+            or not {"title_led_consumption_bridge", "alias_surface"}.issubset(state.scope.direct_bridge_sources)
+        ):
+            return None
+        title, url = state.candidate_title, state.candidate_url
+        post = ctx.post_data or {}
+        discourse = (ctx.get_expert_output(ExpertType.DISCOURSE) or {}).get("discourse_analysis") or {}
+        reading = self.orchestrator._body_reading_search_anchor(
+            post, str(post.get("normalized_title") or post.get("title") or "").strip(), discourse,
+        )
+        if reading is None:
+            return None
+        alias = reading[0]
+        alias_norm = self._normalize_match_text(alias)
+        if not (
+            self._normalize_match_text(title) != alias_norm
+            and self._term_alias_matches_title(alias, title, min_score=0.8)
+            and any(
+                record.kind == "alias_bridge" and record.supports_publish
+                and self._normalize_match_text(record.source_path_or_snippet) == alias_norm
+                and exact_title_integrity_match(record.candidate_title, title)
+                for record in evidence
+            )
+        ):
+            return None
+
+        rows = [
+            row for row in (ctx.search_results or [])
+            if isinstance(row, dict) and not self._is_diagnostic_search_result(row)
+        ]
+        url_norm = self._normalize_url_for_match(url)
+        if not any(
+            self._normalize_url_for_match(row.get("url")) == url_norm
+            and self._official_url_search_row_identity_quality(row, title) == 0
+            and not self._is_non_novel_media_platform_detail_hit(row, title)
+            and not self._is_derivative_fanfic_novel_detail_hit(row, title)
+            for row in rows
+        ):
+            return None
+
+        original_url = self._normalize_url_for_match(post.get("url") or post.get("post_url"))
+        for row in rows:
+            source_url = str(row.get("url") or "")
+            try:
+                parsed = urlparse(source_url)
+                if (
+                    parsed.scheme not in {"http", "https"} or parsed.username is not None
+                    or parsed.port is not None or self._normalize_url_for_match(source_url) == original_url
+                ):
+                    continue
+            except ValueError:
+                continue
+            if parsed.hostname not in {"arca.live", "www.arca.live"} or not re.fullmatch(
+                r"/b/[\w-]+/\d+/?", parsed.path,
+            ):
+                continue
+            # Arca search headlines may append a short article marker and board label.
+            # The same article must use the short form as the work's name in its lead.
+            headline = str(row.get("title") or "").strip()
+            headline = re.sub(r"(?:\s+\d{1,2})?\s+-\s+[^\r\n-]+$", "", headline)
+            work_lead = (
+                rf"\s*{re.escape(alias)}\s*의\s*(?:주인공|히로인|등장인물|최신화|연재)"
+                r"(?:은|는|이|가|을|를|도|과|와)?(?=$|[\s.,!?…])"
+            )
+            if not exact_title_integrity_match(headline, title) or not any(
+                re.match(work_lead, str(row.get(key) or ""))
+                for key in ("content", "snippet", "description")
+            ):
+                continue
+            return EvidenceRecord(
+                kind="authored_reading_alias_corroboration", strength="strong",
+                source_path_or_snippet=source_url, supports_publish=True,
+                reason_code="authored_reading_alias_corroboration", candidate_title=title,
+            )
+        return None
+
     def _derive_semantic_publication_state(
         self,
         ctx,
@@ -46726,7 +47522,7 @@ OUTPUT JSON:
                 exact_official_pair
                 and isinstance(scope, ScopeState)
                 and scope.normalized_kind() == "current_work"
-                and scope.confidence == "high"
+                and confidence_is(scope.confidence, "high")
                 and not scope.competing_candidates
                 and not scope.conflict_reason_codes
                 and (
@@ -46786,14 +47582,14 @@ OUTPUT JSON:
         elif direct_image_primary_ambiguity:
             evidence_status = "conflict"
         elif not evidence_status and relation_promotion in {"hold", "reject"}:
-            source_bound_compound_repair = bool(
+            source_bound_alias_scope = bool(
                 relation_promotion == "hold"
                 and str(relation.get("relation_type") or "").strip().lower()
                 in {"explicit_alias", "work_specific_nickname"}
                 and str(relation.get("discussion_target") or "").strip().lower() == "specific_work"
                 and scope is not None
                 and scope.normalized_kind() == "current_work"
-                and scope.confidence == "high"
+                and confidence_is(scope.confidence, "high")
                 and not scope.competing_candidates
                 and not scope.conflict_reason_codes
                 and state.row_discusses_work_as_work
@@ -46803,6 +47599,9 @@ OUTPUT JSON:
                 and verification.get("is_novel_discussion") is not False
                 and not self._has_verifier_non_novel_mismatch(verification)
                 and is_official_work_detail_search_url(state.candidate_url or "")
+            )
+            source_bound_compound_repair = bool(
+                source_bound_alias_scope
                 and any(
                     self._normalize_match_text(row.get("title") or "")
                     == self._normalize_match_text(state.candidate_title)
@@ -46815,7 +47614,13 @@ OUTPUT JSON:
                     ctx, state.candidate_title, vf_result=verification,
                 )
             )
-            evidence_status = "sufficient" if source_bound_compound_repair else "insufficient"
+            reading_alias = (
+                self._authored_reading_alias_corroboration(ctx, state, evidence)
+                if source_bound_alias_scope and not source_bound_compound_repair else None
+            )
+            if reading_alias is not None:
+                evidence.append(reading_alias)
+            evidence_status = "sufficient" if source_bound_compound_repair or reading_alias else "insufficient"
         elif not evidence_status and relation_promotion == "allow":
             evidence_status = "sufficient"
         elif (
@@ -46907,6 +47712,12 @@ OUTPUT JSON:
             primary_status = ""
 
         structured_primary_candidates: List[Tuple[str, str]] = []
+        same_work_frozen_owner = (
+            not explicit_conflict and relation_promotion == "allow" and media_domain == "novel_work"
+            and isinstance(scope, ScopeState) and scope.normalized_kind() == "current_work"
+            and confidence_is(scope.confidence, "high") and not scope.competing_candidates
+            and self._frozen_title_only_handoff_matches_work(ctx, state, final, evidence)
+        )
 
         def _add_primary(value: Any) -> None:
             if isinstance(value, (list, tuple)):
@@ -46934,6 +47745,9 @@ OUTPUT JSON:
             else:
                 return
             if role == "primary" and title_value:
+                if same_work_frozen_owner and value is final.get("primary_work"):
+                    # Count this prior representation as a title-only reference. URL authorization stays independent.
+                    title_value, url_value = state.candidate_title, ""
                 structured_primary_candidates.append(
                     (
                         self._normalize_match_text(title_value),
@@ -47064,6 +47878,7 @@ OUTPUT JSON:
             verification_result=verification, title_candidates=title_candidates, state=state,
             details={
                 "structured_primary_candidates": structured_primary_candidates,
+                "same_work_frozen_owner": same_work_frozen_owner,
                 "primary_identity_count": primary_identity_count,
                 "explicit_evidence_values": explicit_evidence_values,
                 "explicit_primary_values": explicit_primary_values,
@@ -47101,7 +47916,7 @@ OUTPUT JSON:
         semantic = state.semantic_publication
         if (
             not isinstance(scope, ScopeState) or scope.scope_kind != "current_work"
-            or scope.confidence != "high" or not scope.direct_bridge_sources
+            or not confidence_is(scope.confidence, "high") or not scope.direct_bridge_sources
             or scope.competing_candidates or scope.conflict_reason_codes
             or not isinstance(semantic, SemanticPublicationState)
             or semantic.normalized_evidence_status() != "sufficient"
@@ -47136,7 +47951,7 @@ OUTPUT JSON:
             relation.get("relation_type") != "explicit_alias"
             or relation.get("discussion_target") != "specific_work"
             or relation.get("promotion_decision") != "allow"
-            or relation.get("confidence") != "high"
+            or not confidence_is(relation.get("confidence"), "high")
             or grounding.get("anchor_found") != "title_mention"
             or grounding.get("title_abbrev_mentioned") is not True
         ):
@@ -47200,7 +48015,7 @@ OUTPUT JSON:
         scope, semantic = state.scope, state.semantic_publication
         if (
             not isinstance(scope, ScopeState) or scope.scope_kind != "current_work"
-            or scope.confidence != "high" or not scope.direct_bridge_sources
+            or not confidence_is(scope.confidence, "high") or not scope.direct_bridge_sources
             or scope.competing_candidates or scope.conflict_reason_codes
             or not isinstance(semantic, SemanticPublicationState)
             or semantic.normalized_evidence_status() != "sufficient"
@@ -47548,6 +48363,27 @@ OUTPUT JSON:
         if isinstance(existing_semantic, SemanticPublicationState):
             existing_evidence = existing_semantic.normalized_evidence_status()
             derived_evidence = semantic_publication.normalized_evidence_status()
+            reviewed_entry = getattr(ctx, "_reviewed_official_detail_entry", None)
+            if (
+                state.source == "reviewed_source_official_detail"
+                and previous_semantic is existing_semantic
+                and set(existing_semantic.derived_reason_codes()) == {"evidence_insufficient"}
+                and derived_evidence == "sufficient"
+                and binding_reason_code == "official_detail_display_title_exact"
+                and isinstance(reviewed_entry, dict)
+                and reviewed_entry.get("url") == state.candidate_url
+                and previous_state_payload.get("candidate_url") == state.candidate_url
+            ):
+                # An exact official response with a reviewed authored relation
+                # supplies previously missing evidence. Keep any actual conflict.
+                existing_evidence = ""
+                evidence.append(EvidenceRecord(
+                    kind="reviewed_detail_evidence_refresh", strength="strong",
+                    source_path_or_snippet=state.candidate_url,
+                    reason_code="reviewed_detail_prior_insufficiency_reconciled",
+                    candidate_title=state.candidate_title, candidate_url=state.candidate_url,
+                    title_url_match=True,
+                ))
             if existing_evidence and derived_evidence and existing_evidence != derived_evidence:
                 merged_evidence = (
                     "conflict"
@@ -48077,6 +48913,228 @@ OUTPUT JSON:
                 "sha256": hashlib.sha256(json.dumps(
                     source, ensure_ascii=False, sort_keys=True, default=str,
                 ).encode("utf-8")).hexdigest()}
+
+    def _match_reviewed_work_source(self, ctx):
+        from .grounding.reviewed_work_details import match_reviewed_work
+
+        post = getattr(ctx, "post_data", None) or {}
+        headline = str(post.get("title") or "")
+        body_parts = self._original_post_work_text_parts(
+            ctx, include_title=False, include_comments=False,
+        )
+        body = " ".join(body_parts)
+        comments = " ".join(self._original_post_work_text_parts(
+            ctx, include_title=False, include_comments=True,
+        )[len(body_parts):])
+        has_image = any(
+            isinstance(block, dict) and block.get("type") == "image"
+            for block in post.get("content_blocks", []) or []
+        )
+        rule = match_reviewed_work(
+            headline, body, comments, has_image=has_image,
+            image_items=post.get("image_enrichment") or (),
+        )
+        return rule, body
+
+    def _recover_reviewed_official_detail(
+        self, ctx, title_candidates, *, selected_title=None, previous_publish=None,
+    ):
+        from .grounding.munpia_author_byline import byline_evidence
+        from .grounding.reviewed_work_details import rendered_kakao_novel
+
+        headline = str((getattr(ctx, "post_data", None) or {}).get("title") or "")
+        rule, body = self._match_reviewed_work_source(ctx)
+        if not rule:
+            return None
+        unbound_source_echoes = set()
+        if rule.reviewed_image_characters:
+            unbound_source_echoes.add(rule.author.casefold())
+        if (
+            rule.relation_source and not rule.image_surface
+            and rule.title.casefold().endswith(f" {rule.surface.casefold()}")
+        ):
+            unbound_source_echoes.add(rule.surface.casefold())
+        if (
+            isinstance(previous_publish, PublishContract)
+            and previous_publish.decision.publish_allowed
+            and (previous_publish.decision.official_url or not exact_title_integrity_match(
+                previous_publish.decision.official_title, rule.title,
+            ))
+        ):
+            return None
+        if selected_title and not exact_title_integrity_match(selected_title, rule.title):
+            headline_echo = self._normalize_match_text(selected_title) == self._normalize_match_text(headline)
+            selected_parts = parse_title_integrity_parts(selected_title)
+            expected_parts = parse_title_integrity_parts(rule.title)
+            # An unpublished headline echo or edition-only suggestion cannot
+            # displace the authored title and the verified detail of that work.
+            edition_only = (
+                rule.surface == rule.title
+                and selected_parts.base_normalized == expected_parts.base_normalized
+                and selected_parts.identity_components == expected_parts.identity_components
+                and bool(selected_parts.suffix_identity_components)
+                and not expected_parts.suffix_identity_components
+            )
+            # A literal fragment of the reviewed title is a provisional match.
+            selected_key = self._normalize_match_text(selected_title)
+            surface_key = self._normalize_match_text(rule.surface)
+            full_key = self._normalize_match_text(rule.title)
+            title_fragment = bool(
+                surface_key and selected_key.startswith(surface_key)
+                and full_key.startswith(selected_key) and len(selected_key) < len(full_key)
+            )
+            image_over_model_candidate = bool(
+                rule.image_surface
+                and not self._text_matches_title_strict(f"{headline}\n{body}", selected_title)
+            )
+            reviewed_source_echo = selected_title.strip().casefold() in unbound_source_echoes
+            if not (
+                headline_echo or edition_only or title_fragment
+                or image_over_model_candidate or reviewed_source_echo
+            ):
+                return None
+
+        # A second work named by the writer or a different official link in
+        # the body outranks a catalog match. Model-only alternatives do not.
+        if any(
+            isinstance(item, DetectedTitle)
+            and item.official_title
+            and not exact_title_integrity_match(item.official_title, rule.title)
+            and not (
+                not item.heretic_url and item.official_title.strip().casefold() in unbound_source_echoes
+            )
+            and not (
+                (fragment := self._normalize_match_text(item.official_title))
+                and fragment.startswith(
+                    self._normalize_match_text(rule.surface)
+                )
+                and self._normalize_match_text(rule.title).startswith(fragment)
+            )
+            and self._text_matches_title_strict(f"{headline}\n{body}", item.official_title)
+            for item in title_candidates or []
+        ) or any(
+            self._normalize_url_for_match(url) != self._normalize_url_for_match(rule.url)
+            for url in self._extract_official_detail_urls_from_post_main(ctx)
+        ):
+            return None
+
+        if not self.enable_heretic_live_fetch or getattr(ctx, "_reviewed_official_detail_attempted", False):
+            return None
+        ctx._reviewed_official_detail_attempted = True
+        # Discovery caches can predate exact transport provenance or retain an
+        # obsolete byline parser result. Verify the approved detail once using
+        # the same bridge, without rewriting the discovery cache.
+        try:
+            raw = self.mcp.fetch(rule.url)
+        except Exception as exc:
+            print(f"[reviewed_work_detail_fetch] post_id={ctx.post_id} error={type(exc).__name__}", file=sys.stderr)
+            raw = None
+        raw = raw if isinstance(raw, dict) else {}
+        transport = raw.get("fetch_transport_provenance")
+        transport = transport if isinstance(transport, dict) else {}
+        structured = raw.get("structured_info")
+        info = dict(structured) if isinstance(structured, dict) else {}
+        status = transport.get("status_code")
+        same_page = (
+            transport.get("requested_url") == transport.get("final_url") == rule.url
+            and transport.get("method") in {"crawl4ai", "httpx"}
+            and transport.get("redirected") is False
+            and type(status) is int and 200 <= status < 300
+            and not any(raw.get(key) for key in ("fallback", "blocked", "fetch_error", "degraded", "possible_throttle"))
+            and not info.get("fallback_source")
+            and raw.get("ok") is not False and raw.get("success") is not False
+        )
+        self._record_context_fetch_outcome_from_meta(ctx, rule.url, "reviewed_official_detail", raw or None, {
+            "from_cache": False, "attempted_count": 1, "raw_count": int(bool(raw)),
+            "enumeration_finished": same_page, "error_status": "NONE" if same_page else "ERROR",
+            "degraded": not same_page,
+        })
+        if (
+            same_page and transport["method"] == "crawl4ai"
+            and info.get("page_type") in (None, "unknown")
+            and rendered_kakao_novel(str(raw.get("text") or ""), rule)
+        ):
+            info.update(title=rule.title, author=rule.author, page_type="novel_page", content_status="active")
+        byline = info.get("author_byline") or {}
+        if (
+            same_page and transport["method"] == "crawl4ai"
+            and info.get("page_type") == "novel_page" and info.get("content_status") == "active"
+            and exact_title_integrity_match(info.get("title"), rule.title)
+            and not info.get("author") and isinstance(byline, dict)
+            and byline.get("status") in (None, "NO_EXPLICIT_BYLINE")
+        ):
+            rendered_byline = byline_evidence(rule.url, info["title"], raw.get("text"), kind="rendered_text")
+            if rendered_byline and rendered_byline["status"] == "VERIFIED":
+                info.update(author=rendered_byline["name"], author_byline=rendered_byline)
+        verified = (
+            same_page and info.get("page_type") == "novel_page" and info.get("content_status") == "active"
+            and exact_title_integrity_match(info.get("title"), rule.title)
+            and str(info.get("author") or "").strip() == rule.author
+        )
+        print("[reviewed_work_detail] " + json.dumps({
+            "post_id": ctx.post_id, "title": rule.title, "surface": rule.surface, "url": rule.url,
+            "status": "verified" if verified else "unverified", "author": info.get("author"),
+            "page_state": info.get("content_status"), "corroboration": rule.relation_source,
+        }, ensure_ascii=False), file=sys.stderr)
+        if not verified:
+            return None
+
+        if not isinstance(getattr(ctx, "fetched_page_info", None), list):
+            ctx.fetched_page_info = []
+        entry = {
+            "url": rule.url, "final_url": rule.url, "fetch_transport_provenance": transport,
+            "structured_info": info,
+        }
+        ctx._reviewed_official_detail_entry = entry
+        ctx.fetched_page_info.append(entry)
+        binding = self._official_detail_display_title_binding(ctx, rule.title, rule.url)
+        if binding.get("reason_code") != "official_detail_display_title_exact":
+            print(f"[reviewed_work_detail_binding] post_id={ctx.post_id} reason={binding['reason_code']}",
+                  file=sys.stderr)
+            return None
+
+        state = GroundingState(
+            post_id=ctx.post_id, candidate_title=rule.title, candidate_url=rule.url,
+            source="reviewed_source_official_detail", official_title_exists=True,
+            row_discusses_work_as_work=True, title_resolution_state="resolved",
+            work_resolution="resolved", discussion_type=rule.discussion_type,
+            scope=ScopeState(scope_kind="current_work", confidence="high",
+                             direct_bridge_sources=("reviewed_original_work_relation", "official_detail_url")),
+        )
+        if rule.reviewed_image_characters:
+            characters = ", ".join(rule.reviewed_image_characters)
+            source_snippet = f"작성자 제목: {headline} · 작성자 본문: {body} · 첨부 OCR 인물명: {characters}"
+        elif rule.image_surface:
+            source_snippet = f"OCR: {rule.title} / {rule.author} · 작성자: {headline} {body}"
+        elif rule.surface_in_body:
+            source_snippet = body
+        else:
+            source_snippet = headline
+        evidence = [
+            EvidenceRecord(
+                kind="reviewed_original_work_relation", strength="strong",
+                source_path_or_snippet=source_snippet, supports_publish=True,
+                reason_code="reviewed_original_work_relation", candidate_title=rule.title, candidate_url=rule.url,
+            ),
+            EvidenceRecord(
+                kind="official_detail_url", strength="strong", source_path_or_snippet=rule.url,
+                reason_code="official_detail_url", candidate_title=rule.title, candidate_url=rule.url,
+                title_url_match=True,
+            ),
+        ]
+        decision = self._record_public_title_gate_decision(ctx, state, evidence)
+        if decision.get("official_url") != rule.url or decision.get("publish_allowed") is not True:
+            return None
+        candidate = DetectedTitle(
+            official_title=decision["official_title"], heretic_url=rule.url, alias_or_mention=rule.surface,
+            confidence="High", source_tier="official_detail", page_type="novel_page", content_status="active",
+            reference_role="primary",
+        )
+        source = "작성자 원문과 첨부 OCR" if rule.image_surface else "작성자 원문과 작품 논의 단서"
+        return rule, candidate, (
+            f"{source}에서 ‘{rule.surface}’가 가리키는 작품을 대조했습니다. "
+            f"공식 연재처에서 ‘{rule.title}’의 제목과 작가 ‘{rule.author}’를 확인했습니다."
+        )
 
     def _record_source_native_official_detail_gate_decision(
         self,
@@ -49448,6 +50506,19 @@ OUTPUT JSON:
             return ""
 
         prior_reasons = set(prior.decision.reason_codes) if prior_contract_success else set()
+        same_authored_reading_alias_hold = bool(
+            prior_decision_success and prior_contract_success
+            and prior.state.source == "title_led_alias_public_title"
+            and "authored_reading_alias_corroboration" in prior_reasons
+            and exact_title_integrity_match(prior.state.candidate_title, candidate_title)
+            and self._normalize_url_for_match(prior.state.candidate_url)
+            == self._normalize_url_for_match(candidate_url or "")
+            and str(relation.get("relation_type") or "").strip().lower()
+            in {"explicit_alias", "work_specific_nickname"}
+            and str(relation.get("discussion_target") or "").strip().lower() == "specific_work"
+            and str(relation.get("promotion_decision") or "").strip().lower()
+            in {"hold", "defer", "pending", "review"}
+        )
         relation_exact_same_contract = bool(
             prior_decision_success
             and prior_contract_success
@@ -49521,12 +50592,14 @@ OUTPUT JSON:
                 and not (
                     self._verifier_relation_judgment_allows_specific_work(verification)
                     or relation_exact_same_contract
+                    or same_authored_reading_alias_hold
                 ))
         )
         if (
             prior_decision_success
             and prior_contract_success
             and not current_veto
+            and not same_authored_reading_alias_hold
             and self._normalize_match_text(prior.state.candidate_title)
             == self._normalize_match_text(candidate_title)
             and self._normalize_url_for_match(prior.state.candidate_url)
@@ -49535,9 +50608,7 @@ OUTPUT JSON:
             return prior_decision
 
         if prior_success:
-            # The old successful decision cannot authorize a new candidate.
-            # Clear it before reevaluation so an early scope veto also fails
-            # closed at the serializer's missing-contract boundary.
+            # Clear the old authorization before rechecking an alias hold or changed candidate.
             for name in (
                 "_last_publish_contract", "_last_promotion_gate_decision",
                 "_last_promotion_gate_state", "_last_promotion_gate_evidence",
@@ -49546,6 +50617,15 @@ OUTPUT JSON:
                 setattr(ctx, name, None)
             if current_veto:
                 return {}
+        if same_authored_reading_alias_hold:
+            # Recheck the original alias route using current corroboration and display binding.
+            return self._record_public_title_gate_decision(
+                ctx, prior.state,
+                [record for record in prior.evidence if record.kind not in {
+                    "authored_reading_alias_corroboration", "official_detail_display_binding_unavailable",
+                }],
+                final_decision=final, verification_result=verification, title_candidates=title_candidates,
+            )
         return self._record_resolved_public_title_gate_decision(
             ctx, candidate_title, candidate_url=candidate_url,
             final_decision=final_decision, verification_result=verification_result,
@@ -56518,7 +57598,7 @@ OUTPUT JSON:
         for cand in title_candidates:
             if _is_same_source_subspan(cand):
                 print(
-                    f"[{_ts()}] 🧹 동일출처 부분문자열 후보 제거: "
+                    f"[{_ts()}] 동일출처 부분문자열 후보 제거: "
                     f"canonical='{canonical_title}' vs candidate='{cand.official_title}'",
                     file=sys.stderr,
                 )
@@ -56529,7 +57609,7 @@ OUTPUT JSON:
         for cand in mentioned_works:
             if _is_same_source_subspan(cand):
                 print(
-                    f"[{_ts()}] 🧹 동일출처 mentioned 제거: "
+                    f"[{_ts()}] 동일출처 mentioned 제거: "
                     f"canonical='{canonical_title}' vs candidate='{cand.official_title}'",
                     file=sys.stderr,
                 )
@@ -56609,7 +57689,7 @@ OUTPUT JSON:
         discourse = discourse_out.get("discourse_analysis") or {} if isinstance(discourse_out, dict) else {}
         if not isinstance(discourse, dict) or (
             discourse.get("primary_domain") != "novel_literature"
-            or discourse.get("domain_confidence") != "high"
+            or not confidence_is(discourse.get("domain_confidence"), "high")
             or discourse.get("intent") not in {"discuss_genre", "express_opinion"}
         ):
             return ""
@@ -57034,9 +58114,9 @@ OUTPUT JSON:
                 grounded_request = bool(
                     isinstance(discourse, dict)
                     and discourse.get("primary_domain") == "novel_literature"
-                    and discourse.get("domain_confidence") == "high"
+                    and confidence_is(discourse.get("domain_confidence"), "high")
                     and discourse.get("intent") == "request_recommendation"
-                    and discourse.get("intent_confidence") == "high"
+                    and confidence_is(discourse.get("intent_confidence"), "high")
                     and self._has_recommendation_request_signal(post_title)
                 )
                 real_subject = self._clean_reason_text(discourse.get("real_subject")) if grounded_request else ""
@@ -57070,7 +58150,7 @@ OUTPUT JSON:
             if (
                 isinstance(discourse, dict)
                 and discourse.get("primary_domain") == "medical_health"
-                and discourse.get("domain_confidence") == "high"
+                and confidence_is(discourse.get("domain_confidence"), "high")
                 and self._has_medical_common_context(ctx)
                 and self._clean_reason_text(discourse.get("real_subject"))
             ):
@@ -57325,8 +58405,26 @@ OUTPUT JSON:
             and not contextual_alias_detail_lock
         )
         if wiki_only_support:
-            flags.append("wiki_only_title_blocked")
-            return None, "Low", flags
+            recalled_pair = False
+            if (
+                isinstance(matched, DetectedTitle)
+                and len(unique_candidate_titles) == 1
+                and not getattr(ctx, "_held_alias_candidate_pair_recall_attempted", False)
+            ):
+                # Give the already selected title a chance to acquire an
+                # exact official detail before discarding its wiki-only pair.
+                self._recall_candidate_official_detail_pair(ctx, title_candidates=[matched])
+                # The recall mutates this candidate only after exact binding.
+                recalled_pair = str(matched.heretic_url or "").strip() != matched_url
+                if recalled_pair or getattr(ctx, "_held_alias_official_recall_search_receipts", None):
+                    ctx._held_alias_candidate_pair_recall_attempted = True
+            if not recalled_pair:
+                flags.append("wiki_only_title_blocked")
+                return None, "Low", flags
+            flags.append("wiki_only_title_official_detail_recovered")
+            source_tier = matched.source_tier
+            page_type = matched.page_type
+            matched_url = matched.heretic_url
 
         weak_resolution_anchor = vf_anchor in {"character_mention", "search_only", "none", "", "community_mention"}
         weak_source_title = bool(
@@ -61220,7 +62318,10 @@ OUTPUT JSON:
         heretic_url: Optional[str] = None
         if official_title:
             official_norm = self._normalize_match_text(official_title)
-            for candidate in [primary_work, *(title_candidates or [])]:
+            url_candidates = [primary_work, *(title_candidates or [])]
+            if "wiki_only_title_official_detail_recovered" in precision_flags:
+                url_candidates = title_candidates
+            for candidate in url_candidates:
                 if not isinstance(candidate, DetectedTitle):
                     continue
                 cand_title = str(getattr(candidate, "official_title", "") or "").strip()
@@ -61877,7 +62978,7 @@ OUTPUT JSON:
                 if "short_alias_spoiler_semantic_no_work_blocked" not in flags:
                     flags.append("short_alias_spoiler_semantic_no_work_blocked")
                 print(
-                    f"[{_ts()}] 🛡️ short alias spoiler rescue 차단: "
+                    f"[{_ts()}] short alias spoiler rescue 차단: "
                     f"semantic_seed_no_work title='{rescued_title}'",
                     file=sys.stderr,
                 )
@@ -62383,7 +63484,7 @@ OUTPUT JSON:
             subtype = "other_quarantine"
             work_resolution = "none"
             discussion_type = "noise"
-            confidence = "Low" if confidence in {"High", "Max", "Medium"} else confidence
+            confidence = "Low" if confidence_at_least(confidence, "medium") else confidence
             primary_work = None
             comparison_target = None
             recommendation_candidates = []
@@ -62478,7 +63579,7 @@ OUTPUT JSON:
                 if "multi_work_placeholder_semantic_no_work_blocked" not in flags:
                     flags.append("multi_work_placeholder_semantic_no_work_blocked")
                 print(
-                    f"[{_ts()}] 🛡️ multi-work placeholder collapse 차단: "
+                    f"[{_ts()}] multi-work placeholder collapse 차단: "
                     f"semantic_seed_no_work title='{_placeholder_filtered_title}'",
                     file=sys.stderr,
                 )
@@ -63194,7 +64295,7 @@ OUTPUT JSON:
         if acknowledged_previous_work_scope_lock and official_title:
             if topicality != "core_relevant" or work_resolution != "resolved":
                 print(
-                    f"[{_ts()}] 🔒 acknowledged previous-work scope lock: "
+                    f"[{_ts()}] acknowledged previous-work scope lock: "
                     f"title='{official_title}' -> core/resolved",
                     file=sys.stderr,
                 )
@@ -63685,7 +64786,7 @@ OUTPUT JSON:
                         if "multi_work_placeholder_semantic_no_work_blocked" not in flags:
                             flags.append("multi_work_placeholder_semantic_no_work_blocked")
                         print(
-                            f"[{_ts()}] 🛡️ multi-work placeholder collapse 차단: "
+                            f"[{_ts()}] multi-work placeholder collapse 차단: "
                             f"semantic_seed_no_work title='{_collapsed_title}'",
                             file=sys.stderr,
                         )
@@ -63713,7 +64814,7 @@ OUTPUT JSON:
                         if official_title:
                             flags.append("multi_work_title_cleared")
                         official_title = None
-                        confidence = "Medium" if confidence in {"High", "Max"} else confidence
+                        confidence = "Medium" if confidence_at_least(confidence, "high") else confidence
                         reason = (
                             "관련 포스트로 판정되지만 여러 작품 비교/추천 맥락이어서 "
                             "단일 공식 제목 고정을 보류합니다. "
@@ -63723,7 +64824,7 @@ OUTPUT JSON:
                     if official_title:
                         flags.append("multi_work_title_cleared")
                     official_title = None
-                    confidence = "Medium" if confidence in {"High", "Max"} else confidence
+                    confidence = "Medium" if confidence_at_least(confidence, "high") else confidence
                 reason = (
                     "관련 포스트로 판정되지만 여러 작품 비교/추천 맥락이어서 "
                     "단일 공식 제목 고정을 보류합니다. "
@@ -63820,7 +64921,7 @@ OUTPUT JSON:
             primary_work = None
             subtype = "unresolved_work"
             work_resolution = "unresolved"
-            confidence = "Low" if confidence in {"High", "Max", "Medium"} else confidence
+            confidence = "Low" if confidence_at_least(confidence, "medium") else confidence
             if str(discussion_type or "").strip().lower() in {"", "general", "noise", "off_topic"}:
                 discussion_type = "character_talk"
             if "character_virtual_battle_title_demoted" not in flags:
@@ -64123,8 +65224,7 @@ OUTPUT JSON:
             official_title = str(getattr(title_led_evaluation_candidate, "official_title", "") or "").strip()
             heretic_url = str(getattr(title_led_evaluation_candidate, "heretic_url", "") or "").strip() or None
             confidence = str(getattr(title_led_evaluation_candidate, "confidence", "") or "High").strip()
-            if confidence not in {"Low", "Medium", "High", "Max"}:
-                confidence = "High"
+            confidence = canonical_confidence_label(confidence) if confidence_at_least(confidence, "low") else "High"
             primary_work = self._clone_detected_title(title_led_evaluation_candidate, reference_role="primary")
             is_relevant = True
             topicality = "core_relevant"
@@ -67254,7 +68354,7 @@ OUTPUT JSON:
                 ctx._heretic_official_url_lock_url = url
                 ctx._heretic_official_url_lock_title_norm = fetched_norm
                 print(
-                    f"[{_ts()}] 🔒 heretic_url official fetch lock: "
+                    f"[{_ts()}] heretic_url official fetch lock: "
                     f"title='{fetched}' url='{url}'",
                     file=sys.stderr,
                 )
@@ -67272,7 +68372,7 @@ OUTPUT JSON:
         if not (self._is_novel_platform_url(url) and self._is_novel_detail_url(url)):
             return False
         print(
-            f"[{_ts()}] 🧯 heretic_url live fetch skip(official_lock): "
+            f"[{_ts()}] heretic_url live fetch skip(official_lock): "
             f"locked='{getattr(ctx, '_heretic_official_url_lock_url', '')}' candidate='{url}'",
             file=sys.stderr,
         )
@@ -67293,7 +68393,7 @@ OUTPUT JSON:
         budget = max(1, int(getattr(self, "heretic_live_fetch_max_per_post", 6) or 6))
         if len(seen) >= budget:
             print(
-                f"[{_ts()}] 🧯 heretic_url live fetch budget cap: "
+                f"[{_ts()}] heretic_url live fetch budget cap: "
                 f"{len(seen)} >= {budget}, skip='{url}'",
                 file=sys.stderr,
             )
@@ -68707,7 +69807,7 @@ OUTPUT JSON:
                 continue
 
             print(
-                f"[{_ts()}] 🧹 제목 캐릭터 suffix 제거: '{title_clean}' -> '{base}' "
+                f"[{_ts()}] 제목 캐릭터 suffix 제거: '{title_clean}' -> '{base}' "
                 f"(char='{raw_char}', glued={glued_in_title}, full_official={full_has_official}, "
                 f"base_official={base_has_official}, bucket={full_bucket_score}->{base_bucket_score})",
                 file=sys.stderr,
@@ -68877,7 +69977,7 @@ OUTPUT JSON:
         )
         if _block_promotion:
             print(
-                f"[{_ts()}] 🛡️ title 자동 승격 차단: meta_primary_subject={_block_reason}",
+                f"[{_ts()}] title 자동 승격 차단: meta_primary_subject={_block_reason}",
                 file=sys.stderr,
             )
             return None
@@ -68935,7 +70035,7 @@ OUTPUT JSON:
                     except Exception:
                         pass
                     print(
-                        f"[{_ts()}] 🛡️ {_registry_name} 승격 차단(semantic_seed_no_work): "
+                        f"[{_ts()}] {_registry_name} 승격 차단(semantic_seed_no_work): "
                         f"'{abbr}' → '{full_title}'",
                         file=sys.stderr,
                     )
@@ -68952,7 +70052,7 @@ OUTPUT JSON:
                     except Exception:
                         pass
                     print(
-                        f"[{_ts()}] 🛡️ {_registry_name} 승격 차단(독립 작품 앵커 없음): "
+                        f"[{_ts()}] {_registry_name} 승격 차단(독립 작품 앵커 없음): "
                         f"'{abbr}' → '{full_title}'",
                         file=sys.stderr,
                     )
@@ -69007,7 +70107,7 @@ OUTPUT JSON:
                 except Exception:
                     pass
                 print(
-                    f"[{_ts()}] 🔑 {_registry_name} 매칭: '{abbr}' → '{full_title}'",
+                    f"[{_ts()}] {_registry_name} 매칭: '{abbr}' → '{full_title}'",
                     file=sys.stderr,
                 )
                 return (
@@ -69120,7 +70220,7 @@ OUTPUT JSON:
                 verification_result=vf_result,
             ):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — relation_hold_title_resolution_blocked",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — relation_hold_title_resolution_blocked",
                     file=sys.stderr,
                 )
                 continue
@@ -69135,7 +70235,7 @@ OUTPUT JSON:
                 )
             ):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — "
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — "
                     f"semantic_seed_no_work direct anchor 없음",
                     file=sys.stderr,
                 )
@@ -69144,26 +70244,26 @@ OUTPUT JSON:
                 continue
             if _accept_decision != "accept":
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — acceptance={_accept_decision} "
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — acceptance={_accept_decision} "
                     f"class={_accept_class}",
                     file=sys.stderr,
                 )
                 continue
             if self._is_structural_nonwork_title(t):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — structural_nonwork",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — structural_nonwork",
                     file=sys.stderr,
                 )
                 continue
             if self._check_general_word_signal(t, ctx, vf_result.get("grounding_check") or {}):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — general_word_signal",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — general_word_signal",
                     file=sys.stderr,
                 )
                 continue
             if _accept_class != "work_like" and not (_abbrev_hard_support and _accept_official_nonwiki >= 1):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — class={_accept_class}, "
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — class={_accept_class}, "
                     f"abbrev_stable={_abbrev_stable}, abbrev_hard={_abbrev_hard_support}, "
                     f"official_nonwiki={_accept_official_nonwiki}",
                     file=sys.stderr,
@@ -69171,7 +70271,7 @@ OUTPUT JSON:
                 continue
             if not _has_grounded_signal:
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — grounded_signal 부족",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — grounded_signal 부족",
                     file=sys.stderr,
                 )
                 continue
@@ -69183,7 +70283,7 @@ OUTPUT JSON:
                 and (not _has_episode_ref)
             ):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — short_unstable_title",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — short_unstable_title",
                     file=sys.stderr,
                 )
                 continue
@@ -69194,7 +70294,7 @@ OUTPUT JSON:
                 and (not _has_episode_ref)
             ):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 차단: '{t}' — short_title weak_detail_support",
+                    f"[{_ts()}] candidate 승격 차단: '{t}' — short_title weak_detail_support",
                     file=sys.stderr,
                 )
                 continue
@@ -69209,7 +70309,7 @@ OUTPUT JSON:
                 continue
             if not self._has_explicit_title_support(ctx, t, vf_result=vf_result, support_kinds=_support_kinds):
                 print(
-                    f"[{_ts()}] 🛡️ candidate 승격 보류: '{t}' — explicit support 부족 {sorted(_support_kinds)}",
+                    f"[{_ts()}] candidate 승격 보류: '{t}' — explicit support 부족 {sorted(_support_kinds)}",
                     file=sys.stderr,
                 )
                 continue
@@ -69219,7 +70319,7 @@ OUTPUT JSON:
                 and not _candidate_hard_support
             ):
                 print(
-                    f"[{_ts()}] 🧯 candidate 승격 confidence 강등: '{t}' "
+                    f"[{_ts()}] candidate 승격 confidence 강등: '{t}' "
                     f"{c}→Medium (alias stability without hard support)",
                     file=sys.stderr,
                 )
@@ -69600,7 +70700,7 @@ OUTPUT JSON:
                 return
             if self._is_platform_branding_title(f) or self._looks_like_listing_title(f):
                 return
-            # 🛡️ Fix D: snippet_hint의 full title이 기사/인터뷰 제목 패턴이면 차단
+            # Fix D: snippet_hint의 full title이 기사/인터뷰 제목 패턴이면 차단
             # 소설 제목에는 쉼표가 거의 없으나 기사 제목에는 흔함
             # 예: "패러디, 후플푸프를 선택한 이유" (조아라 인터뷰 기사)
             if source in {"snippet_hint", "snippet_mapping", "community_mention"}:
@@ -69801,13 +70901,13 @@ OUTPUT JSON:
                 setattr(ctx, "_known_abbreviation_title_guard_blocked_alias", abbr)
                 setattr(ctx, "_known_abbreviation_title_guard_blocked_title", full)
                 print(
-                    f"[{_ts()}] 🛡️ 약칭-제목 가드 스킵(registry soft-support only): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(registry soft-support only): "
                     f"abbr='{abbr}' full='{full}' source={m.get('source')}",
                     file=sys.stderr,
                 )
                 continue
 
-            # 🛡️ Phase40: community_post page_type인 full title은 소설 제목이 아님
+            # Phase40: community_post page_type인 full title은 소설 제목이 아님
             # 예: 'ts 인방물을 찾아 헤매는 누렁이들을 위한 추천글 1편' (노벨피아 커뮤니티 글)
             _is_community_post_title = False
             if m.get("source") in {"snippet_hint", "snippet_mapping", "community_mention"}:
@@ -69827,7 +70927,7 @@ OUTPUT JSON:
                             break
             if _is_community_post_title:
                 print(
-                    f"[{_ts()}] 🧹 약칭-제목 가드 스킵(community_post): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(community_post): "
                     f"full='{full}' (abbr='{abbr}', page_type=community_post)",
                     file=sys.stderr,
                 )
@@ -69849,7 +70949,7 @@ OUTPUT JSON:
                 and (not _has_platform_detail_support)
             ):
                 print(
-                    f"[{_ts()}] 🧹 약칭-제목 가드 스킵: short-character 유사 full='{full}' "
+                    f"[{_ts()}] 약칭-제목 가드 스킵: short-character 유사 full='{full}' "
                     f"(abbr='{abbr}', source={m.get('source')})",
                     file=sys.stderr,
                 )
@@ -69869,14 +70969,14 @@ OUTPUT JSON:
             )
             if _generic_upgrade_key and not _body_linked_guard and not self._has_title_abbrev_stability_signal(ctx, full):
                 print(
-                    f"[{_ts()}] 🧹 약칭-제목 가드 스킵(generic_seed): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(generic_seed): "
                     f"abbr='{abbr}' full='{full}' source={m.get('source')}",
                     file=sys.stderr,
                 )
                 continue
             if _non_novel_guard and _generic_upgrade_key and not _body_linked_guard:
                 print(
-                    f"[{_ts()}] 🧹 약칭-제목 가드 스킵(non_novel): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(non_novel): "
                     f"abbr='{abbr}' full='{full}' discourse_warning='{_disc_warn_guard[:80]}'",
                     file=sys.stderr,
                 )
@@ -69924,7 +71024,7 @@ OUTPUT JSON:
                         "body_verified_selected": True,
                     }
                     print(
-                        f"[{_ts()}] 🧩 약칭-제목 가드: body-verified 후보 우선 "
+                        f"[{_ts()}] 약칭-제목 가드: body-verified 후보 우선 "
                         f"'{full}' -> '{selected_title}' (abbr='{abbr}', source={m.get('source')})",
                         file=sys.stderr,
                     )
@@ -69941,7 +71041,7 @@ OUTPUT JSON:
                 setattr(ctx, "_known_abbreviation_title_guard_blocked_alias", abbr)
                 setattr(ctx, "_known_abbreviation_title_guard_blocked_title", full)
                 print(
-                    f"[{_ts()}] 🛡️ 약칭-제목 가드 스킵(semantic no-work/context-only): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(semantic no-work/context-only): "
                     f"abbr='{abbr}' full='{full}' source={m.get('source')}",
                     file=sys.stderr,
                 )
@@ -69976,7 +71076,7 @@ OUTPUT JSON:
         if bool(best_upgrade.get("body_verified_selected")):
             should_upgrade = True
         elif cur_norm == _norm(best_upgrade.get("abbr")):
-            # 🛡️ 현재 제목이 이미 공식 플랫폼에 존재하는 정식 제목이면
+            # 현재 제목이 이미 공식 플랫폼에 존재하는 정식 제목이면
             # "약칭"이 아니라 동일 작가의 다른 작품 혼동 가능성 높음 → 업그레이드 금지
             _full_contextual_alias_lock = self._has_contextual_alias_official_detail_lock(
                 ctx,
@@ -69985,7 +71085,7 @@ OUTPUT JSON:
             )
             if self._has_official_title_evidence(ctx, official_title) and not _full_contextual_alias_lock:
                 print(
-                    f"[{_ts()}] 🛡️ 약칭-제목 가드 스킵(현재 제목 플랫폼 증거 존재): "
+                    f"[{_ts()}] 약칭-제목 가드 스킵(현재 제목 플랫폼 증거 존재): "
                     f"'{official_title}' 은 정식 제목이므로 '{full_title}'로 교체하지 않음 "
                     f"(source={best_upgrade.get('source')})",
                     file=sys.stderr,
@@ -69993,14 +71093,14 @@ OUTPUT JSON:
             else:
                 if _full_contextual_alias_lock and self._has_official_title_evidence(ctx, official_title):
                     print(
-                        f"[{_ts()}] 🧩 약칭-제목 가드: 현재 제목 플랫폼 증거보다 "
+                        f"[{_ts()}] 약칭-제목 가드: 현재 제목 플랫폼 증거보다 "
                         f"contextual alias bridge 우선 — '{official_title}' -> '{full_title}' "
                         f"(source={best_upgrade.get('source')})",
                         file=sys.stderr,
                     )
                 should_upgrade = True
         elif (not self._has_official_title_evidence(ctx, official_title)) and self._has_official_title_evidence(ctx, full_title):
-            # 🛡️ Fix E-2: Arbiter/Deliberation이 명시적으로 선택한 제목은
+            # Fix E-2: Arbiter/Deliberation이 명시적으로 선택한 제목은
             # snippet_hint 기반 약칭 매핑으로 덮어쓰지 않는다.
             # 예: "Harry Potter: Ero World" (패러디/탈주작)를 "해리 포터와 마법사의 돌" (원작)로
             # 잘못 교정하는 패턴 방지.
@@ -70024,14 +71124,14 @@ OUTPUT JSON:
                 )
                 if _registry_canonical_conflict_override:
                     print(
-                        f"[{_ts()}] 🧩 약칭-제목 가드: Arbiter 명시 제목 보호 해제 "
+                        f"[{_ts()}] 약칭-제목 가드: Arbiter 명시 제목 보호 해제 "
                         f"(registry canonical conflict) — '{official_title}' -> '{full_title}'",
                         file=sys.stderr,
                     )
                     should_upgrade = True
                 else:
                     print(
-                        f"[{_ts()}] 🛡️ 약칭-제목 가드 스킵(Arbiter 명시 제목 보호): "
+                        f"[{_ts()}] 약칭-제목 가드 스킵(Arbiter 명시 제목 보호): "
                         f"'{official_title}' → '{full_title}' 교정 차단 "
                         f"(Arbiter가 선택한 제목 보호, source={best_upgrade.get('source')})",
                         file=sys.stderr,
@@ -70044,7 +71144,7 @@ OUTPUT JSON:
             official_title = full_title
             heretic_url = None
             print(
-                f"[{_ts()}] 🧩 약칭-제목 가드: '{best_upgrade.get('abbr')}' 감지 + 증거 확인 "
+                f"[{_ts()}] 약칭-제목 가드: '{best_upgrade.get('abbr')}' 감지 + 증거 확인 "
                 f"→ '{old}' -> '{official_title}' (source={best_upgrade.get('source')})",
                 file=sys.stderr,
             )
@@ -70255,16 +71355,16 @@ OUTPUT JSON:
 
         self._heretic_fetch_cache[norm_url] = entry
         _fm = structured.get('fetch_method', 'httpx')
-        _fm_icon = '🤖' if _fm == 'crawl4ai' else '📡'
+        _fm_icon = 'browser' if _fm == 'crawl4ai' else 'HTTP'
         print(
-            f"[{_ts()}] 🔎 heretic_url 직접 fetch 보강: '{url}' "
+            f"[{_ts()}] heretic_url 직접 fetch 보강: '{url}' "
             f"(title={structured.get('page_title') or structured.get('title') or '?'}, "
             f"author={structured.get('author') or '?'}) "
             f"[{_fm_icon} {_fm}]",
             file=sys.stderr,
         )
 
-        # 🛡️ Phase40: fetched title과 claimed title 불일치 검증
+        # Phase40: fetched title과 claimed title 불일치 검증
         # heretic_url을 fetch했더니 완전히 다른 작품이면 이 entry에 mismatch 플래그 설정
         _fetched_page_title = str(
             structured.get('page_title') or structured.get('title') or ''
@@ -70275,7 +71375,7 @@ OUTPUT JSON:
             structured=structured,
         )
 
-        # 🛡️ Phase41: LLM 기반 content_status 판정
+        # Phase41: LLM 기반 content_status 판정
         # 하드코딩만으로는 각 플랫폼의 삭제 페이지 구조를 모두 대응할 수 없음
         # → LLM에게 fetch된 텍스트를 보내 범용적으로 판단하게 함
         _cs_hardcoded = str(structured.get("content_status", "")).lower().strip()
@@ -70292,7 +71392,7 @@ OUTPUT JSON:
                 structured["content_status_source"] = "llm"
                 _dead_title = _llm_title or _fetched_page_title
                 print(
-                    f"[{_ts()}] ❌ heretic_url LLM 삭제 판정: "
+                    f"[{_ts()}] [ERR] heretic_url LLM 삭제 판정: "
                     f"content_status={_llm_cs}, title='{_dead_title}' ← {url[:60]}",
                     file=sys.stderr,
                 )
@@ -70308,7 +71408,7 @@ OUTPUT JSON:
                 # LLM이 active로 판정했지만 하드코딩이 deleted라면 → LLM 우선
                 if _cs_hardcoded in ("deleted", "unavailable"):
                     print(
-                        f"[{_ts()}] ✅ heretic_url LLM active 재판정: "
+                        f"[{_ts()}] [OK] heretic_url LLM active 재판정: "
                         f"하드코딩={_cs_hardcoded} → LLM=active ({url[:60]})",
                         file=sys.stderr,
                     )
@@ -70324,7 +71424,7 @@ OUTPUT JSON:
             if _cs_hardcoded in ("deleted", "unavailable"):
                 entry['_content_deleted'] = True
                 print(
-                    f"[{_ts()}] ❌ heretic_url 삭제 감지 (하드코딩 폴백): "
+                    f"[{_ts()}] [ERR] heretic_url 삭제 감지 (하드코딩 폴백): "
                     f"content_status={_cs_hardcoded}, title='{_fetched_page_title}' ← {url[:60]}",
                     file=sys.stderr,
                 )
@@ -70358,7 +71458,7 @@ OUTPUT JSON:
                 entry['_title_mismatch'] = True
                 entry['_fetched_title'] = _fetched_page_title
                 print(
-                    f"[{_ts()}] ⚠️ heretic_url 제목 불일치: "
+                    f"[{_ts()}] [WARN] heretic_url 제목 불일치: "
                     f"fetched='{_fetched_page_title}' vs suspected={[s.get('title','') for s in (ctx.suspected_titles or [])[:3]]}",
                     file=sys.stderr,
                 )
@@ -70372,7 +71472,7 @@ OUTPUT JSON:
         structured: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
         """
-        🛡️ LLM 기반 페이지 생존 판정: fetch된 페이지 본문을 LLM에게 보내
+        LLM 기반 페이지 생존 판정: fetch된 페이지 본문을 LLM에게 보내
         해당 페이지가 활성(active) / 삭제(deleted) / 비공개(unavailable)인지 판단.
 
         하드코딩된 content_status 체크와 달리, LLM이 실제 페이지 텍스트를 읽고
@@ -70448,7 +71548,7 @@ OUTPUT JSON:
                 _cs = str(result.get("content_status", "")).lower().strip()
                 if _cs in ("active", "deleted", "unavailable"):
                     print(
-                        f"[{_ts()}] 🤖 LLM 페이지 판정: {_cs} "
+                        f"[{_ts()}] LLM 페이지 판정: {_cs} "
                         f"(title={result.get('novel_title', '?')}, "
                         f"reason={result.get('reason', '?')[:60]}) ← {url[:50]}",
                         file=sys.stderr,
@@ -70456,14 +71556,14 @@ OUTPUT JSON:
                     return result
 
             print(
-                f"[{_ts()}] ⚠️ LLM 페이지 판정 파싱 실패: {type(result)} ← {url[:50]}",
+                f"[{_ts()}] [WARN] LLM 페이지 판정 파싱 실패: {type(result)} ← {url[:50]}",
                 file=sys.stderr,
             )
             return None
 
         except Exception as e:
             print(
-                f"[{_ts()}] ⚠️ LLM 페이지 판정 오류: {e} ← {url[:50]}",
+                f"[{_ts()}] [WARN] LLM 페이지 판정 오류: {e} ← {url[:50]}",
                 file=sys.stderr,
             )
             return None
@@ -70831,7 +71931,7 @@ OUTPUT JSON:
             )
             if mismatch_title:
                 print(
-                    f"[{_ts()}] 🛡️ stale official URL 제거: "
+                    f"[{_ts()}] stale official URL 제거: "
                     f"title='{safe_title}' != url_title='{mismatch_title}'",
                     file=sys.stderr,
                 )
@@ -71111,6 +72211,10 @@ OUTPUT JSON:
                 header_observed = True
             for raw_title in raw_titles:
                 canonical = self._normalize_authoritative_fetched_title_display(raw_title)
+                verified_reviewed_title = (
+                    entry is getattr(ctx, "_reviewed_official_detail_entry", None)
+                    and exact_title_integrity_match(canonical, structured.get("title"))
+                )
                 canonical_parts = parse_title_integrity_parts(canonical)
                 canonical_norm = json.dumps(
                     {
@@ -71127,8 +72231,9 @@ OUTPUT JSON:
                     or len(canonical_parts.base_normalized) < 2
                     or self._is_platform_branding_title(canonical)
                     or self._looks_like_listing_title(canonical)
-                    or self._is_generic_topic_title(canonical)
-                    or self._is_structural_nonwork_title(canonical)
+                    or (not verified_reviewed_title and (
+                        self._is_generic_topic_title(canonical) or self._is_structural_nonwork_title(canonical)
+                    ))
                 ):
                     continue
                 titles[canonical_norm] = canonical
@@ -71321,6 +72426,41 @@ OUTPUT JSON:
             # A community alias for the base title cannot select an unseen
             # edition component from the official display title.
             compatible = False
+        if compatible and not candidate_parts.suffix_identity_components:
+            _, source_text = self._collect_post_texts(ctx)
+            unnamed_edition = unnamed_edition_suffix_markers(
+                canonical_parts.suffix_identity_components, canonical, source_text,
+            )
+            if unnamed_edition and target_url_norm not in {
+                self._normalize_url_for_match(source_url)
+                for source_url in [
+                    *self._extract_official_detail_urls_from_post_main(ctx),
+                    *self._extract_official_detail_urls_from_comments(ctx),
+                ]
+            }:
+                # 공식 상세의 판본 표시([연재본]·[단행본] 등)만 덧붙는 경우 게시글이 그
+                # 판본을 말하지 않았다면 기본 제목에 판본을 붙이지 않는다. 판본 표시는 기본
+                # 제목과 이 URL의 관계를 증명하지 않으므로 검증된 제목·URL 쌍으로도 쓰지 않는다.
+                observed = getattr(ctx, "_official_detail_edition_variant_observations", None)
+                if not isinstance(observed, set):
+                    observed = set()
+                    ctx._official_detail_edition_variant_observations = observed
+                observation = (self._normalize_match_text(title), target_url_norm)
+                if observation not in observed:
+                    observed.add(observation)
+                    print("[official_detail_edition_variant_unbound] " + json.dumps({
+                        "post_id": getattr(ctx, "post_id", None), "candidate_title": title,
+                        "url": url, "edition_display_title": canonical,
+                        "markers": list(unnamed_edition),
+                    }, ensure_ascii=False, sort_keys=True, default=str), file=sys.stderr)
+                return {
+                    "status": "unavailable",
+                    "candidate_title": title,
+                    "candidate_url": url,
+                    "canonical_title": "",
+                    "edition_display_title": canonical,
+                    "reason_code": "official_detail_display_edition_variant_unverified",
+                }
         if compatible:
             return {
                 "status": "compatible",
@@ -72337,6 +73477,40 @@ OUTPUT JSON:
             return str(binding.get("canonical_title") or "").strip() or None
         return None
 
+    def _official_detail_edition_variant_title_support(
+        self,
+        ctx,
+        candidate_title: Any,
+    ) -> Dict[str, str]:
+        """Return one fetched official detail that names this base title plus an unnamed edition marker.
+
+        This only answers whether the exact base title has official detail
+        support. The edition display is not restored and the URL is not paired
+        with the title: `_official_detail_display_title_binding` still returns
+        `official_detail_display_edition_variant_unverified` for that pair, and a
+        final verification rejection for the URL still wins.
+        """
+        title = str(candidate_title or "").strip()
+        if not ctx or not title or parse_title_integrity_parts(title).suffix_identity_components:
+            return {}
+        checked: set = set()
+        for entry in getattr(ctx, "fetched_page_info", None) or []:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url") or "").strip()
+            url_norm = self._normalize_url_for_match(url)
+            if not url_norm or url_norm in checked:
+                continue
+            checked.add(url_norm)
+            binding = self._official_detail_display_title_binding(ctx, title, url)
+            if binding.get("reason_code") == "official_detail_display_edition_variant_unverified":
+                return {
+                    "candidate_title": title,
+                    "url": url,
+                    "edition_display_title": str(binding.get("edition_display_title") or ""),
+                }
+        return {}
+
     def _source_native_official_detail_identity(
         self,
         ctx,
@@ -72808,7 +73982,7 @@ OUTPUT JSON:
             )
         ):
             print(
-                f"[{_ts()}] 🛡️ heretic_url 대표 제목 불일치: "
+                f"[{_ts()}] heretic_url 대표 제목 불일치: "
                 f"title='{identified_title}' != url_title='{representative_title}' -> 후보 기각",
                 file=sys.stderr,
             )
@@ -72823,7 +73997,7 @@ OUTPUT JSON:
                 "representative_title": representative_title,
             }
 
-        # 🛡️ Phase41: 삭제/미존재 작품 감지 (LLM 판정 + 하드코딩 폴백)
+        # Phase41: 삭제/미존재 작품 감지 (LLM 판정 + 하드코딩 폴백)
         # _fetch_and_attach_page_info에서 LLM이 content_status를 판정했으므로
         # 해당 결과를 활용. _content_deleted 플래그 또는 structured.content_status 확인
         _content_deleted = False
@@ -72838,7 +74012,7 @@ OUTPUT JSON:
                                or structured.get("page_title") or "")
                 _cs_source = structured.get("content_status_source", "hardcoded")
                 print(
-                    f"[{_ts()}] 🛡️ heretic_url 삭제 작품 감지 ({_cs_source}): "
+                    f"[{_ts()}] heretic_url 삭제 작품 감지 ({_cs_source}): "
                     f"title='{_dead_title}' ← {url[:60]}",
                     file=sys.stderr,
                 )
@@ -72852,7 +74026,7 @@ OUTPUT JSON:
                 _content_deleted = True
                 _dead_title = structured.get("title") or structured.get("page_title") or ""
                 print(
-                    f"[{_ts()}] 🛡️ heretic_url 삭제 작품 감지: "
+                    f"[{_ts()}] heretic_url 삭제 작품 감지: "
                     f"content_status={_cs}, title='{_dead_title}' ← {url[:60]}",
                     file=sys.stderr,
                 )
@@ -72871,7 +74045,7 @@ OUTPUT JSON:
                 title_evidence = True
                 score += 2.0
                 print(
-                    f"[{_ts()}] 🛡️ heretic_url unavailable fetch 보류 해제: "
+                    f"[{_ts()}] heretic_url unavailable fetch 보류 해제: "
                     f"정확 검색 제목으로 URL 유지 title='{identified_title}' ← {url[:60]}",
                     file=sys.stderr,
                 )
@@ -73500,7 +74674,7 @@ OUTPUT JSON:
                 )
             if not contextual_search_evidence:
                 print(
-                    f"[{_ts()}] 🛡️ corrected title URL recovery 차단: "
+                    f"[{_ts()}] corrected title URL recovery 차단: "
                     f"semantic_seed_no_work title='{corrected_title}', alias='{alias_text}'",
                     file=sys.stderr,
                 )
@@ -73545,7 +74719,7 @@ OUTPUT JSON:
                     url=existing_url,
                 )
                 print(
-                    f"[{_ts()}] 🔗 corrected title URL recovery: "
+                    f"[{_ts()}] corrected title URL recovery: "
                     f"title='{corrected_title}', alias='{alias_text}', url='{existing_url}', "
                     "validated=false, source=title_matched_search",
                     file=sys.stderr,
@@ -73586,10 +74760,14 @@ OUTPUT JSON:
             f"{corrected_title} 네이버 시리즈 카카오페이지 문피아 노벨피아",
         ]
         if held_alias_recall:
-            # The alias/independent-question-source gate has already selected
-            # this held candidate. Give Munpia's work detail its own bounded
-            # query before the multi-platform fallback.
-            queries.insert(1, f'site:munpia.com/novel/detail "{corrected_title}"')
+            # The owner is still undecided. Look for the serial edition when
+            # platform queries have missed the candidate's official detail.
+            # The edition label is a search term only. URL and title binding
+            # still use the original candidate title.
+            queries[1:1] = [
+                f'site:munpia.com/novel/detail "{corrected_title}"',
+                f"{corrected_title} [연재본]",
+            ]
         alias_clean = str(alias_text or "").strip()
         if alias_clean and self._normalize_match_text(alias_clean) != self._normalize_match_text(corrected_title):
             queries.append(f"{alias_clean} {corrected_title} 웹소설")
@@ -73645,7 +74823,7 @@ OUTPUT JSON:
                     ), file=sys.stderr, flush=True)
             except Exception as exc:
                 print(
-                    f"[{_ts()}] ⚠️ corrected title URL recovery search 실패: "
+                    f"[{_ts()}] [WARN] corrected title URL recovery search 실패: "
                     f"title='{corrected_title}', query='{query}', error={exc}",
                     file=sys.stderr,
                 )
@@ -73697,7 +74875,7 @@ OUTPUT JSON:
                     url=validated,
                 )
                 print(
-                    f"[{_ts()}] 🔗 corrected title URL recovery: "
+                    f"[{_ts()}] corrected title URL recovery: "
                     f"title='{corrected_title}', alias='{alias_clean}', url='{validated}', "
                     f"appended_results={appended_count}",
                     file=sys.stderr,
@@ -73715,7 +74893,7 @@ OUTPUT JSON:
                     url=matched_url,
                 )
                 print(
-                    f"[{_ts()}] 🔗 corrected title URL recovery: "
+                    f"[{_ts()}] corrected title URL recovery: "
                     f"title='{corrected_title}', alias='{alias_clean}', url='{matched_url}', "
                     f"validated=false, source=title_matched_search, appended_results={appended_count}",
                     file=sys.stderr,
@@ -73869,7 +75047,7 @@ OUTPUT JSON:
         title = self._normalize_title_candidate(title) or title
         title = self._strip_title_character_suffix(title, ctx)
 
-        # 🆕 소설 제목 정규화: 게시글 제목에서 <정식제목> 패턴 추출
+        # 소설 제목 정규화: 게시글 제목에서 <정식제목> 패턴 추출
         # 예: "<마법으로 딸깍하니 전설의 마법사> ㅊㅊ함" → "마법으로 딸깍하니 전설의 마법사"
         import re as _re_title
         _post_data_tf = getattr(ctx, "post_data", None) or {}
@@ -74304,7 +75482,7 @@ OUTPUT JSON:
             if len(cand_norm) >= len(cur_norm):
                 return False
 
-            # 🛡️ Phase40: 후보 제목이 3글자 미만이면 무조건 과압축으로 판정
+            # Phase40: 후보 제목이 3글자 미만이면 무조건 과압축으로 판정
             # 예: "(TS)그래도 살아간다." → "TS" 같은 극단적 절삭 방지
             if len(cand_norm) < 3 and len(cur_norm) >= 4:
                 return True
@@ -74448,7 +75626,7 @@ OUTPUT JSON:
             vf_anchor=vf_anchor_local,
         )
 
-        # 🛡️ Fix A: Expert Consensus Protection
+        # Fix A: Expert Consensus Protection
         # Decoder + Verifier + Arbiter가 동일 제목에 합의하면 evidence correction 차단
         _expert_consensus = False
         try:
@@ -74471,7 +75649,7 @@ OUTPUT JSON:
         except Exception:
             pass
 
-        # 🛡️ Fix B: KNOWN_ABBREVIATIONS 보호
+        # Fix B: KNOWN_ABBREVIATIONS 보호
         # 게시글 제목에 KNOWN_ABBREVIATIONS 키가 포함되고,
         # 현재 Arbiter 제목이 해당 약칭 키를 포함하면 evidence correction 차단
         _abbr_title_protected = False
@@ -74483,7 +75661,7 @@ OUTPUT JSON:
                 if len(_abbr_key) >= 2 and _abbr_key in _post_title_for_abbr and _abbr_key in _title_norm_for_abbr:
                     _abbr_title_protected = True
                     print(
-                        f"[{_ts()}] 🔑 evidence correction 면제: "
+                        f"[{_ts()}] evidence correction 면제: "
                         f"KNOWN_ABBREVIATIONS '{_abbr_key}' 매칭 → "
                         f"현재 제목 '{title}' 보호",
                         file=sys.stderr,
@@ -74659,7 +75837,7 @@ OUTPUT JSON:
             ):
                 _decoder_high_protected = True
                 print(
-                    f"[{_ts()}] \U0001f6e1\ufe0f SequenceMatcher 교정 차단(decoder_high): "
+                    f"[{_ts()}] SequenceMatcher 교정 차단(decoder_high): "
                     f"Decoder가 '{title}'를 High로 식별 → 교정 '{best_candidate}' 거부",
                     file=sys.stderr,
                 )
@@ -74681,7 +75859,7 @@ OUTPUT JSON:
                     if _core_sim < 0.4:
                         _number_mismatch_block = True
                         print(
-                            f"[{_ts()}] \U0001f6e1\ufe0f SequenceMatcher 교정 차단(number_mismatch): "
+                            f"[{_ts()}] SequenceMatcher 교정 차단(number_mismatch): "
                             f"'{title}' vs '{best_candidate}' 숫자 제외 유사도={_core_sim:.2f} < 0.4",
                             file=sys.stderr,
                         )
@@ -76539,7 +77717,9 @@ OUTPUT JSON:
                 lines.append('- '+speaker+': 「'+item['raw_text']+'」')
         return '\n'.join(lines) or None
 
-    def _verify_final_source_discussion_observations(self, ctx, native, identity, records, comments, classification):
+    def _verify_final_source_discussion_observations(
+        self, ctx, native, identity, records, comments, classification, *, image_episode_scope=None,
+    ):
         current = self._final_source_author_clause_observations(native)
         if len(current)!=len(records) or any(a['clause'] is not b['clause'] or a['origin'] is not b['origin']
                 or a['text']!=b['text'] or a['raw_span']!=b['raw_span'] for a,b in zip(current,records)):
@@ -76550,7 +77730,14 @@ OUTPUT JSON:
                 or a['raw_text']!=b['raw_text'] or a['speaker']!=b['speaker'] or a['comment_id']!=b['comment_id']
                 for a,b in zip(current_comments,comments)):
             return False
-        return all(getattr(identity,name)==value for name,value in classification['after'])
+        expected = dict(classification['after'])
+        if image_episode_scope is not None:
+            # An episode screenshot can supply the reader's subject label only while
+            # the same image and original author reaction still bind to that episode.
+            if self._direct_image_episode_reader_scope(ctx) != image_episode_scope:
+                return False
+            expected["primary_subject_type"] = "character_or_scene_context"
+        return all(getattr(identity, name) == value for name, value in expected.items())
 
     def _consume_final_source_context(self, ctx, identity, analysis_notes, *, publish_contract=None,
             preseal_contract_update=None):
@@ -76580,8 +77767,7 @@ OUTPUT JSON:
                 and (self._final_source_title_only_display(identity, publish_contract) or "") == (title_only_display or "")
                 and (identity.title_resolution_state, identity.title_resolution_allowed) == display_state
             )
-        def apply_image_episode_reader_scope(notes: Optional[str]) -> Optional[str]:
-            reader = self._direct_image_episode_reader_scope(ctx) if not published_title else None
+        def apply_image_episode_reader_scope(notes: Optional[str], reader) -> Optional[str]:
             if not reader:
                 return notes
             observed = reader["observed_title"]
@@ -76668,6 +77854,7 @@ OUTPUT JSON:
         classification = self._final_source_discussion_classification(identity,native,records,
             eligible=bool(bound and channel_ok and comparison_ok and discussion_ok), source_eligible=bool(bound),
             verified_source_explanation=source_explanation if explanation_used else None)
+        image_episode_scope = self._direct_image_episode_reader_scope(ctx) if not published_title else None
         ctx._final_source_context_explanation = source_explanation
         ctx._final_source_discussion_observations = {'records':records, 'comments':comments,
             'classification':classification, 'counts_as_core':False, 'meaning_GO':False}
@@ -76704,7 +77891,7 @@ OUTPUT JSON:
                 "[문맥과 댓글 역할]\n" + source_notes if explanation_used and source_notes else "",
                 quote,
             ) if x)
-            analysis_notes = apply_image_episode_reader_scope(analysis_notes)
+            analysis_notes = apply_image_episode_reader_scope(analysis_notes, image_episode_scope)
             diagnostic_surfaces = tuple(image_ocr_diagnostic_title_surfaces((ctx.post_data or {}).get("image_enrichment") or []))
             ctx._final_source_projection_expected_fields = {
                 "reason": identity.reason, "reason_lines": tuple(identity.reason_lines),
@@ -76726,7 +77913,8 @@ OUTPUT JSON:
                 return bool(current_bound and current_channels and current_comparison and current_discussion
                     and display_binding_matches()
                     and self._final_source_skipped_clause_observations(native) == skipped_records
-                    and self._verify_final_source_discussion_observations(ctx,native,identity,records,comments,classification)
+                    and self._verify_final_source_discussion_observations(
+                        ctx, native, identity, records, comments, classification, image_episode_scope=image_episode_scope)
                     and (not explanation_used or verify_source_context(source_explanation, native, records, comments, signals, source_only=True)))
             return analysis_notes, verify_unbound_native
         selected = self._final_source_entity_objects(originals, signals.entity_mentions, projection.kept_entities, fallback=projection.fallback)
@@ -76777,7 +77965,7 @@ OUTPUT JSON:
             else " / ".join(line.removeprefix("- ") for line in context_block.splitlines()[1:]) if context_block else observation_block)
         analysis_notes = "\n".join(part for part in (explanation_notes,
             context_block, observation_block, original_block, diagnostic_block) if part) or None
-        analysis_notes = apply_image_episode_reader_scope(analysis_notes)
+        analysis_notes = apply_image_episode_reader_scope(analysis_notes, image_episode_scope)
         ctx._final_source_projection_expected_fields = {
             "reason": identity.reason, "reason_lines": None if identity.reason_lines is None else tuple(identity.reason_lines),
             "primary_subject_text": identity.primary_subject_text, "notes": analysis_notes,
@@ -76826,7 +78014,8 @@ OUTPUT JSON:
                         and display_binding_matches()
                         and (not explanation_used or verify_source_context(source_explanation, native, records, comments, signals))
                         and self._final_source_skipped_clause_observations(native) == skipped_records
-                        and self._verify_final_source_discussion_observations(ctx,native,identity,records,comments,classification)
+                        and self._verify_final_source_discussion_observations(
+                            ctx, native, identity, records, comments, classification, image_episode_scope=image_episode_scope)
                         and tuple(image_ocr_diagnostic_title_surfaces((ctx.post_data or {}).get("image_enrichment") or [])) == diagnostic_surfaces)
         return analysis_notes, verify_native
 
@@ -77957,6 +79146,7 @@ OUTPUT JSON:
         preservation_only_sources: Optional[List[Dict[str, Any]]] = None,
         fanart_preservation_sources: Optional[List[Dict[str, Any]]] = None,
         local_diagnostic_sources: Optional[List[DetectedTitle]] = None,
+        canonical_suspect_hold: Optional[Dict[str, Any]] = None,
         max_items: int = 24,
     ) -> CandidateGenerationSnapshot:
         """Snapshot and count reviewable candidates before final-output pruning.
@@ -78046,6 +79236,10 @@ OUTPUT JSON:
                 payload["local_preservation_type"] = role
                 payload["promotion_policy"] = "hold_without_promotion"
                 payload["reference_role"] = "candidate"
+            elif role == "source_bound_canonical_suspect_hold":
+                payload["local_preservation_type"] = role
+                payload["promotion_policy"] = "hold_without_promotion"
+                payload["supports_publish"] = False
             return {k: v for k, v in payload.items() if v not in (None, "", [])}
 
         for role, value in (
@@ -78057,6 +79251,7 @@ OUTPUT JSON:
             ("same_run_search_fetched_detail_hold", preservation_only_sources),
             ("fanart_verified_original_detail_hold", fanart_preservation_sources),
             ("local_surface_diagnostic_hold", local_diagnostic_sources),
+            ("source_bound_canonical_suspect_hold", canonical_suspect_hold),
         ):
             for item in _iter_items(value):
                 payload = _payload(item, role)
@@ -78155,8 +79350,8 @@ OUTPUT JSON:
                     official_title=candidate_title,
                     heretic_url=candidate_url or None,
                     confidence=(
-                        str(confidence or "Medium").strip()
-                        if str(confidence or "Medium").strip() in {"None", "Low", "Medium", "High", "Max"}
+                        canonical_confidence_label(confidence or "Medium")
+                        if normalize_confidence_label(confidence or "Medium")
                         else "Medium"
                     ),
                     alias_or_mention=str(alias or "").strip() or None,
@@ -83354,7 +84549,7 @@ OUTPUT JSON:
             return mentioned_works, comparison_target, recommendation_candidates, pruned_secondary_reference_works, []
 
         print(
-            f"[{_ts()}] 🧭 공통 제목 stem 이웃 참조 제거: "
+            f"[{_ts()}] 공통 제목 stem 이웃 참조 제거: "
             f"primary='{getattr(winner, 'official_title', None)}', "
             f"neighbors={sorted(removed_titles)}",
             file=sys.stderr,
@@ -85131,7 +86326,7 @@ OUTPUT JSON:
             if "official_detail_title_preferred_over_surface_form" not in flags:
                 flags.append("official_detail_title_preferred_over_surface_form")
             print(
-                f"[{_ts()}] 🛡️ locked official detail title preferred over surface form: "
+                f"[{_ts()}] locked official detail title preferred over surface form: "
                 f"'{prev_title}' -> '{final_title}' ({final_url})",
                 file=sys.stderr,
             )
@@ -85193,7 +86388,7 @@ OUTPUT JSON:
             if "search_supported_title_preferred_over_surface_form" not in flags:
                 flags.append("search_supported_title_preferred_over_surface_form")
             print(
-                f"[{_ts()}] 🛡️ search-supported title preferred over image surface form: "
+                f"[{_ts()}] search-supported title preferred over image surface form: "
                 f"'{prev_title}' -> '{final_title}' ({final_url or 'no-official-url'})",
                 file=sys.stderr,
             )
@@ -85213,7 +86408,7 @@ OUTPUT JSON:
             if "primary_reference_candidate_preferred_over_alias_surface" not in flags:
                 flags.append("primary_reference_candidate_preferred_over_alias_surface")
             print(
-                f"[{_ts()}] 🛡️ primary reference candidate preferred over alias surface: "
+                f"[{_ts()}] primary reference candidate preferred over alias surface: "
                 f"'{prev_title}' -> '{final_title}' ({final_url})",
                 file=sys.stderr,
             )
@@ -85381,7 +86576,7 @@ OUTPUT JSON:
             )
             if mismatched_url_title:
                 print(
-                    f"[{_ts()}] 🛡️ final heretic_url 대표 제목 불일치: "
+                    f"[{_ts()}] final heretic_url 대표 제목 불일치: "
                     f"title='{final_title}' != url_title='{mismatched_url_title}' -> URL 제거",
                     file=sys.stderr,
                 )
@@ -85498,7 +86693,7 @@ OUTPUT JSON:
             if "official_detail_url_title_mismatch_cleared" not in flags:
                 flags.append("official_detail_url_title_mismatch_cleared")
             print(
-                f"[{_ts()}] 🛡️ reference URL 대표 제목 불일치 제거: "
+                f"[{_ts()}] reference URL 대표 제목 불일치 제거: "
                 f"title='{safe_title}' != url_title='{mismatched_url_title}'",
                 file=sys.stderr,
             )
@@ -85577,7 +86772,7 @@ OUTPUT JSON:
                 if "comment_url_answer_recovered_from_unresolved" not in flags:
                     flags.append("comment_url_answer_recovered_from_unresolved")
             print(
-                f"[{_ts()}] 🔗 comment URL answer final override: "
+                f"[{_ts()}] comment URL answer final override: "
                 f"'{prev_title or '(none)'}' -> '{final_title}' ({final_url})",
                 file=sys.stderr,
             )
@@ -85597,7 +86792,7 @@ OUTPUT JSON:
             final_primary = self._clone_detected_title(replacement, reference_role="primary")
             flags.append("weak_llm_only_title_replaced_by_url_backed_candidate")
             print(
-                f"[{_ts()}] 🛡️ weak final title 교체: "
+                f"[{_ts()}] weak final title 교체: "
                 f"'{prev_title}' -> '{final_title}' ({final_url})",
                 file=sys.stderr,
             )
@@ -85617,7 +86812,7 @@ OUTPUT JSON:
             and not self._has_official_title_evidence(ctx, final_title)
         ):
             print(
-                f"[{_ts()}] 🛡️ image/OCR surface title held without official evidence: "
+                f"[{_ts()}] image/OCR surface title held without official evidence: "
                 f"'{final_title}'",
                 file=sys.stderr,
             )
@@ -88503,7 +89698,7 @@ OUTPUT JSON:
 
         if dropped:
             print(
-                f"[{_ts()}] 🧹 secondary 후보 정리: {dropped}",
+                f"[{_ts()}] secondary 후보 정리: {dropped}",
                 file=sys.stderr,
             )
         return filtered
@@ -88589,7 +89784,7 @@ OUTPUT JSON:
             unresolved_markers = ["최종 공식 제목", "정식 제목", "로 확정", "확정됨"]
             if any(m in text for m in unresolved_markers):
                 print(
-                    f"[{_ts()}] 🧹 analysis.notes 미확정 상태 교정: title 없음",
+                    f"[{_ts()}] analysis.notes 미확정 상태 교정: title 없음",
                     file=sys.stderr,
                 )
                 return None
@@ -88677,7 +89872,7 @@ OUTPUT JSON:
         if removed_author_claims > 0:
             text = " ".join(sanitized_sentences).strip()
             print(
-                f"[{_ts()}] 🧹 analysis.notes 작가 단정 문장 제거: {removed_author_claims}건",
+                f"[{_ts()}] analysis.notes 작가 단정 문장 제거: {removed_author_claims}건",
                 file=sys.stderr,
             )
             if not text:
@@ -88695,7 +89890,7 @@ OUTPUT JSON:
         if any(m in text for m in contradiction_markers):
             corrected = f"[정합성 교정] 최종 공식 제목은 '{official_title}'로 확정되었으며, 플랫폼/검색 근거를 확보했습니다."
             print(
-                f"[{_ts()}] 🧹 analysis.notes 정합성 교정: title='{official_title}'",
+                f"[{_ts()}] analysis.notes 정합성 교정: title='{official_title}'",
                 file=sys.stderr,
             )
             return corrected
@@ -89040,7 +90235,7 @@ OUTPUT JSON:
                 or self._is_derivative_variant_title_of(representative_title, title)
             ):
                 print(
-                    f"[{_ts()}] 🛡️ title/url 파생작 충돌: "
+                    f"[{_ts()}] title/url 파생작 충돌: "
                     f"title='{title}' vs url_title='{representative_title}' -> candidate_url 제거",
                     file=sys.stderr,
                 )
@@ -89052,7 +90247,7 @@ OUTPUT JSON:
             ):
                 return safe_url
             print(
-                f"[{_ts()}] 🛡️ title/url 후보 정합성 불일치: "
+                f"[{_ts()}] title/url 후보 정합성 불일치: "
                 f"title='{title}' != url_title='{representative_title}' -> candidate_url 제거",
                 file=sys.stderr,
             )
@@ -89449,14 +90644,14 @@ OUTPUT JSON:
                             ctx, _t, str(_v.get("alias") or ""), rows=_candidate_search_results,
                         ) is not None:
                             print(
-                                f"[{_ts()}] 📎 명시 별칭 후보 보존: title='{_t}', "
+                                f"[{_ts()}] 명시 별칭 후보 보존: title='{_t}', "
                                 f"alias='{_v.get('alias')}' (candidate only)",
                                 file=sys.stderr,
                             )
                             continue
                         _alias_drop_keys.append(_k)
                         print(
-                            f"[{_ts()}] 🧹 alias 충돌 후보 정리: "
+                            f"[{_ts()}] alias 충돌 후보 정리: "
                             f"alias='{_v.get('alias')}', drop='{_t}', keep='{_best.get('title')}'",
                             file=sys.stderr,
                         )
@@ -89488,7 +90683,7 @@ OUTPUT JSON:
                         continue
                     drop_keys.append(_k)
                     print(
-                        f"[{_ts()}] 🧹 질문형 stem 후보 정리: "
+                        f"[{_ts()}] 질문형 stem 후보 정리: "
                         f"stem='{stem_match}', drop='{_t}'",
                         file=sys.stderr,
                     )
@@ -89621,25 +90816,7 @@ OUTPUT JSON:
 
     @staticmethod
     def _confidence_rank_value(conf_val: Any) -> int:
-        if isinstance(conf_val, (int, float)):
-            v = float(conf_val)
-            if v >= 0.7:
-                return 3
-            if v >= 0.5:
-                return 2
-            if v >= 0.3:
-                return 1
-            return 0
-        if isinstance(conf_val, str):
-            return {
-                "max": 3,
-                "high": 3,
-                "medium": 2,
-                "mid": 2,
-                "low": 1,
-                "none": 0,
-            }.get(conf_val.strip().lower(), 0)
-        return 0
+        return confidence_rank(conf_val, collapse_max=True)
 
     def _filter_candidate_official_detail_urls(self, items: Any) -> List[Any]:
         if not isinstance(items, list):
@@ -92085,17 +93262,7 @@ OUTPUT JSON:
 
     @staticmethod
     def _normalize_confidence(conf: str) -> str:
-        if not conf:
-            return "None"
-
-        conf_lower = str(conf).lower()
-        if conf_lower in ("max", "high"):
-            return "High"
-        if conf_lower in ("mid", "medium"):
-            return "Medium"
-        if conf_lower in ("low",):
-            return "Low"
-        return "None"
+        return canonical_confidence_label(conf, collapse_max=True)
 
     def _error_output(self, post_id: int, error: str) -> PickvelOutputItemV2:
         """Return fallback output on error."""
@@ -92120,7 +93287,7 @@ OUTPUT JSON:
     ) -> None:
         """Log final result summary."""
         print(f"\n[{_ts()}] {'='*50}", file=sys.stderr)
-        print(f"[{_ts()}] ✅ Post {post_id} 완료 ({elapsed:.1f}s, {ctx.iteration} iterations)", file=sys.stderr)
+        print(f"[{_ts()}] [OK] Post {post_id} 완료 ({elapsed:.1f}s, {ctx.iteration} iterations)", file=sys.stderr)
         print(f"[{_ts()}]    is_relevant: {result.identity.is_relevant}", file=sys.stderr)
         if result.identity.novel_identity:
             print(f"[{_ts()}]    official_title: {result.identity.novel_identity.official_title}", file=sys.stderr)
@@ -92266,11 +93433,11 @@ OUTPUT JSON:
                 writer.writerow(row)
 
             print(
-                f"[{_ts()}] 🧪 active-learning queue 적재: post_id={post_id}, flags={reason_flags}",
+                f"[{_ts()}] active-learning queue 적재: post_id={post_id}, flags={reason_flags}",
                 file=sys.stderr,
             )
         except Exception as exc:
-            print(f"[{_ts()}] ⚠️ active-learning queue 적재 실패: {exc}", file=sys.stderr)
+            print(f"[{_ts()}] [WARN] active-learning queue 적재 실패: {exc}", file=sys.stderr)
 
 
     def _has_source_bound_image_recommendation_exception(self, ctx, candidate: DetectedTitle) -> bool:
@@ -92331,7 +93498,7 @@ def run_agentic_pipeline(
     if limit:
         posts = posts[:limit]
     
-    print(f"[{_ts()}] 📂 입력 로드: {input_path} ({len(posts)} posts)", file=sys.stderr)
+    print(f"[{_ts()}] 입력 로드: {input_path} ({len(posts)} posts)", file=sys.stderr)
     
     # Initialize pipeline
     llm = LLMClient()
@@ -92347,7 +93514,7 @@ def run_agentic_pipeline(
     
     # Process posts
     for i, post in enumerate(posts, 1):
-        print(f"\n[{_ts()}] ▶ 처리 진행: {i}/{len(posts)}", file=sys.stderr)
+        print(f"\n[{_ts()}] 처리 진행: {i}/{len(posts)}", file=sys.stderr)
         
         result = pipeline.process_post(post)
         results.append(result.model_dump() if hasattr(result, "model_dump") else result)
@@ -92358,12 +93525,12 @@ def run_agentic_pipeline(
             encoding="utf-8"
         )
     
-    print(f"\n[{_ts()}] 💾 결과 저장 완료: {output_path}", file=sys.stderr)
+    print(f"\n[{_ts()}] 결과 저장 완료: {output_path}", file=sys.stderr)
     
     # Summary
     relevant = sum(1 for r in results if r.get("is_relevant"))
     identified = sum(1 for r in results if r.get("novel_identity", {}).get("official_title"))
-    print(f"\n[{_ts()}] 📌 Summary:", file=sys.stderr)
+    print(f"\n[{_ts()}] Summary:", file=sys.stderr)
     print(f"   Total: {len(results)}", file=sys.stderr)
     print(f"   Relevant: {relevant}", file=sys.stderr)
     print(f"   Identified: {identified}", file=sys.stderr)

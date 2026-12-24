@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional
 
+from ..domain.confidence import confidence_rank
+
 
 _NOVEL_DOMAINS = {"novel_literature", "novel_work"}
 
@@ -451,8 +453,7 @@ def _build_arbiter_overlay(
     lines.extend(_build_domain_overlay(ctx))
 
     def _confidence_rank(conf: Any) -> int:
-        c = _norm(conf)
-        return {"none": 0, "low": 1, "medium": 2, "high": 3, "max": 4}.get(c, 0)
+        return confidence_rank(_norm(conf))
 
     def _extract_decoder_title_and_conf(decoder: Optional[Dict[str, Any]]) -> tuple[str, int]:
         if not isinstance(decoder, dict):

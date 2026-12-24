@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from llm_batch.agentic_pipeline import AgenticPipeline  # noqa: E402
 from llm_batch.domain.batch_context import BatchContextMemory  # noqa: E402
 from llm_batch.grounding.candidate_audit import apply_weak_public_title_bridge_guard  # noqa: E402
+from llm_batch.grounding.reviewed_work_details import ReviewedWorkDetail  # noqa: E402
 from llm_batch.experts.decoder import (  # noqa: E402
     DecoderExpert,
     is_snippet_artifact_title_expansion,
@@ -4183,6 +4184,65 @@ class TitleLeadSearchInferredGuardTest(unittest.TestCase):
 
         self.assertTrue(mcp.calls)
         self.assertEqual(recovered, "https://page.kakao.com/content/66692543")
+
+    def test_held_alias_recalls_exact_detail_after_episode_link(self):
+        pipeline = AgenticPipeline(llm=DummyLLM(), mcp=CountingSearchMCP(), max_iterations=2)
+        title = "망겜의 성기사"
+        official_url = "https://www.munpia.com/novel/detail/132527"
+        viewer_url = "https://novelpia.com/viewer/5134451"
+        post = PostInput(
+            post_id=11718101,
+            title="망겜성은 이태동이 황건욱을 만난 회차 질문",
+            author="ㅇㅇ",
+            content_blocks=[ContentBlock(type="text", text="황건욱과 이태동이 같이 나온 회차")],
+            comments=[],
+        )
+        ctx = ConversationContext(post_id=post.post_id, post_data=pipeline._post_to_dict(post), comments=[])
+        ctx.search_results = [
+            {"title": "소설 약칭 모음", "content": "망겜성 = 망겜의 성기사", "url": "https://example.com/aliases"},
+            {"title": "망겜의 성기사", "content": "이태동과 황건욱", "url": "https://example.org/characters"},
+            {"title": "고속도루 단편선", "content": "인용된 회차", "url": viewer_url},
+        ]
+        ctx.fetched_page_info = [{
+            "url": official_url,
+            "structured_info": {"title": title, "page_type": "novel_page", "content_status": "active"},
+        }]
+        ctx.verified_character_work_links = [
+            {"character": "이태동", "title": title, "url": "https://example.org/characters"},
+        ]
+        wiki_url = "https://namu.wiki/w/망겜의%20성기사"
+        candidate = DetectedTitle(
+            official_title=title, alias_or_mention="망겜성", heretic_url=wiki_url,
+            page_type="wiki", source_tier="mixed",
+        )
+        # The alias list and an unrelated episode alone cannot rescue the title.
+        character_source = ctx.search_results.pop(1)
+        with patch.object(pipeline, "_search_with_meta") as search:
+            resolved, confidence, flags = pipeline._guard_official_title_precision(
+                ctx=ctx, official_title=title, confidence="High", title_candidates=[candidate], vf_result={},
+            )
+        search.assert_not_called()
+        self.assertEqual((resolved, confidence), (None, "Low"))
+        self.assertIn("wiki_only_title_blocked", flags)
+        self.assertEqual(candidate.heretic_url, wiki_url)
+        ctx.search_results.insert(1, character_source)
+
+        result = {"title": "망겜의 성기사 - 문피아", "url": official_url, "content": "검미성 장편 연재"}
+        with patch.dict(os.environ, {"PIPELINE_CORRECTED_TITLE_URL_RECOVERY_SEARCHES": "3"}), patch.object(
+            pipeline, "_search_with_meta", side_effect=[([], {}), ([], {}), ([result], {})]
+        ) as search:
+            resolved, confidence, flags = pipeline._guard_official_title_precision(
+                ctx=ctx, official_title=title, confidence="High", title_candidates=[candidate], vf_result={},
+            )
+
+        self.assertEqual(search.call_count, 3)
+        self.assertEqual(search.call_args.args, (f"{title} [연재본]",))
+        self.assertEqual(search.call_args.kwargs, {"purpose": "held_alias_candidate_official_pair_recall"})
+        self.assertEqual((resolved, confidence), (title, "High"), flags)
+        self.assertIn("wiki_only_title_official_detail_recovered", flags)
+        self.assertEqual(candidate.heretic_url, official_url)
+        self.assertEqual(candidate.reference_role, "candidate")
+        self.assertFalse(candidate.locked)
 
     def test_direct_image_anchor_allows_search_inferred_alias_nonwork_context(self):
         pipeline = build_pipeline()
@@ -9816,6 +9876,254 @@ class TitleLeadSearchInferredGuardTest(unittest.TestCase):
         self.assertEqual(state["scope"]["scope_kind"], "current_work")
         self.assertIn("body_verified_work_candidate_bridge", state["scope"]["direct_bridge_sources"])
 
+    def test_author_body_question_is_dispatched_before_title_address(self):
+        calls = []
+
+        def search_fn(query, purpose=""):
+            calls.append((query, purpose))
+            return []
+
+        orchestrator = Orchestrator(experts={}, search_fn=search_fn)
+        ctx = ConversationContext(
+            post_id=11226413,
+            post_data={
+                "title": "중요) 장삐들아 급함",
+                "content_blocks": [
+                    {"type": "text", "text": "헌터대장장이 볼만함?"},
+                    {"type": "image", "url": "https://example.test/image.png"},
+                    {"type": "text", "text": "- dc official App"},
+                ],
+            },
+            comments=["몸파는용가리보다 별로야", "대장장이 아니고 가챠긴 한데 볼만함"],
+        )
+        ctx.set_expert_output(ExpertType.GATEKEEPER, {
+            "post_type": "recommendation",
+            "context_clues": {"is_asking_recommendation": True},
+            "detected_entities": {"possible_titles": ["헌터대장장이", "장삐들아"]},
+        })
+        ctx.set_expert_output(ExpertType.DISCOURSE, {"discourse_analysis": {
+            "primary_domain": "novel_literature",
+            "intent": "request_recommendation",
+            "target_kind": "work",
+            "domain_evidence": ["헌터대장장이", "볼만함"],
+            "semantic_seed_review": {"is_specific_work_discussion": True},
+        }})
+        requests = [
+            {"purpose": "title_anchor_official_probe", "query": 'site:novelpia.com/novel "장삐들아"', "priority": 0},
+            {"purpose": "platform_title_search", "query": "장삐들아 노벨피아", "priority": 0},
+            {"purpose": "title_search_community", "query": "헌터대장장이 웹소설", "priority": 1},
+        ]
+        reviewed = ReviewedWorkDetail(
+            "헌터대장장이", "헌터들이 집착하는 유일 대장장이가 되었다", "오직꾸레",
+            "https://novelpia.com/novel/380288", r"\S", surface_in_body=True,
+        )
+        with patch.dict(os.environ, {"PIPELINE_SEARCH_CONCURRENCY": "2"}):
+            orchestrator._execute_searches(
+                requests, ctx.post_id, ctx=ctx, initial_typed_title_only=True, reviewed_work=reviewed,
+            )
+            orchestrator._execute_searches(requests, ctx.post_id, ctx=ctx)
+
+        self.assertEqual(calls[0], ("헌터대장장이 웹소설", "official_title_verify"))
+        self.assertIn((
+            'site:novelpia.com "헌터들이 집착하는 유일 대장장이가 되었다" "오직꾸레"',
+            "reviewed_work_detail_verify",
+        ), calls)
+        self.assertFalse(any("장삐들아" in query for query, _ in calls))
+        self.assertFalse(any("몸파는용가리" in query for query, _ in calls))
+
+    def test_author_body_priority_does_not_retarget_real_titles_or_general_requests(self):
+        orchestrator = Orchestrator(experts={})
+        cases = (
+            ("질문) 별을 읽는 왕자", [{"type": "text", "text": "헌터대장장이 볼만함?"}], []),
+            ("장갤럼들아 질문", [{"type": "text", "text": "헌터대장장이 같은 웹소설 추천 좀"}], []),
+            ("장갤럼들아 질문", [{"type": "text", "text": "헌터대장장이랑 별을 읽는 왕자 중 뭐가 볼만함?"}], []),
+            ("장갤럼들아 질문", [{"type": "text", "text": "> 헌터대장장이 볼만함?"}], []),
+            ("장갤럼들아 질문", [{"type": "text", "text": "헌터대장장이 볼만함?", "from_ocr": True}], []),
+            ("장갤럼들아 질문", [{"type": "text", "text": "안녕"}], ["헌터대장장이 볼만함?"]),
+        )
+        for title, content, comments in cases:
+            with self.subTest(title=title, content=content, comments=comments):
+                ctx = ConversationContext(
+                    post_id=1, post_data={"title": title, "content_blocks": content}, comments=comments,
+                )
+                self.assertIsNone(orchestrator._body_led_work_question_search_anchor(ctx))
+
+    def test_reading_alias_in_body_outranks_audience_term_in_title(self):
+        calls = []
+
+        def search_fn(query, purpose=""):
+            calls.append((query, purpose))
+            return []
+
+        orchestrator = Orchestrator(experts={}, search_fn=search_fn)
+        ctx = ConversationContext(
+            post_id=10564672,
+            post_data={"title": "개장빙들 댓글대문에 몰입안대 ㅡㅡ", "content_blocks": [
+                {"type": "text", "text": "회모장 장점적어달랫는대 재네가 저러케 달아서"},
+                {"type": "text", "text": "지굼초반부 보는중인대 게속 루즈하게느껴지잔아.."},
+            ]},
+            comments=[],
+        )
+        ctx.set_expert_output(ExpertType.DISCOURSE, {"discourse_analysis": {
+            "primary_domain": "novel_literature", "intent": "express_opinion", "target_kind": "unknown",
+            "is_association_not_discussion": False, "domain_evidence": ["회모장", "초반부"],
+            "semantic_seed_review": {"is_specific_work_discussion": False, "recommended_target_kind": "work"},
+        }})
+        requests = [
+            {"query": 'site:novelpia.com/novel "개장빙들"', "purpose": "title_anchor_official_probe", "priority": 0},
+            {"query": "개장빙 리뷰", "purpose": "title_search_community", "priority": 0},
+            {"query": "개장빙들댓글대문에", "purpose": "alias_raw_probe", "priority": 0},
+            {"query": "회모장 웹소설", "purpose": "official_title_verify", "priority": 2},
+        ]
+        orchestrator._execute_searches(requests, ctx.post_id, ctx=ctx, initial_typed_title_only=True)
+        self.assertEqual(calls[0], ("회모장 웹소설", "official_title_verify"))
+        self.assertFalse(any("개장빙" in query for query, _ in calls))
+
+    def test_audience_title_body_probe_requires_literal_reading_and_domain_evidence(self):
+        orchestrator = Orchestrator(experts={})
+        title = "장붕이들 댓글 때문에 몰입이 안 됨"
+        discourse = {
+            "primary_domain": "novel_literature", "intent": "express_opinion", "target_kind": "unknown",
+            "is_association_not_discussion": False, "domain_evidence": ["회모장"],
+        }
+        for blocks, evidence in (
+            ([{"type": "text", "text": "회모장 연재 공지 봤음"}], ["회모장"]),
+            ([{"type": "text", "text": "회모장 초반 읽는 중", "from_ocr": True}], ["회모장"]),
+            ([{"type": "text", "text": "> 회모장 초반 읽는 중"}], ["회모장"]),
+            ([{"type": "text", "text": "회모장 읽는 중이고 다른 작품이랑 비교 중"}], ["회모장"]),
+            ([{"type": "text", "text": "회모장 초반 읽는 중"}], ["허위작품"]),
+        ):
+            with self.subTest(blocks=blocks, evidence=evidence):
+                ctx = ConversationContext(post_id=1, post_data={"title": title, "content_blocks": blocks}, comments=[])
+                ctx.set_expert_output(ExpertType.DISCOURSE, {
+                    "discourse_analysis": {**discourse, "domain_evidence": evidence},
+                })
+                self.assertIsNone(orchestrator._body_led_work_question_search_anchor(ctx))
+
+    def _character_age_search_context(
+        self, title, *, body=(), characters=("세진",), domain="novel_literature",
+        intent="express_opinion", target_kind="character", is_noise=False,
+        post_type="work_discussion", domain_confidence="medium", title_body_consistency=True,
+        is_association_not_discussion=False,
+    ):
+        ctx = ConversationContext(
+            post_id=10646264, post_data={"title": title, "content_blocks": list(body)}, comments=[],
+        )
+        ctx.set_expert_output(ExpertType.GATEKEEPER, {
+            "is_noise": is_noise, "post_type": post_type,
+            "detected_entities": {"possible_titles": ["세진"], "possible_characters": list(characters)},
+            "key_terms": ["세진", "27살"],
+        })
+        ctx.set_expert_output(ExpertType.DISCOURSE, {"discourse_analysis": {
+            "primary_domain": domain, "domain_confidence": domain_confidence, "intent": intent,
+            "target_kind": target_kind, "is_coherent": True, "title_body_consistency": title_body_consistency,
+            "is_association_not_discussion": is_association_not_discussion,
+            "semantic_seed_review": {"is_specific_work_discussion": False},
+        }})
+        return ctx
+
+    def test_character_age_probe_dispatches_before_weak_title_queries_without_promoting_the_seed(self):
+        calls = []
+
+        def search_fn(query, purpose=""):
+            calls.append((query, purpose))
+            return []
+
+        orchestrator = Orchestrator(experts={}, search_fn=search_fn)
+        ctx = self._character_age_search_context(
+            "근데 세진이는 꼴리기엔 27살이잖아",
+            body=[{"type": "text", "text": "상했자나...."}],
+        )
+        ordinary = [
+            {"query": '"세진" 웹소설 리뷰', "purpose": "title_search_community", "priority": -2},
+            {"query": "27살이잖아 노벨피아", "purpose": "platform_title_search", "priority": -2},
+        ]
+        self.assertFalse(orchestrator._title_search_intent_permit(ctx)[0])
+        with patch.dict(os.environ, {"LLM_MAX_SEARCH_QUERIES": "1"}):
+            orchestrator._execute_searches(ordinary, ctx.post_id, ctx=ctx, initial_typed_title_only=True)
+            orchestrator._execute_searches([], ctx.post_id, ctx=ctx, initial_typed_title_only=True)
+        self.assertEqual(calls, [('"세진" "27세" 웹소설', "character_age_probe")])
+        self.assertFalse(orchestrator._title_search_intent_permit(ctx)[0])
+
+    def test_character_age_probe_passes_search_evidence_after_live_image_noise_override(self):
+        query = '"세진" "27세" 웹소설'
+        calls = []
+        candidate_url = "https://namu.wiki/w/마법소녀ㄴ은%20은퇴하고%20싶다"
+
+        def search_fn(request_query, purpose=""):
+            calls.append((request_query, purpose))
+            return [{
+                "title": "마법소녀ㄴ은 은퇴하고 싶다 - 나무위키",
+                "url": candidate_url,
+                "content": "웹소설 등장인물 세진은 27세다.",
+            }]
+
+        orchestrator = Orchestrator(experts={}, search_fn=search_fn)
+        decisions = (
+            {"target_kind": "work", "domain_confidence": "high"},
+            {"target_kind": "character", "intent": "make_joke", "title_body_consistency": False},
+        )
+        for decision in decisions:
+            with self.subTest(decision=decision):
+                calls.clear()
+                ctx = self._character_age_search_context(
+                    "근데 세진이는 꼴리기엔 27살이잖아",
+                    body=[
+                        {"type": "text", "text": "[이미지 OCR] ???"},
+                        {"type": "text", "text": "상했자나...."},
+                    ],
+                    post_type="image_post", **decision,
+                )
+                with patch.dict(os.environ, {"LLM_MAX_SEARCH_QUERIES": "1"}):
+                    rows = orchestrator._execute_searches([], ctx.post_id, ctx=ctx, initial_typed_title_only=True)
+                self.assertEqual(calls, [(query, "character_age_probe")])
+                self.assertEqual(ctx.add_search_results(rows), 1)
+                self.assertEqual(ctx.search_results[0]["url"], candidate_url)
+                self.assertTrue(ctx.search_results[0]["_evidence_id"])
+                self.assertFalse(orchestrator._title_search_intent_permit(ctx)[0])
+
+    def test_character_age_probe_rejects_unbound_age_and_nonfiction(self):
+        orchestrator = Orchestrator(experts={}, search_fn=lambda *_: self.fail("unexpected search"))
+        cases = (
+            ("세진이는 27살이잖아", {"domain": "daily_life"}),
+            ("세진이는 27살이잖아", {"target_kind": "person"}),
+            ("세진이는 27살이잖아", {"intent": "community_banter"}),
+            ("세진이는 27살이잖아", {"is_noise": True}),
+            ("세진이는 27살이잖아", {
+                "post_type": "image_post", "target_kind": "work", "domain_confidence": "low",
+            }),
+            ("세진이는 27살이잖아", {
+                "post_type": "image_post", "target_kind": "work", "domain_confidence": "high", "is_noise": True,
+            }),
+            ("세진이는 27살이잖아", {"intent": "make_joke", "is_association_not_discussion": True}),
+            ("세진이는 27살이잖아", {
+                "title_body_consistency": False,
+                "body": [{"type": "text", "text": "아래 내용은 원래 제목과 관계가 없는 별개의 일상 글이다."}],
+            }),
+            ("세진이는 나이가 궁금함", {
+                "title_body_consistency": False, "body": [{"type": "text", "text": "세진이는 27살"}],
+            }),
+            ("27살이잖아", {}),
+            ("세진이는 좋은데 민수는 27살", {}),
+            ("세진이랑 민수는 27살", {"characters": ("세진", "민수")}),
+            ("김세진이는 27살이잖아", {}),
+            ("세진이는 27화가 제일 재밌음", {}),
+            ("세진이는 27세기가 배경인 소설", {}),
+            ("세진이는 27살이 아니야", {}),
+            ("세진이는 27살, 민수는 30살", {}),
+            ("세진이는 누군지 궁금함. 27살이라더라", {}),
+            ("친구가 “세진이는 27살”이라고 함", {}),
+            ("세진이는 나이가 궁금함", {"body": [{"type": "text", "text": "세진이는 27살", "from_ocr": True}]}),
+        )
+        spoofed = [{"query": '"세진" "27세" 웹소설', "purpose": "character_age_probe", "priority": 0}]
+        for title, overrides in cases:
+            with self.subTest(title=title, overrides=overrides):
+                ctx = self._character_age_search_context(title, **overrides)
+                self.assertIsNone(orchestrator._character_age_search_query(ctx))
+                self.assertEqual(orchestrator._execute_searches(
+                    spoofed, ctx.post_id, ctx=ctx, initial_typed_title_only=True,
+                ), [])
+
     def test_title_led_evaluation_preserves_site_scoped_official_probe_under_recommendation_budget(self):
         calls = []
 
@@ -12422,6 +12730,80 @@ class TitleLeadSearchInferredGuardTest(unittest.TestCase):
                 verification_result=verification_result,
             )
         )
+
+    def test_glued_known_work_alias_allows_one_search_after_semantic_demotion(self):
+        class StaticDiscourse:
+            def __init__(self, lead, reasoning):
+                self.lead = lead
+                self.reasoning = reasoning
+
+            def analyze(self, *_args, **_kwargs):
+                return {
+                    "discourse_analysis": {
+                        "primary_domain": "novel_literature",
+                        "domain_confidence": "high",
+                        "intent": "express_opinion",
+                        "speech_act": "opinion",
+                        "target_kind": "unknown",
+                        "is_coherent": True,
+                        "title_body_consistency": True,
+                        "is_association_not_discussion": False,
+                        "domain_evidence": [self.lead, "미래가 벌써 보이네", "시동걸 정도면"],
+                        "reasoning": self.reasoning,
+                        "title_novel_terms": [],
+                        "search_suggestions": [{"query": "즉사무림 웹소설", "priority": 2}],
+                        "semantic_seed_review": {
+                            "is_specific_work_discussion": False,
+                            "recommended_target_kind": "work",
+                        },
+                        "semantic_seed_review_context_terms": [self.lead],
+                        "warnings": [
+                            "semantic_seed_review_non_title_terms_removed",
+                            "semantic_seed_review_search_suggestions_removed",
+                            "semantic_seed_review_specific_work_denied",
+                        ],
+                    }
+                }
+
+        cases = [
+            ("즉사무림이유백 미래가 벌써 보이네",
+             "'즉사무림'이라는 작품과 '이유백'이라는 캐릭터/설정이 결합된 형태의 약칭으로 보입니다.",
+             ["즉사무림 이유백"]),
+            ("이유백 미래가 벌써 보이네", "이유백이라는 캐릭터가 보입니다.", []),
+            ("즉사무림최신화 전개 ㄷㄷ", "최신화는 회차를 나타내며 특정 등장인물 언급은 없습니다.", None),
+            ("즉사무림전설 신작 해봄?", "전설은 붙여 쓴 게임 신작 이름의 일부로 보입니다.", []),
+        ]
+        for title, reasoning, expected_queries in cases:
+            with self.subTest(title=title):
+                calls = []
+
+                def search_fn(query, purpose=""):
+                    calls.append((query, purpose))
+                    return []
+
+                orchestrator = Orchestrator(
+                    experts={ExpertType.DISCOURSE: StaticDiscourse(title.split()[0], reasoning)},
+                    search_fn=search_fn,
+                )
+                ctx = orchestrator.process(
+                    post_data={
+                        "post_id": 11718064,
+                        "title": title,
+                        "content_blocks": [{"type": "text", "text": "벌써 시동걸 정도면 ㄷㄷ"}],
+                    },
+                    comments=[],
+                    rules_config={},
+                )
+
+                queries = [query for query, _purpose in calls]
+                if expected_queries is None:
+                    # This title still has a legacy plot-reaction search route.
+                    self.assertNotIn("즉사무림 최신화", queries)
+                else:
+                    self.assertEqual(queries, expected_queries)
+                self.assertEqual(bool(orchestrator._glued_work_alias_search_probe(ctx)), bool(expected_queries))
+                self.assertTrue(orchestrator._has_discourse_semantic_seed_demotion(ctx))
+                self.assertIsNone(ctx.get_expert_output(ExpertType.ARBITER))
 
     def test_title_body_official_search_probe_bypasses_semantic_seed_demotion_only_for_work_blurb(self):
         orchestrator = Orchestrator(experts={})

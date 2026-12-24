@@ -19884,6 +19884,375 @@ class AgenticPipelineReworkTest(unittest.TestCase):
             )
         )
 
+    def test_canonical_suspect_override_preserves_source_bound_candidate_for_audit(self):
+        pipeline = _build_pipeline()
+        current = "악역의 엔딩은"
+        replacement = "디어 마이 매드 허니(Dear My Mad Honey)"
+        post = PostInput(
+            post_id=10986209,
+            title="악엔 에스텔도 흑화루트 나왔으면 좋겠음",
+            author="ㅇㅇ",
+            content_blocks=[ContentBlock(type="text", text="세레피나랑 레비나가 매력 있고 라빈이 각성해야됨")],
+            comments=[],
+        )
+        ctx = ConversationContext(post_id=post.post_id, post_data=pipeline._post_to_dict(post), comments=[])
+        ctx.verified_character_work_links = [{"abbreviation": "악엔", "title": current, "source": "decoder"}]
+        ctx.suspected_titles = [{"title": current, "confidence": 0.9, "source": "decoder"}]
+        ctx.search_results = [
+            {
+                "title": current,
+                "content": "웹소설 악역의 엔딩은 등장인물 에스텔 세레피나 레비나 라빈. 약칭 악엔.",
+                "url": "https://namu.wiki/w/악역의%20엔딩은",
+            },
+            {
+                "title": "악엔 이야기",
+                "content": "악엔 에스텔의 이야기",
+                "url": "https://gall.dcinside.com/mgallery/board/view/?id=genrenovel&no=10986209",
+            },
+            {
+                "title": replacement,
+                "url": "https://www.webtoonguide.com/ko/db/content-info/4476078",
+                "content": "에스텔이 언급된 웹툰.",
+            },
+        ]
+        ctx.set_expert_output(ExpertType.DECODER, {
+            "decoded_terms": [{"original": "악엔", "best_match": {"title": current, "confidence": "high"},
+                               "grounding": {"anchor_type": "title_mention"}}],
+            "overall_best_match": {"title": current, "confidence": "high"},
+        })
+        ctx.set_expert_output(ExpertType.ARBITER, {"final_decision": {
+            "is_relevant": True, "is_novel_discussion": True, "official_novel_title": current,
+            "confidence": "Max", "discussion_type": "character_talk",
+        }})
+        ctx.set_expert_output(ExpertType.VERIFIER, {"verification_result": {
+            "is_relevant": True, "is_novel_discussion": True,
+            "novel_identity": {"official_title": current},
+            "relation_judgment": {"discussion_target": "specific_work", "promotion_decision": "allow"},
+        }})
+
+        # Record the competitor chosen by the late canonical ranker in the worker trace.
+        with patch.object(pipeline, "_select_best_canonical_rescue_candidate", return_value={
+            "title": replacement, "rescue": {"strong": True}, "score": 10,
+        }):
+            result = pipeline._context_to_output(ctx)
+
+        self.assertIsNone(result.identity.novel_identity)
+        self.assertFalse(result.identity.title_resolution_allowed)
+        holds = [item for item in result.identity.candidate_preservation_sources or []
+                 if item.get("preservation_role") == "source_bound_canonical_suspect_hold"]
+        self.assertEqual([item["official_title"] for item in holds], [current])
+        self.assertEqual(holds[0]["alias_or_mention"], "악엔")
+        self.assertFalse(holds[0]["supports_publish"])
+        self.assertNotIn("heretic_url", holds[0])
+        self.assertEqual(holds[0]["promotion_policy"], "hold_without_promotion")
+
+        link = ctx.verified_character_work_links[0]
+        with patch.object(ctx, "verified_character_work_links", [{**link, "_weak_match": True}]):
+            self.assertIsNone(pipeline._source_bound_canonical_suspect_hold(ctx, current))
+        with patch.object(ctx, "post_data", {**ctx.post_data, "title": "에스텔 흑화루트 나왔으면 좋겠음"}):
+            self.assertIsNone(pipeline._source_bound_canonical_suspect_hold(ctx, current))
+
+    def test_contested_snippet_alias_hold_requires_matching_fetched_title(self):
+        pipeline = _build_pipeline()
+        title = "악역의 엔딩은"
+        url = "https://novelpia.com/novel/366785"
+        ctx = ConversationContext(post_id=10986209, post_data={"title": "악엔 에스텔도 흑화루트 나왔으면 좋겠음"}, comments=[])
+        ctx.canonical_title_lock = title
+        ctx.llm_snippet_analysis = {"identified_title": title, "abbreviation_mappings": [{"abbrev": "악엔", "full": title}]}
+        ctx.search_results = [{"title": title, "url": url, "content": "언덕궁뎅이 작가의 웹소설"}]
+        alias = pipeline._snippet_canonical_locked_alias(ctx, title)
+        self.assertEqual(alias, "악엔")
+        ctx._heretic_official_url_lock_url = url
+        ctx._heretic_official_url_lock_title_norm = pipeline._normalize_match_text("악역의 엔딩은 죽음뿐")
+        self.assertIsNone(pipeline._source_bound_canonical_suspect_hold(ctx, title, locked_snippet_alias=alias))
+        ctx._heretic_official_url_lock_title_norm = pipeline._normalize_match_text(title)
+        held = pipeline._source_bound_canonical_suspect_hold(ctx, title, locked_snippet_alias=alias)
+        self.assertEqual(held["official_title"], title)
+        self.assertEqual(held["alias_or_mention"], alias)
+        self.assertNotIn("heretic_url", held)
+        self.assertIsNone(pipeline._source_bound_canonical_suspect_hold(ctx, title, locked_snippet_alias="에스"))
+
+    def test_verifier_character_suffix_correction_uses_exact_official_detail_for_held_candidate(self):
+        pipeline = _build_pipeline()
+        title = "악역의 엔딩은"
+        previous = f"{title} 에스텔"
+        url = "https://novelpia.com/novel/366785"
+        competitor = DetectedTitle(official_title="악역의 엔딩은 죽음뿐", heretic_url="https://novelpia.com/novel/199")
+        ctx = ConversationContext(post_id=10986209, post_data={
+            "title": "악엔 에스텔도 흑화루트 나왔으면 좋겠음",
+            "content_blocks": [{"type": "text", "text": "세레피나랑 레비나가 매력 있고 라빈이 각성해야됨"}],
+        }, comments=[])
+        ctx.set_expert_output(ExpertType.GATEKEEPER, {"detected_entities": {"possible_characters": ["에스텔"]}})
+        verification = {
+            "is_relevant": True, "is_novel_discussion": True,
+            "novel_identity": {"official_novel_title": title, "confidence": "Low"},
+            "grounding_check": {"anchor_found": "character_mention"},
+            "relation_judgment": {"discussion_target": "specific_work", "promotion_decision": "allow"},
+        }
+        ctx._verifier_search_title_correction = (previous, title)
+        held = DetectedTitle(official_title=previous, source_tier="llm_only")
+        rows = [
+            {"title": "악역의 엔딩은 죽음뿐", "url": competitor.heretic_url},
+            {"title": "노벨피아 - 웹소설로 꿈꾸는 세상! - 악역의 엔딩은", "url": url},
+        ]
+        fetched = {
+            "url": url, "final_url": url,
+            "fetch_transport_provenance": {
+                "requested_url": url, "final_url": url, "method": "crawl4ai", "redirected": False, "status_code": 200,
+            },
+            "structured_info": {"title": title, "author": "언덕궁뎅이", "page_type": "novel_page", "content_status": "active"},
+        }
+        with patch.object(pipeline, "_search", return_value=rows) as search, patch.object(
+            pipeline.mcp, "fetch", return_value=fetched, create=True,
+        ) as fetch:
+            result = pipeline._verify_held_candidate_title_correction(ctx, verification, [held, competitor])
+        self.assertEqual(result, (previous, title, url, "언덕궁뎅이"))
+        self.assertIn(f'"{title}"', search.call_args.args[0])
+        fetch.assert_called_once_with(url)
+        self.assertEqual(ctx.search_results, [])
+        self.assertFalse(getattr(ctx, "fetched_page_info", None))
+
+        ctx._verifier_held_official_detail_probe = None
+        ctx._verifier_held_official_detail_fetch = None
+        with patch.object(pipeline, "_search", return_value=rows), patch.object(
+            pipeline.mcp, "fetch", return_value={**fetched, "structured_info": {
+                **fetched["structured_info"], "title": competitor.official_title,
+            }}, create=True,
+        ):
+            self.assertIsNone(pipeline._verify_held_candidate_title_correction(ctx, verification, [held]))
+        ctx._verifier_held_official_detail_probe = None
+        ctx._verifier_held_official_detail_fetch = None
+        with patch.object(pipeline, "_search") as search:
+            self.assertIsNone(pipeline._verify_held_candidate_title_correction(ctx, verification, [competitor]))
+        search.assert_not_called()
+
+        post = PostInput(
+            post_id=10986209, title=f"{title} 에스텔도 흑화루트 나왔으면 좋겠음", author="ㅇㅇ", comments=[],
+            content_blocks=[ContentBlock(type="text", text="세레피나랑 레비나가 매력 있고 라빈이 각성해야됨")],
+        )
+        ctx.post_data = pipeline._post_to_dict(post)
+        ctx.verified_character_work_links = [{"abbreviation": "악엔", "title": title, "source": "decoder"}]
+        ctx.search_results = [{
+            "title": title, "content": "등장인물 에스텔 세레피나 레비나 라빈. 약칭 악엔.",
+            "url": "https://namu.wiki/w/악역의%20엔딩은",
+        }]
+        ctx.set_expert_output(ExpertType.DECODER, {
+            "decoded_terms": [{"original": "악엔", "best_match": {"title": previous, "confidence": "high"},
+                               "grounding": {"anchor_type": "title_mention"}}],
+            "overall_best_match": {"title": previous, "confidence": "high"},
+        })
+        ctx.set_expert_output(ExpertType.VERIFIER, {"verification_result": verification})
+        ctx.set_expert_output(ExpertType.ARBITER, {"final_decision": {
+            "is_relevant": True, "is_novel_discussion": True, "discussion_type": "character_talk",
+            "official_novel_title": title, "confidence": "Low",
+        }})
+        with patch.object(pipeline, "_annotate_work_references", return_value=(
+            [held, competitor], None, [held, competitor], None,
+        )), patch.object(pipeline, "_search", side_effect=lambda query, purpose="":
+            rows if purpose == "official_title_verify" else []
+        ), patch.object(
+            pipeline.mcp, "fetch", return_value=fetched, create=True,
+        ):
+            result = pipeline._context_to_output(ctx)
+
+        self.assertIsNone(result.identity.novel_identity)
+        self.assertFalse(result.identity.title_resolution_allowed)
+        self.assertIn(title, [candidate.official_title for candidate in result.identity.title_candidates])
+        self.assertNotIn(previous, [candidate.official_title for candidate in result.identity.title_candidates])
+        self.assertIn(competitor.official_title, [candidate.official_title for candidate in result.identity.title_candidates])
+        receipt = result.identity.candidate_ledger["verifier_held_title_correction"]
+        self.assertEqual(receipt, {
+            "original_title": previous, "corrected_title": title, "official_url": url,
+            "official_author": "언덕궁뎅이", "supports_publish": False,
+        })
+        self.assertTrue(any(
+            source.get("official_title") == title and source.get("heretic_url") == url
+            and source.get("supports_publish") is False
+            for source in result.identity.candidate_preservation_sources
+        ))
+
+    def test_verifier_alias_fetched_candidate_survives_hold_for_a_competing_title(self):
+        pipeline = _build_pipeline()
+        title = "악역의 엔딩은"
+        alias = "악엔"
+        url = "https://novelpia.com/novel/366785"
+        author = "언덕궁뎅이"
+        post = PostInput(
+            post_id=10986209, title=f"{alias} 에스텔도 흑화루트 나왔으면 좋겠음", author="ㅇㅇ", comments=[],
+            content_blocks=[ContentBlock(type="text", text="세레피나랑 레비나가 매력 있고 라빈이 각성해야됨")],
+        )
+        ctx = ConversationContext(post_id=post.post_id, post_data=pipeline._post_to_dict(post), comments=[])
+        ctx.llm_snippet_analysis = {
+            "identified_title": title,
+            "entity_role_hints": [{"term": alias, "role": "work_alias", "resolved_to": title}],
+        }
+        ctx.search_results = [{"title": f"노벨피아 - 웹소설로 꿈꾸는 세상! - {title}", "url": url}]
+        ctx.fetched_page_info = [{
+            "url": url, "final_url": url,
+            "fetch_transport_provenance": {
+                "requested_url": url, "final_url": url, "method": "crawl4ai", "redirected": False, "status_code": 200,
+            },
+            "structured_info": {"title": title, "author": author, "page_type": "novel_page", "content_status": "active"},
+        }]
+        verification = {
+            "is_relevant": True, "is_novel_discussion": True,
+            "novel_identity": {"official_novel_title": title, "heretic_url": url, "confidence": "High"},
+            "grounding_check": {"anchor_found": "character_mention", "matched_alias": alias},
+            "relation_judgment": {"relation_type": "explicit_alias", "discussion_target": "specific_work", "promotion_decision": "allow"},
+        }
+
+        candidate, actual_author = pipeline._verified_held_alias_candidate(ctx, verification)
+        self.assertEqual((candidate.official_title, candidate.heretic_url, actual_author), (title, url, author))
+        self.assertEqual(candidate.reference_role, "candidate")
+        self.assertIsNone(pipeline._verified_held_alias_candidate(ctx, {
+            **verification, "novel_identity": {**verification["novel_identity"], "official_novel_title": f"{title} 죽음뿐"},
+        }))
+        with patch.object(ctx, "fetched_page_info", [{
+            **ctx.fetched_page_info[0], "structured_info": {
+                **ctx.fetched_page_info[0]["structured_info"], "title": f"{title} 죽음뿐",
+            },
+        }]):
+            self.assertIsNone(pipeline._verified_held_alias_candidate(ctx, verification))
+        with patch.object(ctx, "post_data", {**ctx.post_data, "title": "흑화루트 나왔으면 좋겠음"}):
+            self.assertIsNone(pipeline._verified_held_alias_candidate(ctx, verification))
+
+        competing = DetectedTitle(official_title="마녀의 샘3 흑화루트이후(팬메이드)", heretic_url="https://www.joara.com/book/1253773")
+        ctx.set_expert_output(ExpertType.VERIFIER, {"verification_result": verification})
+        ctx.set_expert_output(ExpertType.ARBITER, {"final_decision": {
+            "is_relevant": True, "is_novel_discussion": True, "discussion_type": "character_talk",
+            "official_novel_title": title, "confidence": "Low",
+        }})
+        with patch.object(pipeline, "_annotate_work_references", return_value=(
+            [competing], None, [], None,
+        )):
+            result = pipeline._context_to_output(ctx)
+        self.assertIsNone(result.identity.novel_identity)
+        self.assertFalse(result.identity.title_resolution_allowed)
+        self.assertIn(title, [item.official_title for item in result.identity.title_candidates or []])
+        self.assertTrue(any(
+            source.get("official_title") == title and source.get("heretic_url") == url
+            and source.get("supports_publish") is False
+            for source in result.identity.candidate_preservation_sources
+        ))
+        self.assertEqual(result.identity.candidate_ledger["verifier_held_alias_candidate"], {
+            "official_title": title, "official_url": url, "official_author": author,
+            "alias": alias, "supports_publish": False,
+        })
+
+        no_url_ctx = ConversationContext(post_id=post.post_id, post_data=pipeline._post_to_dict(post), comments=[])
+        no_url_ctx.llm_snippet_analysis = {"identified_title": None}
+        no_url_ctx.search_results = [{
+            "title": f"{title} - 나무위키",
+            "url": "https://namu.wiki/w/%EC%95%85%EC%97%AD%EC%9D%98%20%EC%97%94%EB%94%A9%EC%9D%80",
+            "content": f"한국의 판타지 소설. 작가는 {author}. 약칭은 {alias}이다. 2. 줄거리",
+        }]
+        verification_without_url = {
+            **verification, "novel_identity": {"official_novel_title": title, "confidence": "High"},
+        }
+        with patch.object(pipeline, "_search", return_value=ctx.search_results[:1]) as search, patch.object(
+            pipeline.mcp, "fetch", return_value=ctx.fetched_page_info[0], create=True,
+        ) as fetch:
+            found = pipeline._verified_held_alias_candidate(no_url_ctx, verification_without_url)
+            again = pipeline._verified_held_alias_candidate(no_url_ctx, verification_without_url)
+        self.assertEqual(found, (candidate, author))
+        self.assertEqual(again, found)
+        search.assert_called_once_with(f'"{title}" site:novelpia.com', purpose="official_title_verify")
+        fetch.assert_called_once_with(url)
+
+        no_url_ctx.search_results[0]["content"] = f"한국의 판타지 소설. 작가는 {author}."
+        self.assertIsNone(pipeline._verified_held_alias_candidate(no_url_ctx, verification_without_url))
+
+    def test_character_age_search_saves_exact_official_detail_as_review_candidate(self):
+        pipeline = _build_pipeline()
+        title = "마법소녀ㄴ은 은퇴하고 싶다"
+        wiki_url = "https://namu.wiki/w/마법소녀ㄴ은%20은퇴하고%20싶다"
+        official_url = "https://novelpia.com/novel/347507"
+        query = '"세진" "27세" 웹소설'
+        post = PostInput(
+            post_id=10646264, title="근데 세진이는 꼴리기엔 27살이잖아", author="ㅇㅇ", comments=[],
+            content_blocks=[ContentBlock(type="text", text="상했자나....")],
+        )
+        ctx = ConversationContext(post_id=post.post_id, post_data=pipeline._post_to_dict(post), comments=[])
+        ctx.set_expert_output(ExpertType.GATEKEEPER, {
+            "is_noise": False, "post_type": "image_post", "detected_entities": {"possible_characters": ["세진"]},
+        })
+        ctx.set_expert_output(ExpertType.DISCOURSE, {"discourse_analysis": {
+            "primary_domain": "novel_literature", "domain_confidence": "medium", "target_kind": "character",
+            "intent": "make_joke", "is_coherent": True, "is_association_not_discussion": False,
+            "title_body_consistency": False,
+        }})
+        ctx.set_expert_output(ExpertType.ARBITER, {"final_decision": {
+            "is_relevant": False, "is_novel_discussion": True, "discussion_type": "character_talk",
+            "official_novel_title": None, "confidence": "Low",
+        }})
+        ctx.executed_queries = [query]
+        positive = {
+            "title": f"{title} - 나무위키", "url": wiki_url,
+            "content": "웹소설 · 노벨피아/작품 · 나무위키 웹소설 프로젝트. 더 보기 ... 세진.jpg. "
+                       "본작의 주인공. 마법소녀명은 [앨리스]. S랭크 4위. 본작 시작 시점에서 27세 …",
+            "_purpose": "character_age_probe", "_query": query,
+        }
+        recovery_wiki = {
+            **positive,
+            "content": "마법소녀 한세진 - 앨리스 본작의 주인공. 마법소녀명은 [앨리스]. "
+                       "S랭크 4위. 본작 시작 시점에서 27세, 이후 해를 넘기며 28세가 되었으나…",
+            "engine": "naver",
+        }
+        competitor = {
+            **positive, "title": "이세진(TeSTAR)", "url": "https://namu.wiki/w/이세진(TeSTAR)",
+            "content": "카카오페이지 웹소설 데뷔 못 하면 죽는 병 걸림의 등장인물. 세진은 완결 시점에 27세이다.",
+        }
+        official_row = {"title": f"웹소설로 꿈꾸는 세상! - {title} - 노벨피아", "url": official_url}
+        fetched = {
+            "url": official_url,
+            "fetch_transport_provenance": {
+                "requested_url": official_url, "final_url": official_url,
+                "method": "crawl4ai", "redirected": False, "status_code": 200,
+            },
+            "structured_info": {"title": title, "author": "에스필아", "page_type": "novel_page", "content_status": "active"},
+        }
+        with patch.object(pipeline.mcp, "search", return_value={
+            "results": [competitor, recovery_wiki], "same_shard_character_age_recovered": True,
+        }, create=True):
+            rows, _ = pipeline._search_with_meta(query, "character_age_probe")
+        ctx.search_results = [{**row, "_query": query, "_purpose": "character_age_probe"} for row in rows]
+        self.assertTrue(ctx.search_results[-1]["_same_shard_character_age_recovered"])
+        with patch.object(pipeline, "_search", return_value=[official_row]) as search, patch.object(
+            pipeline.mcp, "fetch", return_value=fetched, create=True,
+        ) as fetch:
+            output = pipeline._context_to_output(ctx)
+        search.assert_any_call(f'"{title}" site:novelpia.com', purpose="official_title_verify")
+        fetch.assert_any_call(official_url)
+        self.assertIsNone(output.identity.novel_identity)
+        self.assertFalse(output.identity.title_resolution_allowed)
+        self.assertIn((title, official_url), [(c.official_title, c.heretic_url) for c in output.identity.title_candidates or []])
+        self.assertTrue(any(
+            item.get("official_title") == title and item.get("heretic_url") == official_url
+            and item.get("supports_publish") is False
+            for item in output.identity.candidate_preservation_sources
+        ))
+        receipt = output.identity.candidate_ledger["character_age_official_candidate"]
+        self.assertEqual((receipt["age"], receipt["source_url"], receipt["official_author"]), (27, wiki_url, "에스필아"))
+        self.assertFalse(receipt["supports_publish"])
+        with patch.object(ctx, "search_results", [competitor, positive]):
+            original_candidate, original_receipt = pipeline._character_age_official_candidate(ctx)
+        self.assertEqual((original_candidate.official_title, original_receipt["official_url"]), (title, official_url))
+
+        for bad_rows in (
+            [{**positive, "_purpose": "title_alias_platform_recall"}],
+            [{**positive, "_query": '"다른" "27세" 웹소설'}],
+            [{**positive, "url": "https://namu.wiki/w/다른%20작품"}],
+            [{**positive, "content": "웹소설 · 세진.jpg. 본작의 주인공. 주인공의 형은 27세이다."}],
+            [{**positive, "content": "웹소설 · 세진.jpg. 본작의 주인공. 신소예.jpg. 본작 시작 시점에서 27세."}],
+            [{**positive, "content": "노벨피아에서 연재. 한세진 - 다른 인물 리나 본작의 주인공. 본작 초반 27세."}],
+            [{**positive, "content": "노벨피아 언급. 한세진 - 앨리스 본작의 주인공. 본작 초반 27세."}],
+            [recovery_wiki],
+            [positive, {**positive, "title": "다른 작품", "url": "https://namu.wiki/w/다른%20작품"}],
+        ):
+            with self.subTest(rows=bad_rows), patch.object(ctx, "search_results", bad_rows), patch.object(pipeline, "_search") as search:
+                self.assertIsNone(pipeline._character_age_official_candidate(ctx))
+                search.assert_not_called()
+
     def test_verified_image_title_blocks_unanchored_canonical_suspect_override(self):
         pipeline = _build_pipeline()
         post = PostInput(
@@ -22710,9 +23079,19 @@ class AgenticPipelineVLMTest(unittest.TestCase):
                 comments=[{"content": "둘 다 봄"}],
             )
             post_dict = pipeline._post_to_dict(post)
-            with patch("llm_batch.agentic_pipeline.httpx.get", side_effect=[_Resp(b"12345678"), _Resp(b"abcdefgh")]):
+            with (
+                patch("llm_batch.agentic_pipeline.httpx.get", side_effect=[_Resp(b"12345678"), _Resp(b"abcdefgh")]),
+                patch.object(pipeline.orchestrator, "_emit_monitor") as monitor,
+            ):
                 enriched = pipeline._maybe_enrich_post_images(post_dict=post_dict, comments=["둘 다 봄"])
 
+            activities = [call.args[1] for call in monitor.call_args_list if call.args[0] == "worker_activity"]
+            self.assertEqual([(event["activity"], event["state"]) for event in activities], [
+                ("image_fetch", "start"), ("image_fetch", "done"),
+                ("image_analysis", "start"), ("image_analysis", "done"),
+            ])
+            self.assertTrue(all(event["post_id"] == post.post_id and event["worker_id"] == pipeline.worker_id
+                                for event in activities))
             self.assertTrue(enriched["vlm_enabled"])
             self.assertTrue(enriched["vlm_enrichment_used"])
             self.assertEqual(enriched["vlm_chunks_sent"], 2)
@@ -22863,14 +23242,14 @@ class AgenticPipelineVLMTest(unittest.TestCase):
 
         log_output = stderr.getvalue()
         self.assertTrue(enriched["vlm_enrichment_used"])
-        self.assertIn("🖼️ VLM chunk result: post_id=4021 chunk=1/1", log_output)
+        self.assertIn("VLM chunk result: post_id=4021 chunk=1/1", log_output)
         self.assertIn("img#1", log_output)
         self.assertIn("title=작품1", log_output)
         self.assertIn("author=작가A", log_output)
         self.assertIn("OCR: OCR 1", log_output)
         self.assertIn("SUMMARY: 요약 1", log_output)
         self.assertIn("CUES: 단서1", log_output)
-        self.assertIn("🖼️ VLM merged evidence: post_id=4021 images=1", log_output)
+        self.assertIn("VLM merged evidence: post_id=4021 images=1", log_output)
 
     def test_vlm_logs_full_source_url_when_shortened(self):
         class _Resp:

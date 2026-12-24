@@ -487,9 +487,8 @@ def _execute_authority_raw_validation_state(
         raise P0ActualAuthorityRawExecutionError(
             "authority_raw_by_filename must be a filename-to-bytes mapping"
         )
-    # Snapshot the caller mapping before any parse or validator call.  Values
-    # are required to be immutable ``bytes`` below, so later caller mutation of
-    # the source mapping cannot swap a role between validation steps.
+    # 파싱이나 검증을 시작하기 전에 호출자의 매핑을 복사한다. 값은 아래에서 불변 bytes로 제한하므로
+    # 호출자가 원본 매핑을 바꿔도 검증 도중 역할이 바뀌지 않는다.
     raw_by_filename = dict(authority_raw_by_filename)
     if any(not isinstance(path, str) for path in raw_by_filename):
         raise P0ActualAuthorityRawExecutionError(
@@ -540,8 +539,7 @@ def _execute_authority_raw_validation_state(
             }
         )
 
-    # These are the only calls that produce the two result objects.  Callers
-    # cannot supply serialized validator receipts to this API.
+    # 두 결과 객체는 여기서만 생성한다. 호출자가 직렬화된 검증 증빙을 전달할 수 없다.
     foundation_result = authority.validate_authority_foundation_bundle(
         **rows,
         expected_origin=expected_authority_origin,

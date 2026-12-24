@@ -11,7 +11,6 @@ runtime noninterference, credit, and every operational gate remain false.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import marshal
 from pathlib import Path
@@ -829,7 +828,7 @@ def execute_authority_supervisor_trace(
     return {**material, "receipt_sha256": canonical_sha256(material)}
 
 
-# Keep the public helper name distinct from the nonce parameter used by the executor.
+# 공개 함수와 실행기가 쓰는 nonce 매개변수의 이름을 구분한다.
 nonce_commitment_sha256_fn = nonce_commitment_sha256
 
 

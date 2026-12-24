@@ -419,7 +419,7 @@ def load_snapshot(manifest_path: Any, expected_sha256: str) -> "FrozenCommunityK
         if sid in sources:
             _fail("DUPLICATE_ID", sid)
         sources[sid], observations[sid] = source, spans
-    # Known parent links may not contradict their declared root or form cycles.
+    # 확인한 부모 관계는 선언된 루트와 일치해야 하며 순환해서는 안 된다.
     for sid, source in sources.items():
         seen = {sid}
         current = source
@@ -614,7 +614,7 @@ class FrozenCommunityKnowledge:
                    "consumption": {"status": "QUERY_ONLY"}, "public_authority": False, "central_db_write": False, "public_apply": False}
         try:
             _source_view(source_view)
-            # Hash a private JSON copy so caller-owned containers are never retained.
+            # 호출자의 컨테이너를 보관하지 않도록 별도의 JSON 사본으로 해시를 계산한다.
             query_bytes = _bytes(source_view)
             receipt["query_sha256"] = hashlib.sha256(query_bytes).hexdigest()
             view = json.loads(query_bytes)
@@ -639,7 +639,7 @@ class FrozenCommunityKnowledge:
         cutoff = _date(bundle["manifest"]["freeze_cutoff"], "freeze_cutoff")
         occurrences = []
         matched_surfaces = set()
-        # Count all bounded-input occurrences, retain at most the explicit cap.
+        # 입력 범위 안의 모든 출현 횟수를 세되 명시한 한도까지만 보관한다.
         occurrence_count = 0
         for fragment in view["fragments"]:
             for surface in surfaces:

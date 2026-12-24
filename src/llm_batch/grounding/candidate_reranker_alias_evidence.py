@@ -302,7 +302,7 @@ def _review_binding(bundle, row, alias):
 def _relation(row, alias, observation):
     _require(row["definition_text"] == alias["canonical_title"], "CANONICAL_TITLE_MISMATCH")
     text, surface, title = observation["evidence_text"], row["surface_raw"], alias["canonical_title"]
-    # The parser has already checked one of its four complete neutral grammars.
+    # 파서가 네 가지 중립 문법 중 하나에 완전히 일치하는지 이미 확인했다.
     prefix = "'" + surface + "'"
     _require(text.startswith(prefix) and text[len(prefix):len(prefix) + 2] in {"은 ", "는 "}
              and text.endswith(("을 뜻한다.", "를 뜻한다.")), "RELATION_NOT_EXPLICIT")
@@ -401,7 +401,7 @@ class FrozenAliasEvidence:
         cutoff = ck._date(snapshot["manifest"]["freeze_cutoff"], "freeze_cutoff")
         occurrences = _occurrences(query, {row["surface_raw"] for row in snapshot["candidates"].values()})
         value["counts"].update(surfaces=len(occurrences), occurrences=sum(map(len, occurrences.values())))
-        # Conflicting literal spans are not resolved by title length or source order.
+        # 원문 구간이 충돌할 때 제목 길이나 출처 순서로 결정하지 않는다.
         overlaps = set()
         flattened = [(surface, occurrence) for surface, items in occurrences.items() for occurrence in items]
         for i, (surface, left) in enumerate(flattened):

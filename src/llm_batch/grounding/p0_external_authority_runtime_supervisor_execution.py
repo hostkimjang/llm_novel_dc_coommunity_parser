@@ -20,7 +20,6 @@ import re
 from typing import Any, Mapping
 
 from llm_batch.grounding import p0_actual_authority_supervisor_execution as combined
-from llm_batch.grounding import p0_actual_owner_root_preauthorization as preauth
 from llm_batch.grounding import p0_external_owner_trust_execution as external
 from llm_batch.grounding import p0_windows_runtime_evidence as runtime
 
