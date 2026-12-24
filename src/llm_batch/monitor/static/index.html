@@ -6,9 +6,9 @@
 <title>Expert — Pipeline Monitor</title>
 <meta name="color-scheme" content="light dark">
 <script src="/static/theme.js?v=20260922-reason-log-v1"></script>
-  <script src="/static/presentation.js?v=20261116-worker-log-grid-v1"></script>
+  <script src="/static/presentation.js?v=20261126-worker-flow-v1"></script>
 <link rel="stylesheet" href="/static/utilities.css?v=20260922-reason-log-v1">
-<link rel="stylesheet" href="/static/dashboard.css?v=20261116-worker-log-grid-v1">
+<link rel="stylesheet" href="/static/dashboard.css?v=20261126-worker-flow-v1">
 </head>
 <body>
 <a href="#main-content" class="skip-link">본문으로 건너뛰기</a>
@@ -54,11 +54,11 @@
       <div id="progress-track" role="progressbar" aria-label="배치 처리 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progress-bar" style="width:0%"></div></div>
       <div id="batch-failure-detail" class="section-note" role="status" hidden></div>
       <div class="progress-footer"><span id="elapsed-text">경과: -</span><span id="eta-text">ETA: -</span><span id="avg-text">평균: -</span><span class="progress-caption">게시글 처리 현황</span></div>
+      <div id="storage-progress" class="storage-progress" aria-label="결과 파일 저장 상태" hidden></div>
     </section>
 
 	    <div id="llm-suspend-banner" class="hidden glass rounded-xl p-4 mb-4 border border-amber-500/30 bg-amber-950/20">
 	      <div class="flex items-start gap-3">
-	        <div class="text-2xl leading-none">⚠️</div>
 	        <div class="min-w-0">
 	          <div id="llm-suspend-title" class="text-sm font-semibold text-amber-200">LLM 서버 확인 대기 중</div>
 	          <div id="llm-suspend-message" class="text-xs text-amber-100 mt-1">HTTP 스트리밍 오류가 발생했습니다. LLM 서버 상태를 확인해 주세요.</div>
@@ -123,7 +123,7 @@
           </div>
           <div id="flow-log" class="flow-log flex flex-wrap items-center gap-1 min-h-[24px]" aria-label="실행 타임라인"></div>
         </div>
-        <p class="parallel-flow-note">각 워커의 진행 단계와 재호출 상태는 아래 카드에 표시됩니다.</p>
+        <p class="parallel-flow-note">워커 카드의 ‘흐름 보기’에서 게시글의 현재 단계와 심의 분기를 확인할 수 있습니다.</p>
       </section>
     </div>
 
@@ -177,7 +177,7 @@
               <button id="live-filter-relevant" onclick="setLiveFilter('relevant')" class="px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700">관련</button>
               <button id="live-filter-noise" onclick="setLiveFilter('noise')" class="px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700">노이즈</button>
             </div>
-            <span id="live-filter-badge" class="hidden px-2 py-1 rounded bg-amber-900/40 text-amber-300 border border-amber-700/40">⏸ 필터 중 — 실시간 갱신 일시정지</span>
+            <span id="live-filter-badge" class="hidden px-2 py-1 rounded bg-amber-900/40 text-amber-300 border border-amber-700/40">필터 중 — 실시간 갱신 일시정지</span>
             <button id="live-prev-btn" onclick="changeLivePage(-1)" class="px-2 py-1 rounded bg-slate-800 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed">이전</button>
             <span id="live-page-info" class="text-slate-400 min-w-[110px] text-center">0 / 0 · 0건</span>
             <button id="live-next-btn" onclick="changeLivePage(1)" class="px-2 py-1 rounded bg-slate-800 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed">다음</button>
@@ -252,11 +252,11 @@
     <div id="history-detail" class="hidden">
       <div class="glass rounded-xl p-4 mb-4">
         <div class="flex items-center justify-between mb-3">
-          <h3 class="text-sm font-semibold text-slate-300">📄 <span id="history-detail-title">-</span></h3>
-          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-white">✕ 닫기</button>
+          <h3 class="text-sm font-semibold text-slate-300"><span id="history-detail-title">-</span></h3>
+          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-white">닫기</button>
         </div>
         <p id="history-run-summary" class="text-xs text-slate-400 mb-3"></p>
-        <details class="raw-record mb-3"><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
+        <details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
           <div class="text-center">
             <div id="hist-total" class="text-xl font-bold text-blue-400">0</div>
@@ -395,10 +395,10 @@
       </div>
       <div class="flex items-center gap-1 shrink-0">
         <button id="modal-nav-prev" onclick="navModal(-1)" title="이전 게시글 (←)"
-                class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm">◀</button>
+                class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm">이전</button>
         <span id="modal-nav-pos" class="text-xs text-slate-500 min-w-[52px] text-center"></span>
         <button id="modal-nav-next" onclick="navModal(1)" title="다음 게시글 (→)"
-                class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm">▶</button>
+                class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm">다음</button>
         <button onclick="copyModalJson(this)" title="이 게시글의 상세 데이터를 JSON으로 복사"
                 class="px-2.5 py-1 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 text-sm ml-1">JSON</button>
         <button class="modal-close" aria-label="상세 닫기" onclick="closeModal()">&times;</button>
@@ -407,6 +407,21 @@
     <div class="modal-body" id="modal-body"></div>
   </div>
 </div>
+
+<dialog id="worker-flow-dialog" aria-labelledby="worker-flow-title" onclick="if(event.target===this)this.close()"
+        onclose="selectedWorkerFlow=null">
+  <div class="worker-flow-header">
+    <div>
+      <h2 id="worker-flow-title">작업 흐름</h2>
+      <p id="worker-flow-post"></p>
+    </div>
+    <form method="dialog"><button class="modal-close" aria-label="작업 흐름 닫기">&times;</button></form>
+  </div>
+  <div id="worker-flow-current" class="worker-state"></div>
+  <div class="worker-flow-scroll" tabindex="0" role="region" aria-label="게시글 단계 그래프">
+    <div id="worker-flow-graph"></div>
+  </div>
+</dialog>
 
 <!-- Log Viewer Modal -->
 <div id="log-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="log-modal-title" style="display:none;z-index:950" onclick="if(event.target===this)closeLogModal()">
@@ -428,9 +443,14 @@
       <button class="modal-close" aria-label="로그 닫기" onclick="closeLogModal()">&times;</button>
     </div>
     <div class="log-view-toolbar">
-      <label>보기 <select id="log-view-mode" onchange="resetLogPage()"><option value="pretty">단계별로 보기</option><option value="raw">원문 보기</option></select></label>
+      <label>보기 <select id="log-view-mode" onchange="resetLogPage()"><option value="pretty">단계별로 보기</option><option value="raw">원문 보기</option><option value="json" disabled>JSON 보기</option></select></label>
       <input id="log-search" type="search" placeholder="로그 내용 검색" aria-label="로그 내용 검색" oninput="scheduleLogSearch()">
       <div class="log-pager"><button id="log-page-prev" onclick="changeLogPage(-1)">이전</button><span id="log-page-label" aria-live="polite"></span><button id="log-page-next" onclick="changeLogPage(1)">다음</button></div>
+      <div class="log-json-actions" aria-label="불러온 로그 전체 내보내기">
+        <button id="log-json-copy" type="button" onclick="copyLogJson()" disabled>JSON 복사</button>
+        <button id="log-json-download" type="button" onclick="downloadLogJson()" disabled>JSON 다운로드</button>
+        <span id="log-json-status" role="status"></span>
+      </div>
     </div>
     <div class="log-modal-body" id="log-modal-body"></div>
   </div>
@@ -574,7 +594,7 @@ function _cacheSaveResults() {
   });
 }
 function _cacheSavePostLog(postId, data) {
-  // 게시글별 로그 캐시 (source, lines)
+  // 게시글별 로그와 조회 출처를 함께 캐시한다.
   _cacheSet(_CACHE_LOG_PREFIX + postId, data);
   // 캐시된 로그 ID 목록 관리 (FIFO)
   let ids = _cacheGet(_CACHE_PREFIX + 'log_ids') || [];
@@ -972,7 +992,10 @@ function normalizeRestoreItems(items) {
 
 // ── Parallel mode state ──
 let parallelCount = 1;
-const activeWorkers = new Map();  // post_id → { worker_id, title, index, expert, status, doneSteps: Set, recallCounts: {}, flowLog: [] }
+const activeWorkers = new Map();
+let storageProgress = null;
+let storageRunId = null;
+let storageOutputFile = '';
 let lastKnownStatus = {};
 let llmSuspendState = {
   active: false,
@@ -1756,6 +1779,31 @@ function renderNativeProgress(data, reset = false) {
   return true;
 }
 
+function progressEventTime(msg) {
+  return Number(msg.data?.at_epoch) * 1000 || Date.parse(msg.ts) || 0;
+}
+
+function renderStorageProgress(data) {
+  const target = document.getElementById('storage-progress');
+  if (!data) {
+    storageProgress = null;
+    target.hidden = true;
+    target.textContent = '';
+    return;
+  }
+  const counts = [data.flushed_count, data.pending_count, data.failed_count];
+  const at = Number(data.updated_at ?? data.at_epoch) || 0;
+  const [flushed, pending, failed] = counts;
+  if (counts.some(n => !Number.isInteger(n) || n < 0)
+      || (storageRunId && data.run_id !== storageRunId)
+      || (storageProgress && (at < storageProgress.at || flushed < storageProgress.flushed
+        || failed < storageProgress.failed))) return;
+  storageRunId = data.run_id || storageRunId;
+  storageProgress = { at, flushed, failed };
+  target.textContent = `파일 저장 ${flushed.toLocaleString('ko-KR')}건 · 저장 순서 대기 ${pending.toLocaleString('ko-KR')}건${failed ? ` · 실패 ${failed.toLocaleString('ko-KR')}건` : ''}`;
+  target.hidden = false;
+}
+
 // ─── Event Handlers ─────────────────────────────
 function handleEvent(msg) {
   const { type, data } = msg;
@@ -1764,6 +1812,9 @@ function handleEvent(msg) {
     case 'batch_prepare':
     case 'batch_start':
       renderNativeProgress(null, true);
+      storageRunId = data.run_id || null;
+      storageOutputFile = data.output_file || '';
+      renderStorageProgress(null);
       parallelCount = data.parallel_count || 1;
       setLlmSuspendState({ active: false });
       doneSteps.clear();
@@ -1818,9 +1869,10 @@ function handleEvent(msg) {
           expert: '',
           status: '',
           doneSteps: new Set(),
+          skippedSteps: new Set(),
           recallCounts: {},
           flowLog: [],
-          startedAt: Date.now(),
+          startedAt: progressEventTime(msg),
         });
         renderWorkerCards();
       } else {
@@ -1842,12 +1894,17 @@ function handleEvent(msg) {
         const w = activeWorkers.get(postId);
         w.expert = data.expert;
         w.status = data.status;
+        w.expertStartedAt = data.status === 'running' ? progressEventTime(msg) : 0;
+        if (data.status === 'running') w.skippedSteps.delete(data.expert);
         if (data.status === 'running' && data.recall) {
           w.doneSteps.delete(data.expert);
           w.recallCounts[data.expert] = (w.recallCounts[data.expert] || 0) + 1;
         }
         if (data.status === 'done') w.doneSteps.add(data.expert);
-        if (data.skipped) w.doneSteps.add(data.expert);  // skipped도 done 처리
+        if (data.skipped) {
+          w.doneSteps.add(data.expert);
+          w.skippedSteps.add(data.expert);
+        }
         if (data.status === 'running') {
           w.flowLog.push({ expert: data.expert, recall: !!data.recall, from: data.from || '', reason: data.reason || '' });
         }
@@ -1861,6 +1918,22 @@ function handleEvent(msg) {
       }
       break;
     }
+
+    case 'worker_activity': {
+      const w = activeWorkers.get(data.post_id);
+      const at = progressEventTime(msg);
+      if (w && w.worker_id === data.worker_id && at >= Math.max(w.startedAt, w.activityUpdatedAt || 0)) {
+        w.activity = data.active_activity;
+        w.activityStartedAt = (Number(data.activity_started_at) || 0) * 1000;
+        w.activityUpdatedAt = at;
+        renderWorkerCards();
+      }
+      break;
+    }
+
+    case 'storage_progress':
+      renderStorageProgress(data);
+      break;
 
     case 'post_complete': {
       const postId = data.post_id;
@@ -1896,7 +1969,7 @@ function handleEvent(msg) {
 
     case 'batch_complete':
       setLlmSuspendState({ active: false });
-      document.getElementById('batch-status-icon').textContent = '✓';
+      document.getElementById('batch-status-icon').textContent = '완료';
       document.getElementById('batch-status-text').textContent = '배치 완료';
       resetPipelineSteps();
       activeWorkers.clear();
@@ -1946,19 +2019,27 @@ function batchStatePresentation(s) {
   const failure = s.batch_failure;
   if (s.batch_status === 'FAILED' && failure && failure.schema_version === 'dashboard_run_failure_v1') {
     const counts = failure.manifest_counts || {};
-    return { state: 'failed', icon: '!', label: failure.process_exited === false ? '배치 중단 · 프로세스 종료 미확인 · 실측 미완료' : '배치 실패 · 실측 미완료',
+    return { state: 'failed', icon: '실패', label: failure.process_exited === false ? '배치 중단 · 프로세스 종료 미확인 · 실측 미완료' : '배치 실패 · 실측 미완료',
       detail: `${failure.reason_code}: ${failure.message || ''} · 저장 ${counts.flushed_count ?? '?'} / ${counts.input_post_count ?? s.total_posts ?? '?'} · 처리 집계 ${s.done_count || 0} · 실행 ${failure.run_id}` };
   }
-  if (s.llm_suspended) return { state: 'suspended', icon: '!', label: 'LLM 서버 확인 대기', detail: '' };
-  if (s.batch_running) return { state: 'running', icon: '↻', label: '배치 실행 중', detail: '' };
-  if (s.batch_status === 'INCOMPLETE') return { state: 'incomplete', icon: '!', label: '배치 미완료', detail: '' };
-  if (s.batch_status === 'COMPLETED' || s.done_count > 0) return { state: 'complete', icon: '✓', label: '배치 완료', detail: '' };
-  return { state: 'idle', icon: 'Ⅱ', label: '배치 대기 중', detail: '' };
+  if (s.llm_suspended) return { state: 'suspended', icon: '중지', label: 'LLM 서버 확인 대기', detail: '' };
+  if (s.batch_running) return { state: 'running', icon: '실행', label: '배치 실행 중', detail: '' };
+  if (s.batch_status === 'INCOMPLETE') return { state: 'incomplete', icon: '미완', label: '배치 미완료', detail: '' };
+  if (s.batch_status === 'COMPLETED' || s.done_count > 0) return { state: 'complete', icon: '완료', label: '배치 완료', detail: '' };
+  return { state: 'idle', icon: '대기', label: '배치 대기 중', detail: '' };
 }
 
 function updateStatus(s) {
-  if (s?.output_file && lastKnownStatus?.output_file && s.output_file !== lastKnownStatus.output_file) renderNativeProgress(null, true);
+  if (s?.output_file && lastKnownStatus?.output_file && s.output_file !== lastKnownStatus.output_file) {
+    renderNativeProgress(null, true);
+  }
+  if (s.output_file && storageOutputFile && storageOutputFile !== s.output_file) {
+    storageRunId = s.storage_progress?.run_id || null;
+    renderStorageProgress(null);
+  }
+  if (s.output_file) storageOutputFile = s.output_file;
   if (Object.prototype.hasOwnProperty.call(s || {}, 'native_recovery')) renderNativeProgress(s.native_recovery);
+  if (s.storage_progress) renderStorageProgress(s.storage_progress);
   lastKnownStatus = { ...(s || {}) };
   setLlmSuspendState({
     active: !!s.llm_suspended,
@@ -2050,21 +2131,48 @@ function updateStatus(s) {
     const sseTracking = !sseRestorePending && activeWorkers.size > 0 && (Date.now() - lastEventTime) < 15000;
     if (batchView.state !== 'failed' && !sseTracking && s.active_posts && typeof s.active_posts === 'object') {
       sseRestorePending = false;
+      const previousWorkers = new Map(activeWorkers);
       activeWorkers.clear();
       for (const [pid, info] of Object.entries(s.active_posts)) {
+        const previous = previousWorkers.get(Number(pid));
+        const startedAt = (Number(info.post_started_at) || 0) * 1000;
+        const activityUpdatedAt = (Number(info.activity_updated_at) || 0) * 1000;
+        const samePost = previous?.startedAt === startedAt && previous.worker_id === (info.worker_id || 0);
+        if (samePost && previous.activityUpdatedAt > activityUpdatedAt) {
+          activeWorkers.set(Number(pid), previous);
+          continue;
+        }
         activeWorkers.set(Number(pid), {
           worker_id: info.worker_id || 0,
           title: info.title || '',
           index: info.index || 0,
           expert: info.expert || '',
           status: info.expert_status || '',
-          doneSteps: new Set(),
-          recallCounts: {},
+          doneSteps: samePost ? previous.doneSteps : new Set(),
+          skippedSteps: samePost ? previous.skippedSteps : new Set(),
+          recallCounts: samePost ? previous.recallCounts : {},
+          flowCalls: samePost ? previous.flowCalls : undefined,
           flowLog: info.flow_log || [],
-          startedAt: Date.now(),  // 복원 시점 근사 (정확한 시작 시각은 모름)
+          startedAt,
+          expertStartedAt: info.expert_status === 'running' ? (Number(info.expert_updated_at) || 0) * 1000 : 0,
+          activity: info.activity,
+          activityStartedAt: (Number(info.activity_started_at) || 0) * 1000,
+          activityUpdatedAt,
         });
       }
       renderWorkerCards();
+    } else if (sseTracking && s.active_posts) {
+      let repairedActivity = false;
+      for (const [pid, info] of Object.entries(s.active_posts)) {
+        const w = activeWorkers.get(Number(pid));
+        const at = (Number(info.activity_updated_at) || 0) * 1000;
+        if (!w || w.worker_id !== info.worker_id || at <= (w.activityUpdatedAt || 0) || at < w.startedAt) continue;
+        w.activity = info.activity;
+        w.activityStartedAt = (Number(info.activity_started_at) || 0) * 1000;
+        w.activityUpdatedAt = at;
+        repairedActivity = true;
+      }
+      if (repairedActivity) renderWorkerCards();
     }
   }
   // 흐름 로그 복원 (새로고침 시, 순차 모드만)
@@ -2124,7 +2232,7 @@ function addFlowEntry(expert, isRecall, fromExpert, reason) {
     if (isRecall && fromExpert) {
       // 재호출: 역방향 화살표 또는 특수 화살표
       arrow.className = 'flow-arrow recall';
-      arrow.textContent = '↩';
+      arrow.textContent = '재호출';
       arrow.title = `${fromExpert} → ${expert} (재호출)`;
     } else {
       arrow.className = 'flow-arrow';
@@ -2169,6 +2277,7 @@ function clearFlowLog() {
 const MINI_STEPS = ['fast_path','gatekeeper','discourse','search','decoder','verifier','critic','synthesizer','arbiter'];
 const MINI_LABELS = { fast_path:'FP', gatekeeper:'GK', discourse:'DC', search:'SR', decoder:'DE', verifier:'VR', critic:'CR', synthesizer:'SY', arbiter:'AR' };
 const _workerRenderSigs = new Map();
+let selectedWorkerFlow = null;
 
 function toggleParallelUI(isParallel) {
   const section = document.getElementById('parallel-section');
@@ -2185,6 +2294,56 @@ function toggleParallelUI(isParallel) {
 function renderWorkerCards() {
   // 32병렬 expert_phase가 초당 수십 건 — 즉시 렌더하지 않고 250ms 단위로 묶는다
   scheduleRender('workers');
+}
+
+function paintWorkerElapsed(el, now) {
+  const started = Number(el.dataset.started);
+  if (!(started > 0)) return;
+  const seconds = Math.max(0, Math.floor((now - started) / 1000));
+  const text = seconds === 0 ? '0초' : fmtTime(seconds);
+  if (el.textContent !== text) el.textContent = text;
+}
+
+function updateWorkerClock(clock, label, startedAt, now) {
+  clock.hidden = !(startedAt > 0);
+  const value = clock.querySelector('.worker-elapsed');
+  value.dataset.started = clock.hidden ? '' : startedAt;
+  if (clock.hidden) return;
+  clock.querySelector('.worker-clock-label').textContent = label;
+  paintWorkerElapsed(value, now);
+}
+
+function openWorkerFlow(postId) {
+  const worker = activeWorkers.get(postId);
+  if (!worker) return;
+  const dialog = document.getElementById('worker-flow-dialog');
+  selectedWorkerFlow = { postId, workerId: worker.worker_id, startedAt: worker.startedAt, graph: '' };
+  document.getElementById('worker-flow-post').textContent =
+    `W${worker.worker_id} · #${postId} · ${worker.title || '제목 없음'}`;
+  dialog.querySelector('.worker-flow-scroll').scrollLeft = 0;
+  refreshWorkerFlow(Date.now());
+  if (!dialog.open) dialog.showModal();
+}
+
+function refreshWorkerFlow(now) {
+  if (!selectedWorkerFlow) return;
+  const { postId, workerId, startedAt } = selectedWorkerFlow;
+  const worker = activeWorkers.get(postId);
+  const current = document.getElementById('worker-flow-current');
+  if (!worker || worker.worker_id !== workerId || worker.startedAt !== startedAt) {
+    current.textContent = '워커 추적 종료 · 마지막 수신 상태';
+    delete current.dataset.state;
+    return;
+  }
+  const session = llmSessions.get(workerId);
+  const view = DashboardPresentation.workerActivityView(worker, session, now);
+  current.textContent = view.label;
+  current.dataset.state = view.state;
+  const graph = DashboardPresentation.renderWorkerFlow(worker, session, now);
+  if (graph !== selectedWorkerFlow.graph) {
+    selectedWorkerFlow.graph = graph;
+    document.getElementById('worker-flow-graph').innerHTML = graph;
+  }
 }
 
 function renderWorkerCardsNow() {
@@ -2212,6 +2371,7 @@ function renderWorkerCardsNow() {
         el.dataset.removing = '1';
         el.style.animation = 'workerOut .2s ease forwards';
         setTimeout(() => {
+          if (el.dataset.removing !== '1') return;
           el.remove();
           if (activeWorkers.size === 0 && !container.querySelector('.worker-card')) {
             container.innerHTML = '<div data-worker-empty="1" class="text-xs text-slate-500 col-span-full text-center py-4">처리 중인 게시글 없음</div>';
@@ -2222,13 +2382,44 @@ function renderWorkerCardsNow() {
   });
 
   // 추가/업데이트
+  const now = Date.now();
   activeWorkers.forEach((w, postId) => {
     let card = existingCards.get(postId);
     if (!card) {
       card = document.createElement('div');
       card.className = 'worker-card active worker-card-enter';
       card.dataset.postId = postId;
+      card.innerHTML = `
+        <div class="worker-card-head">
+          <span class="worker-badge"></span>
+          <span class="worker-clock worker-total-time" title="게시글의 전체 경과 시간" hidden>
+            <span class="worker-clock-label">전체</span><span class="worker-elapsed"></span>
+          </span>
+          <span class="worker-post-id text-slate-400"></span>
+        </div>
+        <div class="worker-title"></div>
+        <div class="worker-stages"></div>
+        <div class="worker-footer">
+          <div class="worker-footer-status">
+            <span class="worker-state"></span>
+            <span class="worker-tps" title="현재 호출 생성 속도"></span>
+          </div>
+          <span class="worker-clock worker-phase-time" title="현재 작업의 경과 시간" hidden>
+            <span class="worker-clock-label"></span><span class="worker-elapsed"></span>
+          </span>
+        </div>
+        <div class="worker-card-actions">
+          <span class="worker-expert" hidden></span>
+          <button type="button" class="worker-flow-button" aria-haspopup="dialog">흐름 보기 <span aria-hidden="true">→</span></button>
+        </div>
+      `;
+      card.querySelector('.worker-post-id').textContent = `#${postId}`;
+      card.querySelector('.worker-flow-button').addEventListener('click', () => openWorkerFlow(postId));
       container.appendChild(card);
+    }
+    if (card.dataset.removing === '1') {
+      delete card.dataset.removing;
+      card.style.removeProperty('animation');
     }
 
     const wid = w.worker_id;
@@ -2237,44 +2428,58 @@ function renderWorkerCardsNow() {
     const isRunning = w.status === 'running';
     const doneSig = MINI_STEPS.filter(s => w.doneSteps.has(s)).join(',');
     const recallSig = MINI_STEPS.map(s => `${s}:${w.recallCounts[s] || 0}`).join('|');
-    const llmView = DashboardPresentation.llmSessionView(llmSessions.get(wid), Date.now());
+    const activityView = DashboardPresentation.workerActivityView(w, llmSessions.get(wid), now);
     const renderSig = [
-      llmView.state,
-      llmView.tpsShort,
+      activityView.state,
+      activityView.label,
+      activityView.startedAt,
+      activityView.timerLabel,
+      activityView.tpsShort,
       wid,
       w.title || '',
-      w.index || 0,
+      w.startedAt,
       w.expert || '',
       w.status || '',
       doneSig,
       recallSig,
     ].join('\u001f');
-    if (_workerRenderSigs.get(postId) === renderSig && card.dataset.removing !== '1') {
+    if (_workerRenderSigs.get(postId) === renderSig) {
       return;
     }
     _workerRenderSigs.set(postId, renderSig);
 
-    // 미니 파이프라인 스텝 렌더
-    let stepsHtml = MINI_STEPS.map(s => {
-      let cls = 'idle';
-      if (s === w.expert && isRunning) cls = 'active';
-      else if (w.doneSteps.has(s)) cls = 'done';
-      const rc = w.recallCounts[s];
-      const rcLabel = rc ? `(${rc})` : '';
-      return `<span class="worker-mini-step ${cls}" title="${s}">${MINI_LABELS[s]}${rcLabel}</span>`;
-    }).join('');
+    const badge = card.querySelector('.worker-badge');
+    badge.className = `worker-badge w${colorIdx}`;
+    badge.textContent = `W${wid}`;
+    const title = card.querySelector('.worker-title');
+    title.textContent = w.title || '제목 없음';
+    title.title = w.title || '';
 
-    card.innerHTML = `
-      <div class="flex items-center justify-between mb-2">
-        <span class="worker-badge w${colorIdx}">W${wid}</span>
-        <span class="text-xs text-slate-500 worker-elapsed" data-started="${w.startedAt || ''}"></span>
-        <span class="text-xs text-slate-400">#${postId}</span>
-      </div>
-      <div class="worker-title" title="${escHtml(w.title)}">${escHtml(w.title || '제목 없음')}</div>
-      <div class="worker-stages">${stepsHtml}</div>
-      <div class="worker-footer"><span class="${isRunning ? 'text-blue-300' : 'text-slate-500'}">${expertLabel}</span><span class="worker-tps" title="세션 생성 속도">${escHtml(llmView.tpsShort)}</span><span class="worker-state">${isRunning ? '처리 중' : '대기'}</span></div>
-    `;
+    const stages = card.querySelector('.worker-stages');
+    const stageSig = [w.expert, isRunning, doneSig, recallSig].join('\u001f');
+    if (stages.dataset.sig !== stageSig) {
+      stages.dataset.sig = stageSig;
+      stages.innerHTML = MINI_STEPS.map(s => {
+        let cls = 'idle';
+        if (s === w.expert && isRunning) cls = 'active';
+        else if (w.doneSteps.has(s)) cls = 'done';
+        const rc = w.recallCounts[s];
+        const rcLabel = rc ? `(${rc})` : '';
+        return `<span class="worker-mini-step ${cls}" title="${s}">${MINI_LABELS[s]}${rcLabel}</span>`;
+      }).join('');
+    }
+
+    const state = card.querySelector('.worker-state');
+    state.dataset.state = activityView.state;
+    state.textContent = activityView.label;
+    card.querySelector('.worker-tps').textContent = activityView.tps === '-' ? '' : activityView.tpsShort;
+    const expert = card.querySelector('.worker-expert');
+    expert.hidden = !w.expert;
+    expert.textContent = expertLabel;
+    updateWorkerClock(card.querySelector('.worker-total-time'), '전체', w.startedAt, now);
+    updateWorkerClock(card.querySelector('.worker-phase-time'), activityView.timerLabel, activityView.startedAt, now);
   });
+  refreshWorkerFlow(now);
 
   // 아무 워커도 없으면 안내 메시지
   if (activeWorkers.size === 0 && container.children.length === 0) {
@@ -2283,34 +2488,6 @@ function renderWorkerCardsNow() {
 }
 
 // ─── Modal ──────────────────────────────────────
-
-// 긴 본문/댓글/판정 사유 블록의 펼치기 토글
-let _expandableSeq = 0;
-function expandableBlock(innerHtml, opts = {}) {
-  const { maxHeight = 200, expandIf = true, blockClass = '' } = opts;
-  if (!expandIf) {
-    return `<div class="detail-block ${blockClass}">${innerHtml}</div>`;
-  }
-  const id = 'xb-' + (++_expandableSeq);
-  return `<div class="detail-block ${blockClass}" id="${id}" style="max-height:${maxHeight}px">${innerHtml}</div>` +
-    `<button class="expand-toggle-btn" onclick="toggleExpandBlock('${id}', this)">▼ 전체 펼치기</button>`;
-}
-
-function toggleExpandBlock(id, btn) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  if (el.dataset.expanded === '1') {
-    el.style.maxHeight = el.dataset.collapsedMax || '200px';
-    el.dataset.expanded = '0';
-    btn.textContent = '▼ 전체 펼치기';
-    el.scrollIntoView({ block: 'nearest' });
-  } else {
-    if (!el.dataset.collapsedMax) el.dataset.collapsedMax = el.style.maxHeight || '200px';
-    el.style.maxHeight = 'none';
-    el.dataset.expanded = '1';
-    btn.textContent = '▲ 접기';
-  }
-}
 
 // 모달 내 이전/다음 게시글 이동 컨텍스트 (현재 페이지 목록 기준)
 let _modalNav = { ids: [], index: -1, mode: 'live' };
@@ -2344,40 +2521,42 @@ function navModal(delta) {
 async function copyModalJson(btn) {
   if (!_modalCurrentData) return;
   const { _detail_warning, ...payload } = _modalCurrentData;
-  const jsonText = JSON.stringify(payload, null, 2);
-  const orig = btn.textContent;
-  let copied = false;
+  const copied = await copyTextToClipboard(JSON.stringify(payload, null, 2));
+  const feedback = copied ? '복사됨' : '복사 실패';
+  btn.textContent = feedback;
+  setTimeout(() => { if (btn.textContent === feedback) btn.textContent = 'JSON'; }, 1200);
+}
+
+async function copyTextToClipboard(text) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(jsonText);
-      copied = true;
+      await navigator.clipboard.writeText(text);
+      return true;
     }
   } catch {}
-  if (!copied) {
-    const ta = document.createElement('textarea');
-    ta.value = jsonText;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    ta.style.top = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try { copied = document.execCommand('copy'); } catch {}
-    document.body.removeChild(ta);
-  }
-  if (copied) {
-    btn.textContent = '✓ 복사됨';
-    setTimeout(() => { btn.textContent = orig; }, 1200);
-  } else {
-    btn.textContent = '복사 실패';
-    setTimeout(() => { btn.textContent = orig || 'JSON'; }, 1200);
+  const input = document.createElement('textarea');
+  const focused = document.activeElement;
+  input.value = text;
+  input.setAttribute('readonly', '');
+  input.style.position = 'fixed';
+  input.style.left = '-9999px';
+  input.style.top = '0';
+  document.body.appendChild(input);
+  input.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    input.remove();
+    focused?.focus({ preventScroll: true });
   }
 }
 
 function showModalLoading(title, subtitle = '') {
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-subtitle').textContent = subtitle;
-  document.getElementById('modal-body').innerHTML = '<div class="text-center text-slate-500 py-12">⏳ 상세 정보를 불러오는 중...</div>';
+  document.getElementById('modal-body').innerHTML = '<div class="text-center text-slate-500 py-12">상세 정보를 불러오는 중...</div>';
   _updateModalNavButtons();
   document.getElementById('detail-modal').style.display = 'flex';
   document.body.style.overflow = 'hidden';
@@ -2525,11 +2704,9 @@ function showModal(d, mode) {
   const contentLines = d.content;
   if (contentLines && contentLines.length) {
     html += `<div class="detail-section">`;
-    html += `<div class="detail-section-title">📄 게시글 내용 <span class="text-xs text-slate-500 font-normal">(${contentLines.length}줄)</span></div>`;
-    html += expandableBlock(
-      contentLines.map(l => escHtml(typeof l === 'string' ? l : '')).join('\n'),
-      { expandIf: contentLines.length > 12 },
-    );
+    html += `<div class="detail-section-title">게시글 내용 <span class="text-xs text-slate-500 font-normal">(${contentLines.length}줄)</span></div>`;
+    // 긴 본문도 높이를 자르지 않고 모두 보여 준다.
+    html += `<div class="detail-block">${contentLines.map(l => escHtml(typeof l === 'string' ? l : '')).join('\n')}</div>`;
     html += `</div>`;
   }
 
@@ -2538,10 +2715,7 @@ function showModal(d, mode) {
   if (comments && comments.length) {
     html += `<div class="detail-section">`;
     html += `<div class="detail-section-title">댓글 <span class="text-xs text-slate-500 font-normal">(${comments.length}개)</span></div>`;
-    html += expandableBlock(
-      comments.map(c => escHtml(typeof c === 'string' ? c : JSON.stringify(c))).join('\n'),
-      { expandIf: comments.length > 12 },
-    );
+    html += `<div class="detail-block">${comments.map(c => escHtml(typeof c === 'string' ? c : JSON.stringify(c))).join('\n')}</div>`;
     html += `</div>`;
   }
   
@@ -2639,7 +2813,7 @@ function showModal(d, mode) {
   html += DashboardPresentation.renderCandidateSemanticsCapture(d.run_meta?.candidate_reranker_semantics_capture);
   html += DashboardPresentation.renderCommunityKnowledge(d.run_meta?.community_knowledge_readback);
   html += DashboardPresentation.renderRunContext(d);
-  html += `<details class="source-record detail-section"><summary>원본 게시글과 댓글</summary>${originalHtml}</details>`;
+  html += `<details class="source-record detail-section" open><summary>원본 게시글과 댓글</summary>${originalHtml}</details>`;
 
   // ━━━ ⑤ 실행 흐름 ━━━
   const fl = d.flow_log;
@@ -2650,7 +2824,7 @@ function showModal(d, mode) {
     fl.forEach((f, i) => {
       if (i > 0) {
         if (f.recall && f.from) {
-          html += `<span class="flow-arrow recall" title="${escHtml(f.from)} → ${escHtml(f.expert)} (재호출)">↩</span>`;
+          html += `<span class="flow-arrow recall" title="${escHtml(f.from)} → ${escHtml(f.expert)} (재호출)">재호출</span>`;
         } else {
           html += `<span class="flow-arrow">→</span>`;
         }
@@ -2719,14 +2893,50 @@ let _logRecords = [];
 let _logParsedSource = null;
 let _logSearchTimer = null;
 let _logRequestId = 0;
+let _logExport = null;
 const LOG_PAGE_SIZE = 200;
 
 function openHistoryRunLog() {
   if (modalHistoryRunKey) openPostLog(_modalCurrentData?.post_id, false, modalHistoryRunKey);
 }
 
+function setLogExport(payload) {
+  _logExport = payload;
+  document.getElementById('log-view-mode').querySelector('[value="json"]').disabled = !payload;
+  document.getElementById('log-json-copy').disabled = !payload;
+  document.getElementById('log-json-download').disabled = !payload;
+  document.getElementById('log-json-status').textContent = '';
+}
+
+async function copyLogJson() {
+  const payload = _logExport;
+  if (!payload) return;
+  const ok = await copyTextToClipboard(JSON.stringify(payload, null, 2));
+  if (payload !== _logExport) return;
+  document.getElementById('log-json-status').textContent = ok ? '로그 JSON을 복사했습니다.' : '복사 실패 · JSON 다운로드를 사용하세요.';
+}
+
+function downloadLogJson() {
+  if (!_logExport) return;
+  const { post_id, run_id } = _logExport;
+  const name = run_id?.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const file = new Blob([JSON.stringify(_logExport, null, 2), '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${post_id == null ? 'run-log' : `post-${post_id}-log`}${name ? `-${name}` : ''}.json`;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 async function openPostLog(postId, preferFile = false, runKey = '') {
   const requestId = ++_logRequestId;
+  const liveRunId = lastKnownStatus.run_id;
   const body = document.getElementById('log-modal-body');
   const titleEl = document.getElementById('log-modal-title');
   const sourceEl = document.getElementById('log-modal-source');
@@ -2749,6 +2959,8 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
   sourceEl.style.color = '';
   document.getElementById('log-search').value = '';
   document.getElementById('log-view-mode').value = 'pretty';
+  delete document.getElementById('log-modal').dataset.logView;
+  setLogExport(null);
   document.getElementById('log-page-label').textContent = '';
   document.getElementById('log-page-prev').disabled = true;
   document.getElementById('log-page-next').disabled = true;
@@ -2762,9 +2974,11 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
   function _tryLoadFromCache() {
     if (runKey) return false;
     const cached = _cacheGetPostLog(postId);
-    if (cached && cached.lines && cached.lines.length > 0) {
-      _logRawLines = cached.lines;
-      const src = cached.source || '캐시';
+    const payload = DashboardPresentation.logExportPayload(cached, { postId, cached: true });
+    if (payload) {
+      setLogExport(payload);
+      _logRawLines = payload.lines;
+      const src = payload.source || '캐시';
       sourceEl.textContent = `(캐시: ${src})`;
       sourceEl.style.color = '#f59e0b';
       renderLogLines();
@@ -2785,7 +2999,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       // 캐시 폴백
       if (_tryLoadFromCache()) return;
       body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--warning)">
-        ⚠️ 서버가 JSON 대신 ${escHtml(ct || 'unknown')} 응답을 반환했습니다. (HTTP ${resp.status})<br>
+        서버가 JSON 대신 ${escHtml(ct || 'unknown')} 응답을 반환했습니다. (HTTP ${resp.status})<br>
         <span style="font-size:12px;color:var(--muted)">expert_main.py를 재시작하면 해결됩니다.</span>
       </div>`;
       sourceEl.textContent = '';
@@ -2797,15 +3011,19 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       if (requestId !== _logRequestId) return;
       // 캐시 폴백
       if (_tryLoadFromCache()) return;
-      body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">❌ 서버 오류 (HTTP ${resp.status}): ${escHtml(errText.slice(0, 200))}</div>`;
+      body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">서버 오류 (HTTP ${resp.status}): ${escHtml(errText.slice(0, 200))}</div>`;
       sourceEl.textContent = '';
       return;
     }
     
     const data = await resp.json();
     if (requestId !== _logRequestId) return;
+    const payload = DashboardPresentation.logExportPayload(data, {
+      postId, runTail: Boolean(runKey),
+      liveRunId: liveRunId === lastKnownStatus.run_id ? liveRunId : null,
+    });
     
-    if (!data.lines || data.lines.length === 0) {
+    if (!payload) {
       // 서버에 없으면 캐시 시도
       if (_tryLoadFromCache()) return;
       body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted)">이 게시글의 처리 로그를 찾을 수 없습니다.<br><span style="font-size:11px;color:var(--muted)">로그 파일이 삭제되었거나 아직 처리하지 않은 게시글일 수 있습니다.</span></div>';
@@ -2813,7 +3031,8 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       return;
     }
     
-    _logRawLines = data.lines;
+    setLogExport(payload);
+    _logRawLines = payload.lines;
     // 인메모리 로그는 post_start 이후 라인만 수집되어 앞뒤가 잘릴 수 있다 —
     // 파일에서 전체 구간(배너~완료 요약)을 다시 불러오는 버튼 제공.
     if (!runKey && data.source === 'memory') {
@@ -2822,7 +3041,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       sourceEl.textContent = `(${data.source || '?'})`;
     }
     // 로그를 localStorage에 캐시 (서버 종료 후에도 열람 가능)
-    if (!runKey) _cacheSavePostLog(postId, { source: data.source, lines: data.lines });
+    if (!runKey) _cacheSavePostLog(postId, payload);
     renderLogLines();
   } catch (err) {
     if (requestId !== _logRequestId) return;
@@ -2832,11 +3051,11 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     const isNetErr = err.message.includes('Failed to fetch') || err.message.includes('NetworkError');
     if (isNetErr) {
       body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--warning)">
-        ⚠️ 서버에 연결할 수 없습니다. 캐시된 로그도 없습니다.<br>
+        서버에 연결할 수 없습니다. 캐시된 로그도 없습니다.<br>
         <span style="font-size:12px;color:var(--muted)">서버 실행 중에 한 번 로그를 열면 자동으로 캐시됩니다.</span>
       </div>`;
     } else {
-      body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">❌ 로그를 불러오지 못했습니다: ${escHtml(err.message)}<br>
+      body.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">로그를 불러오지 못했습니다: ${escHtml(err.message)}<br>
         <span style="font-size:11px;color:var(--muted)">expert_main.py를 재시작하면 해결됩니다.</span></div>`;
     }
     sourceEl.textContent = '';
@@ -2845,6 +3064,16 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
 
 function renderLogLines() {
   const body = document.getElementById('log-modal-body');
+  const view = document.getElementById('log-view-mode').value;
+  document.getElementById('log-modal').dataset.logView = view;
+  if (view === 'json' && _logExport) {
+    const pre = document.createElement('pre');
+    pre.className = 'log-json-preview';
+    pre.textContent = JSON.stringify(_logExport, null, 2);
+    body.replaceChildren(pre);
+    document.getElementById('log-modal-count').textContent = `${_logRawLines.length.toLocaleString()}줄`;
+    return;
+  }
   if (_logParsedSource !== _logRawLines) {
     _logRecords = DashboardPresentation.parseLogs(_logRawLines);
     _logParsedSource = _logRawLines;
@@ -2854,7 +3083,7 @@ function renderLogLines() {
     (_logFilter === 'all' || record.category === _logFilter) &&
     (!query || record.lines.some(line => line.toLocaleLowerCase().includes(query)))
   );
-  const raw = document.getElementById('log-view-mode').value === 'raw';
+  const raw = view === 'raw';
   const visibleLines = matches.reduce((count, record) => count + record.lines.length, 0);
   // 원문은 실제 줄 단위로 페이지를 나눠 큰 JSON 한 건도 화면 크기를 제한한다.
   const rows = raw ? matches.flatMap(record => record.lines.map(line => ({ ...record, lines: [line] }))) : matches;
@@ -2903,6 +3132,7 @@ function closeLogModal() {
   document.getElementById('log-modal').style.display = 'none';
   if (document.getElementById('detail-modal').style.display !== 'flex') document.body.style.overflow = '';
   _logRawLines = [];
+  setLogExport(null);
 }
 
 function dkv(label, value) {
@@ -2954,14 +3184,12 @@ function flushLogArea() {
   if (!area) return;
   if (livePanelVisibility && livePanelVisibility.logs === false) return;
   if (isLogGridActive()) { renderLogGrid(); return; }
-  const openRecords = new Set(Array.from(area.querySelectorAll('details.log-record[open]'), node => node.dataset.logKey));
   const scrollTop = area.scrollTop;
   const lines = workerLogs.get(currentLogWorker) || [];
   const renderLines = tailLogLinesForRender(lines);
   const omitted = Math.max(0, lines.length - renderLines.length);
   area.innerHTML = (omitted > 0 ? `<p class="section-note">화면 표시 한도에 따라 앞 ${omitted}줄을 생략했습니다.</p>` : '')
     + DashboardPresentation.renderLogs(DashboardPresentation.parseLogs(renderLines), { grouped: false });
-  area.querySelectorAll('details.log-record').forEach(node => { if (openRecords.has(node.dataset.logKey)) node.open = true; });
   area.scrollTop = scrollTop;
   const autoscroll = document.getElementById('log-autoscroll');
   if (autoscroll && autoscroll.checked) {
@@ -3079,23 +3307,24 @@ function renderLogGrid() {
     if (!_logGridDirty.has(wid)) continue;
     _logGridDirty.delete(wid);
     const body = card.querySelector('.wlog-body');
-    const openKeys = new Set(Array.from(body.querySelectorAll('details.log-record[open]'), node => node.dataset.logKey));
     const followTail = autoscroll && !_logGridPinned.get(wid);
     const scrollTop = body.scrollTop;
     body.innerHTML = DashboardPresentation.renderWorkerLogTail(workerLogs.get(wid) || [],
       { tailLines: LOG_GRID_TAIL_LINES, maxRecords: LOG_GRID_MAX_RECORDS });
-    body.querySelectorAll('details.log-record').forEach(node => { if (openKeys.has(node.dataset.logKey)) node.open = true; });
     body.scrollTop = followTail ? body.scrollHeight : scrollTop;
   }
 }
 
 function renderLogGridHeader(card, wid, now) {
   const post = activePostForWorker(wid);
-  const view = DashboardPresentation.llmSessionView(llmSessions.get(wid), now);
+  const session = llmSessions.get(wid);
+  const view = DashboardPresentation.workerActivityView(post, session, now);
+  const lastCall = post && session?.receivedAt >= post.startedAt
+    ? DashboardPresentation.llmSessionView(session, now) : null;
   const stage = post ? (post.expert ? post.expert.replace(/_/g, ' ') : '대기') : '';
   const state = post ? (post.status === 'running' ? 'running' : 'waiting') : 'idle';
   const sig = [post ? post.postId : '', post ? post.title : '', stage, state,
-    view.state, view.label, view.tps, view.detail].join('\u001f');
+    view.state, view.label, view.tps, view.detail, lastCall?.detail].join('\u001f');
   if (card.dataset.headSig === sig) return;
   card.dataset.headSig = sig;
   card.dataset.state = state;
@@ -3108,17 +3337,44 @@ function renderLogGridHeader(card, wid, now) {
   card.querySelector('.wlog-llm').innerHTML = `
     <span class="wlog-llm-state" data-state="${view.state}">${escHtml(view.label)}</span>
     ${view.tps !== '-' ? `<strong class="wlog-tps">${escHtml(view.tps)}</strong>` : ''}
-    <span class="wlog-llm-detail">${escHtml(view.detail)}</span>`;
+    <span class="wlog-llm-detail">${escHtml(view.detail)}</span>
+    ${lastCall?.state === 'idle' && lastCall.detail
+      ? `<span class="wlog-llm-detail">${escHtml(lastCall.label)} · ${escHtml(lastCall.detail)}</span>` : ''}`;
 }
 
 function applyLlmStreamEvent(data) {
   if (!data || typeof data !== 'object') return;
   const wid = Number.isInteger(data.worker_id) ? data.worker_id : -1;
-  const next = DashboardPresentation.nextLlmSession(llmSessions.get(wid), data, Date.now());
+  const flowChanged = recordWorkerFlowCall(wid, data);
+  const previous = llmSessions.get(wid);
+  const snapshot = data.worker_session;
+  if (snapshot && (previous?.revision ?? -1) > snapshot.revision) {
+    if (flowChanged) renderWorkerCards();
+    return;
+  }
+  const next = snapshot
+    ? DashboardPresentation.sessionFromSnapshot(snapshot, Date.now(), previous, data)
+    : DashboardPresentation.nextLlmSession(previous, data, Date.now());
   if (!next) return;
   llmSessions.set(wid, next);
   if (isLogGridActive()) scheduleRender('log');
   renderWorkerCards();
+}
+
+function recordWorkerFlowCall(wid, data) {
+  if (!/^(?:arbiter(?:_jury_[0-2])?|debate_(?:advocate|skeptic|judge))$/.test(data.tag)
+      || !['queued', 'start', 'progress', 'end', 'error'].includes(data.phase)) return false;
+  const at = Number(data.at) * 1000;
+  if (!(at > 0)) return false;
+  let worker;
+  for (const post of activeWorkers.values()) {
+    if (post.worker_id === wid && post.startedAt > (worker?.startedAt || 0) && post.startedAt <= at) worker = post;
+  }
+  if (!worker) return false;
+  const calls = worker.flowCalls ??= new Map();
+  if (at < (calls.get(data.tag)?.at || 0)) return false;
+  calls.set(data.tag, { phase: data.phase, at });
+  return true;
 }
 
 function hydrateLlmSessions(throughput) {
@@ -3129,8 +3385,12 @@ function hydrateLlmSessions(throughput) {
     if (!Number.isInteger(wid)) continue;
     const local = llmSessions.get(wid);
     // 이벤트로 받은 최신 상태가 있으면 5초 주기 상태 스냅샷으로 덮어쓰지 않는다.
-    if (local && now - (local.receivedAt || 0) < 15000) continue;
-    llmSessions.set(wid, DashboardPresentation.sessionFromSnapshot(snapshot, now));
+    if (local && (
+      (Number.isInteger(local.revision) && Number.isInteger(snapshot?.revision))
+        ? local.revision >= snapshot.revision
+        : now - (local.receivedAt || 0) < 15000
+    )) continue;
+    llmSessions.set(wid, DashboardPresentation.sessionFromSnapshot(snapshot, now, local));
   }
 }
 
@@ -3376,10 +3636,8 @@ setInterval(() => {
   document.getElementById('clock').textContent = new Date().toLocaleTimeString('ko-KR');
   // 워커 카드 경과 시간 — 카드 재렌더(250ms 스로틀) 없이 1초마다 텍스트만 갱신
   if (!document.hidden) {
-    document.querySelectorAll('.worker-elapsed').forEach(el => {
-      const started = Number(el.dataset.started);
-      if (started > 0) el.textContent = fmtTime((Date.now() - started) / 1000);
-    });
+    const now = Date.now();
+    document.querySelectorAll('.worker-elapsed').forEach(el => paintWorkerElapsed(el, now));
   }
 }, 1000);
 

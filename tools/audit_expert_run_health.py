@@ -871,7 +871,7 @@ def _audit_logs(log_files: List[Path]) -> Dict[str, Any]:
                 if "Agentic Pipeline 시작" in line:
                     starts += 1
                     wc["post_start"] += 1
-                if "✅ Post " in line and "완료" in line:
+                if ("[OK] Post " in line or "\u2705 Post " in line) and "완료" in line:
                     completes += 1
                     wc["post_complete"] += 1
                 if "processing error" in line or "처리 오류:" in line or "Traceback" in line:
@@ -937,7 +937,7 @@ def _classify_worker_trace_event(line: str, *, post_id: str, global_idx: int | N
             return "global_start"
     if post_id and post_id not in line:
         return None
-    if "📌 Post ID:" in line:
+    if "Post ID:" in line:
         return "post_header"
     if "Agentic Pipeline start: Post" in line:
         return "pipeline_start"
@@ -959,7 +959,7 @@ def _classify_worker_trace_event(line: str, *, post_id: str, global_idx: int | N
         return "synthesizer_start"
     if "최종 판정 시작" in line:
         return "arbiter_start"
-    if "✅ Post " in line and "완료" in line:
+    if ("[OK] Post " in line or "\u2705 Post " in line) and "완료" in line:
         return "post_complete"
     if "processing error" in line or "처리 오류:" in line or "Traceback" in line:
         return "error"

@@ -1,9 +1,9 @@
 """Expert 대시보드 서버(FastAPI + SSE).
 
-``expert_main``에 내장된 데몬 스레드로 뜨거나 ``tools/dashboard_server.py``로 독립 실행된다. 독립
-서버가 떠 있으면 expert_main은 같은 포트의 ``/api/health``로 이를 감지하고 forwarder로 이벤트를
-보낸다. live 상태는 ``event_bus.monitor``에서, 저장된 결과와 실행 이력은 ``run_index``의 제한된
-탐색으로 읽는다. 이 서버는 결과·원장 파일을 쓰지 않고 읽어서 표시만 한다.
+``expert_main``의 데몬 스레드나 ``tools/dashboard_server.py``의 독립 프로세스로 실행한다.
+expert_main은 같은 포트의 /api/health에서 독립 서버를 확인하면 이벤트를 그 서버로 보낸다.
+현재 상태는 event_bus.monitor에서 읽고, 저장 결과와 이력은 run_index로 범위를 제한해 찾는다.
+서버는 결과와 원장 파일을 읽어 화면에 표시만 한다.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .event_bus import monitor
-from .run_index import RunIndex, bound_manifest, bound_manifest_rows, inside, row_meta
+from .run_index import RunIndex, bound_manifest, bound_manifest_rows, direct_path, inside, official_result, row_meta
 from .recovery_view import bind_recovery_view_row, read_recovery_view
 from .recovery_provider_view import bind_recovery_provider_view_row, read_recovery_provider_view
 from .recovery_native_view import bind_recovery_native_view_row, read_recovery_native_view
@@ -51,6 +51,17 @@ _LOG_DIR = _REPO_ROOT / "logs"
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _SLANG_DB_PATH = _REPO_ROOT / "slang_db" / "slang_db.json"
 
+
+def configure_disk_roots(*, output_root: Path | None, log_root: Path | None) -> None:
+    """독립 서버를 시작할 때 운영자가 지정한 기준 디렉터리를 설정한다."""
+    global _OUT_DIR, _LOG_DIR
+    resolved_output = output_root.expanduser().resolve(strict=True) if output_root else _OUT_DIR
+    resolved_logs = log_root.expanduser().resolve(strict=True) if log_root else _LOG_DIR
+    if (output_root and not resolved_output.is_dir()) or (log_root and not resolved_logs.is_dir()):
+        raise ValueError("Dashboard output and log roots must be directories")
+    _OUT_DIR, _LOG_DIR = resolved_output, resolved_logs
+
+
 # 프런트엔드 자산만 제공한다. 결과·로그 등 저장소의 다른 파일은 포함하지 않는다.
 app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="dashboard-static")
 
@@ -59,12 +70,11 @@ _HEALTH_SERVICE_MARKER = "expert-pipeline-monitor"
 
 
 def _is_standalone_mode() -> bool:
-    """tools/dashboard_server.py 로 뜬 standalone 프로세스 여부."""
+    """tools/dashboard_server.py로 실행한 독립 서버인지 확인한다."""
     return os.environ.get("DASHBOARD_STANDALONE", "0").strip() == "1"
 
 
-# standalone 모드에서 웹 UI의 resume 요청을 expert_main forwarder에 전달하기 위한
-# piggyback 플래그 (ingest 응답에 실어 보낸다).
+# 독립 서버는 이벤트 수신 응답에 재개 요청을 담아 expert_main에 전달한다.
 _pending_resume_lock = threading.Lock()
 _pending_resume_requested = False
 
@@ -82,10 +92,10 @@ async def index():
 
 @app.get("/api/health")
 async def api_health():
-    """감지/핸드셰이크용 식별 응답.
+    """expert_main이 서버 유형을 확인할 수 있도록 식별 정보를 반환한다.
 
-    내장 대시보드도 같은 app이라 이 엔드포인트를 갖지만 standalone=False라서
-    expert_main의 양보 대상이 되지 않는다.
+    내장 대시보드도 이 경로로 응답한다. standalone=False이면 expert_main은
+    이벤트를 외부로 보내지 않는다.
     """
     return JSONResponse({
         "ok": True,
@@ -103,7 +113,7 @@ def _ingest_token_ok(request: Request) -> bool:
 
 
 def _verified_failed_runner_binding(data):
-    """Legacy output-only UI needs actual local receipt/plan/manifest readback."""
+    """기존 결과 전용 화면에서는 로컬 확인 기록, 실행 계획과 매니페스트를 직접 읽어야 한다."""
     try:
         from tools.attach_manifest_dashboard import _failure_item
         ref, manifest_ref = data["receipt_ref"], data["manifest_ref"]
@@ -117,15 +127,13 @@ def _verified_failed_runner_binding(data):
 
 @app.post("/api/ingest")
 def api_ingest(request: Request, payload: Dict[str, Any] = Body(...)):
-    """expert_main forwarder가 보내는 이벤트/로그/스냅샷 배치를 주입한다.
+    """expert_main에서 묶어 보낸 이벤트, 로그와 스냅샷을 반영한다.
 
-    의도적으로 sync 핸들러(def) — FastAPI threadpool에서 실행되므로
-    monitor 주입 경로가 expert_main 워커 스레드의 emit과 동일한
-    (비-이벤트루프 스레드 → call_soon_threadsafe) 검증된 패턴을 탄다.
+    동기 함수로 선언해 FastAPI 스레드 풀에서 실행한다. expert_main 워커가
+    emit을 호출할 때와 마찬가지로 이벤트 루프 밖에서 call_soon_threadsafe를 사용한다.
     """
-    # 내장 모드 프로세스는 외부 ingest를 받지 않는다 — standalone이 죽은 사이
-    # 같은 포트를 다른 expert_main의 내장 대시보드가 차지했을 때 런 간
-    # 교차 주입(상태 오염)을 수신 측에서 차단한다.
+    # 독립 서버가 종료된 뒤 다른 실행의 내장 대시보드가 같은 포트를 쓸 수 있다.
+    # 실행 간 이벤트가 섞이지 않도록 내장 대시보드는 외부 이벤트를 받지 않는다.
     if not _is_standalone_mode():
         return JSONResponse(
             {"ok": False, "error": "ingest is only accepted in standalone mode"},
@@ -191,9 +199,9 @@ async def api_status():
 async def api_llm_resume(
     source: str = Query("web_dashboard", pattern="^[a-z_]{1,32}$"),
 ):
-    """대시보드에서 LLM suspend 상태를 재개합니다."""
-    # standalone 모드: suspend 컨트롤러는 expert_main 프로세스에 있으므로
-    # 직접 호출 대신 ingest 응답에 piggyback할 플래그만 세운다.
+    """대시보드에서 일시 중지한 LLM 처리를 재개한다."""
+    # 독립 서버에서는 expert_main이 일시 중지 상태를 관리한다.
+    # 다음 이벤트 수신 응답에 재개 요청을 담도록 표시한다.
     if _is_standalone_mode():
         if not monitor.llm_suspended:
             return JSONResponse(
@@ -246,7 +254,10 @@ async def api_result_detail(post_id: int):
     for path in _candidate_result_paths():
         if not path.exists():
             continue
-        item = _find_post_in_result_file(path, post_id)
+        try:
+            item = await asyncio.to_thread(_find_post_in_result_file, path, post_id)
+        except (OSError, ValueError, RecursionError):
+            return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
         if item is not None:
             output, _ = _current_output_binding()
             return JSONResponse(await asyncio.to_thread(_to_live_detail, item, summary=summary, output_path=output or path))
@@ -295,12 +306,48 @@ def _parse_run_ts(filename: str) -> Optional[str]:
         return raw
 
 
-def _load_result_file(filepath: Path) -> List[Dict[str, Any]]:
-    return _run_index.load_result(filepath, _OUT_DIR)
+def _load_result_file(filepath: Path, *, record=None) -> List[Dict[str, Any]]:
+    if not official_result(filepath):
+        return _run_index.load_result(filepath, _OUT_DIR)
+    rows = _run_index.load_result(filepath, _OUT_DIR, record=record)
+    return [_official_item(row) for row in rows]
+
+
+def _same_json(left, right):
+    """파이썬에서 값이 같아도 bool, int, float를 구분해 디코딩한 JSON을 비교한다."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _official_item(raw):
+    """검증한 결과만 복사해 화면용으로 변환한다. 잘못된 중첩 구조는 임의로 고치지 않는다."""
+    if "result" in raw and not isinstance(raw["result"], dict):
+        raise ValueError("invalid result wrapper")
+    item = _unwrap_result_item(raw)
+    analysis = item.get("analysis_result", item)
+    if not isinstance(analysis, dict) or not all(isinstance(analysis.get(k), dict) for k in ("identity", "analysis")):
+        raise ValueError("invalid official row")
+    novel = analysis["identity"].get("novel_identity")
+    if novel is not None and not isinstance(novel, dict):
+        raise ValueError("invalid novel identity")
+    if "result" in item:
+        raise ValueError("nested result wrapper")
+    if "analysis_result" in item:
+        if ("identity" in item or "analysis" in item) and (
+                set(analysis) != {"identity", "analysis"}
+                or not all(_same_json(item.get(key), analysis[key]) for key in ("identity", "analysis"))):
+            raise ValueError("conflicting official row projections")
+        return dict(item)
+    return {**item, "analysis_result": {"identity": item["identity"], "analysis": item["analysis"]}}
 
 
 def _unwrap_result_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    """중간 스냅샷 항목이면 실제 result payload를 꺼낸다."""
+    """중간 스냅샷이면 실제 결과가 담긴 result를 꺼낸다."""
     if not isinstance(item, dict):
         return {}
     nested = item.get("result")
@@ -309,10 +356,13 @@ def _unwrap_result_item(item: Dict[str, Any]) -> Dict[str, Any]:
     return item
 
 
-def _find_post_in_result_file(filepath: Path, post_id: int) -> Optional[Dict[str, Any]]:
+def _find_post_in_result_file(filepath: Path, post_id: int, record=None) -> Optional[Dict[str, Any]]:
     try:
-        data = _load_result_file(filepath)
-    except Exception:
+        data = (_load_result_file(filepath, record=record) if official_result(filepath)
+                else _load_result_file(filepath))
+    except (OSError, ValueError, RecursionError):
+        if official_result(filepath):
+            raise
         return None
 
     for raw_item in data:
@@ -328,11 +378,10 @@ def _is_final_result_file(path_or_name: Any) -> bool:
 
 
 def _current_output_binding() -> tuple[Optional[Path], bool]:
-    """Return the repository-local current output and whether a scope was declared.
+    """저장소 안의 현재 결과 경로와 조회 범위 지정 여부를 반환한다.
 
-    A declared current output is authoritative even while its final JSON is not
-    present yet.  Returning ``(None, True)`` for an unsafe binding prevents the
-    live API from silently reading an unrelated historical result.
+    현재 결과 경로가 지정됐다면 최종 JSON이 없어도 해당 경로만 사용한다.
+    경로를 신뢰할 수 없을 때는 (None, True)를 반환해 다른 실행의 결과를 읽지 않게 한다.
     """
 
     status = monitor.get_status()
@@ -343,18 +392,14 @@ def _current_output_binding() -> tuple[Optional[Path], bool]:
     output_path = Path(output_name)
     if not output_path.is_absolute():
         output_path = _OUT_DIR / output_path
-    try:
-        output_path = output_path.resolve()
-        output_path.relative_to(_OUT_DIR.resolve())
-    except (OSError, ValueError):
-        return None, True
-    if output_path.suffix.lower() != ".json":
+    output_path = direct_path(output_path, _OUT_DIR)
+    if output_path is None or output_path.suffix.lower() != ".json":
         return None, True
     return output_path, True
 
 
 def _run_id_from_current_output(output_path: Path) -> Optional[str]:
-    """Resolve the exact run id without borrowing a timestamp from history."""
+    """과거 실행의 시각을 가져오지 않고 현재 실행의 정확한 ID를 찾는다."""
     match = _FINAL_RESULT_RE.fullmatch(output_path.name)
     binding = bound_manifest(output_path, _OUT_DIR)
     if binding["binding_status"] == "MISMATCH":
@@ -393,10 +438,11 @@ def _candidate_result_paths() -> List[Path]:
         if output_path is None:
             return []
         candidate_paths.append(output_path)
+        if official_result(output_path):
+            return candidate_paths
 
-        # 실행 중에는 final JSON이 아직 flush 중일 수 있으므로 같은 디렉터리의
-        # current-run snapshot만 폴백으로 둔다. current scope가 선언된 동안에는
-        # post_id가 같은 과거 실행으로 넘어가지 않는다.
+        # 실행 중에는 최종 JSON을 쓰고 있을 수 있어 같은 디렉터리의 현재 실행 스냅샷만
+        # 대체 자료로 사용한다. post_id가 같아도 과거 실행 결과로 넘어가지 않는다.
         pending_snapshot = output_path.with_name(f"{output_path.stem}_pending_snapshot.json")
         if pending_snapshot not in candidate_paths:
             candidate_paths.append(pending_snapshot)
@@ -615,6 +661,7 @@ def _to_live_detail(item: Dict[str, Any], summary: Optional[Dict[str, Any]] = No
     }
     if output_path is not None:
         detail["run_manifest"] = bound_manifest(output_path, _OUT_DIR, item=item)
+    if output_path is not None and not official_result(output_path):
         detail["recovery_execution"] = read_recovery_view(output_path, _OUT_DIR, item=item)
         detail["recovery_provider_execution"] = read_recovery_provider_view(output_path, _OUT_DIR, item=item)
         detail["recovery_native_execution"] = read_recovery_native_view(output_path, _OUT_DIR, item=item)
@@ -638,9 +685,11 @@ async def api_runs():
 
 def _run_public(record):
     public = dict(record.public)
+    if official_result(record.path):
+        return public
     public["timestamp"] = _parse_run_ts(public.get("run_id") or public["filename"])
     run_id = public.get("run_id")
-    if run_id:
+    if run_id and _FULL_RUN_ID_RE.fullmatch(run_id):
         log = inside(_LOG_DIR / f"expert_run_{run_id}.log", _LOG_DIR)
         if log is not None and log.is_file():
             public["log_file"] = log.name
@@ -659,6 +708,10 @@ def _history_record(filename):
 
 def _history_item(item, record, recovery_view=None, provider_view=None, native_view=None):
     result = dict(_unwrap_result_item(item))
+    if official_result(record.path):
+        result["run_meta"] = row_meta(result)
+        result["run_manifest"] = record.row_binding(result)
+        return result
     recovery = (read_recovery_view(record.path, _OUT_DIR, item=result) if recovery_view is None
                 else bind_recovery_view_row(recovery_view, result))
     provider = (read_recovery_provider_view(record.path, _OUT_DIR, item=result) if provider_view is None
@@ -679,13 +732,17 @@ def _history_detail(filename, offset, limit, summary):
     if error is not None:
         return error
     try:
-        data = _load_result_file(record.path)
+        data = (_load_result_file(record.path, record=record) if official_result(record.path)
+                else _load_result_file(record.path))
         if not summary:
+            if official_result(record.path):
+                return JSONResponse([_history_item(item, record) for item in data])
             recovery = read_recovery_view(record.path, _OUT_DIR)
             provider = read_recovery_provider_view(record.path, _OUT_DIR)
             native = read_recovery_native_view(record.path, _OUT_DIR)
             return JSONResponse([_history_item(item, record, recovery, provider, native) for item in data])
         data = [_unwrap_result_item(item) for item in data]
+        binding = bound_manifest_rows(record.path, _OUT_DIR, data, manifest_path=record.manifest)
         relevant = sum(1 for item in data if ((item.get("analysis_result") or {}).get("identity") or {}).get("is_relevant"))
         identified = sum(1 for item in data if ((((item.get("analysis_result") or {}).get("identity") or {}).get("novel_identity") or {}).get("official_title")))
         return JSONResponse({
@@ -694,11 +751,13 @@ def _history_detail(filename, offset, limit, summary):
             "has_more": offset + limit < len(data),
             "stats": {"relevant": relevant, "identified": identified, "noise": len(data) - relevant},
             "run": _run_public(record),
-            "run_manifest": bound_manifest_rows(record.path, _OUT_DIR, data, manifest_path=record.manifest),
-            "recovery_native_execution": read_recovery_native_view(record.path, _OUT_DIR),
-            "recovery_native_export_manifest": bound_manifest(record.path, _OUT_DIR, manifest_path=record.manifest),
+            "run_manifest": binding,
+            **({} if official_result(record.path) else {
+                "recovery_native_execution": read_recovery_native_view(record.path, _OUT_DIR),
+                "recovery_native_export_manifest": bound_manifest(record.path, _OUT_DIR, manifest_path=record.manifest),
+            }),
         })
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, RecursionError):
         return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
 
 
@@ -719,7 +778,10 @@ async def api_run_post_detail(filename: str, post_id: int):
     record, error = await asyncio.to_thread(_history_record, filename)
     if error is not None:
         return error
-    item = await asyncio.to_thread(_find_post_in_result_file, record.path, post_id)
+    try:
+        item = await asyncio.to_thread(_find_post_in_result_file, record.path, post_id, record)
+    except (OSError, ValueError, RecursionError):
+        return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
     if item is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse(await asyncio.to_thread(_history_item, item, record))
@@ -772,21 +834,15 @@ async def api_log_detail(filename: str, tail: int = Query(300, ge=1, le=5000)):
 
 
 def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[str]]:
-    """로그 파일에서 특정 post_id의 처리 구간을 추출합니다.
-    
-    마커:
-      시작: '📌 Post ID: {post_id}' (배너 블록의 일부)
-      끝:   '✅ Post {post_id} 완료' 이후 몇 줄 더 포함
-    
-    배너 시작 줄(===…) 부터 완료 마커 이후 구분선(===…)까지 추출합니다.
+    """로그 파일에서 지정한 게시글의 처리 구간을 추출한다.
+    시작 배너부터 완료 메시지 뒤의 토큰 요약과 구분선까지 포함한다.
     """
     filepath = inside(filepath, _LOG_DIR)
     if filepath is None:
         return None
     try:
-        # GB급 통합 로그를 통째로 read하면 메모리 스파이크(파일 크기의 2-3배)가
-        # 발생한다 — 상한 초과 파일은 건너뛴다 (워커별 로그가 1차 탐색 대상이라
-        # 대부분 거기서 찾는다). DASHBOARD_POST_LOG_MAX_FILE_MB로 조정 가능.
+        # 대용량 통합 로그를 한꺼번에 읽으면 파일 크기의 2~3배까지 메모리를 쓸 수 있다.
+        # 워커 로그부터 찾고 DASHBOARD_POST_LOG_MAX_FILE_MB를 초과한 파일은 건너뛴다.
         try:
             max_mb = float(os.environ.get("DASHBOARD_POST_LOG_MAX_FILE_MB", "200"))
         except Exception:
@@ -799,14 +855,24 @@ def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[s
 
     lines = text.splitlines()
     total = len(lines)
-    post_id_str = str(post_id)
-    marker_start = f"📌 Post ID: {post_id_str}"
-    marker_end_prefix = f"✅ Post {post_id_str} 완료"
 
-    # 시작 위치 찾기 — "📌 Post ID:" 줄 탐색
+    # 과거 로그에는 게시글 번호와 완료 문구 앞에 기호가 붙고, 새 로그에는 시각·워커 접두사가 붙을 수 있다.
+    post_id_header_re = re.compile(r"(?:^|[\]\s]|\U0001f4cc\s*)Post ID:\s*(\d+)\s*$")
+
+    def header_id(line: str) -> str:
+        match = post_id_header_re.search(line)
+        if match:
+            return match.group(1)
+        if "\U0001f4cc Post ID: " in line:
+            return line.partition("Post ID: ")[2].strip()
+        return ""
+
+    post_id_str = str(post_id)
+    marker_end = f"Post {post_id_str} 완료"
+
     start_idx = None
     for i, line in enumerate(lines):
-        if marker_start in line:
+        if header_id(line) == post_id_str:
             # 배너 시작(===…) 줄로 역추적 (최대 5줄)
             banner_start = i
             for back in range(1, 6):
@@ -819,24 +885,23 @@ def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[s
     if start_idx is None:
         return None
 
-    # 끝 위치 찾기 — "✅ Post {id} 완료" 줄 이후 구분선까지
+    # 완료 메시지 뒤의 구분선까지 찾는다.
     end_idx = total  # 기본값: 파일 끝
     found_end_marker = False
     for i in range(start_idx + 1, total):
-        if marker_end_prefix in lines[i]:
+        if f"[OK] {marker_end}" in lines[i] or f"\u2705 {marker_end}" in lines[i]:
             found_end_marker = True
             # 완료 마커 이후 추가 줄 포함 (토큰 요약, 구분선 등)
             end_idx = i + 1
             for j in range(i + 1, min(i + 80, total)):
                 end_idx = j + 1
                 # 다음 게시글 배너 시작이면 중단
-                if "📌 Post ID:" in lines[j] and marker_start not in lines[j]:
+                if header_id(lines[j]) not in ("", post_id_str):
                     end_idx = j  # 다음 게시글 배너 전까지
                     break
-                if lines[j].strip().startswith("=" * 10) and j > i + 2:
-                    # 다음 배너의 === 줄이면 한 줄 더 포함하고 중단
-                    # 다음 줄이 "🤖" 로 시작하면 배너이므로 여기서 끊기
-                    if j + 1 < total and "🤖" in lines[j + 1]:
+                if lines[j].strip().startswith("=" * 10):
+                    # 다음 게시글의 배너는 포함하지 않는다.
+                    if j + 1 < total and "Agentic Pipeline 시작" in lines[j + 1]:
                         end_idx = j
                         break
             break
@@ -844,7 +909,7 @@ def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[s
     if not found_end_marker:
         # 완료 마커를 못 찾은 경우 — 다음 게시글 시작 전까지
         for i in range(start_idx + 5, total):
-            if "📌 Post ID:" in lines[i] and marker_start not in lines[i]:
+            if header_id(lines[i]) not in ("", post_id_str):
                 end_idx = i
                 for back in range(1, 6):
                     if i - back > start_idx and lines[i - back].strip().startswith("=" * 10):
@@ -857,11 +922,10 @@ def _extract_post_log_from_file(filepath: Path, post_id: int) -> Optional[List[s
 
 @app.get("/api/post_log/{post_id}")
 def api_post_log(post_id: int, source: str = Query("auto", pattern="^(auto|file)$")):
-    """특정 post_id의 처리 로그를 추출하여 반환합니다.
+    """지정한 게시글의 처리 로그를 반환한다.
 
-    의도적으로 sync 핸들러(def) — 로그 파일 추출이 대형 파일(수십 MB~GB)
-    전체 read라 async로 두면 uvicorn 이벤트 루프가 블로킹되어 SSE/상태 API가
-    전부 멈춘다. FastAPI threadpool에서 실행되면 루프는 계속 돈다.
+    대용량 로그 파일을 읽는 동안에도 SSE와 상태 API가 응답해야 한다.
+    동기 함수로 선언하면 FastAPI가 스레드 풀에서 실행하므로 uvicorn 이벤트 루프를 막지 않는다.
 
     검색 순서:
     1. 현재 실행 중인 배치의 로그 (인메모리) — source=file이면 건너뜀
@@ -1008,7 +1072,7 @@ def start_dashboard(host: str = "0.0.0.0", port: int = 0) -> threading.Thread:
     """
     별도 데몬 스레드에서 대시보드 서버를 기동합니다.
     expert_main.py 에서 호출합니다.
-    
+
     Returns:
         기동된 Thread 객체
     """

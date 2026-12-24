@@ -206,20 +206,28 @@ class CurrentLogBindingContract(unittest.IsolatedAsyncioTestCase):
             current_log = log_dir / "expert_run_20260922_234704_270181_W2.log"
             old_log = log_dir / "expert_run_20260922_210603_632991_W2.log"
             current_log.write_text(
-                "==========\n📌 Post ID: 2\nCURRENT\n✅ Post 2 완료\n", encoding="utf-8"
+                "==========\nPost ID: 2\nCURRENT\n[OK] Post 2 완료\n요약\n==========\n"
+                "[W2][2/2] Agentic Pipeline 시작\n==========\nPost ID: 3\nNEXT\n", encoding="utf-8"
             )
             old_log.write_text(
-                "==========\n📌 Post ID: 2\nOLD\n✅ Post 2 완료\n", encoding="utf-8"
+                "==========\n\U0001f4cc Post ID: 2\nOLD\n\u2705 Post 2 완료\n", encoding="utf-8"
             )
             with (
                 patch.object(server_module, "monitor", _State(str(current.resolve()))),
-                patch.object(server_module, "_OUT_DIR", out_dir),
-                patch.object(server_module, "_LOG_DIR", log_dir),
+                patch.object(server_module, "_OUT_DIR", root / "dashboard" / "out"),
+                patch.object(server_module, "_LOG_DIR", root / "dashboard" / "logs"),
             ):
+                # 독립 서버와 배치가 서로 다른 결과 디렉터리를 사용할 수 있다.
+                self.assertEqual(server_module.api_post_log(2, source="file").status_code, 404)
+                server_module.configure_disk_roots(output_root=out_dir, log_root=log_dir)
                 response = server_module.api_post_log(2, source="file")
+                old_lines = server_module._extract_post_log_from_file(old_log, 2)
+        self.assertIn("OLD", old_lines)
         payload = json.loads(response.body)
         self.assertIn("CURRENT", payload["lines"])
         self.assertNotIn("OLD", payload["lines"])
+        self.assertNotIn("[W2][2/2] Agentic Pipeline 시작", payload["lines"])
+        self.assertNotIn("NEXT", payload["lines"])
         self.assertEqual(payload["source"], current_log.name)
 
     async def test_mismatched_manifest_cannot_select_a_current_run_log(self):
@@ -241,7 +249,7 @@ class CurrentLogBindingContract(unittest.IsolatedAsyncioTestCase):
             )
             old_log = log_dir / "expert_run_20260922_210603_632991_W2.log"
             old_log.write_text(
-                "==========\n📌 Post ID: 2\nOLD\n✅ Post 2 완료\n", encoding="utf-8"
+                "==========\n\U0001f4cc Post ID: 2\nOLD\n\u2705 Post 2 완료\n", encoding="utf-8"
             )
             with (
                 patch.object(server_module, "monitor", _State(str(current.resolve()))),

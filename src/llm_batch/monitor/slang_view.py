@@ -1,8 +1,8 @@
 """Slang DB 화면(``/api/slang-db``)용 표현 변환.
 
-``slang_db.json``에서 읽은 payload를 제목별 화면 행과 전체 요약으로 바꾸는 순수 함수만 둔다.
-파일 읽기, 경로, route는 ``monitor.server``에 남는다. 이 변환은 읽기 전용 표시이며 중앙
-Slang DB 쓰기나 공개 판정 권한과 연결되지 않는다.
+``slang_db.json``의 데이터를 제목별 화면 행과 전체 요약으로 바꾸는 순수 함수만 둔다.
+파일 읽기, 경로와 라우팅은 ``monitor.server``에서 담당한다. 이 변환은 화면 표시용이며
+중앙 Slang DB 쓰기나 공개 판정에는 관여하지 않는다.
 """
 from __future__ import annotations
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -15,6 +16,8 @@ from typing import Any
 FINAL_RESULT = re.compile(r"^expert_result_(\d{8}_\d{6}_\d+)\.json$")
 RUN_ID = re.compile(r"^\d{8}_\d{6}_\d+$")
 RUN_KEY = re.compile(r"^run_[0-9a-f]{32}$")
+OFFICIAL_PATH = re.compile(r"m3_wave[0-9]+_[0-9]{8}(/s[0-9]+_official_shadow[0-9]+(/run_root)?)?")
+PRUNED = {"image_cache", "frames", "web_cache", "docker_logs", "launcher_logs", "__pycache__", ".pytest_cache"}
 MANIFEST_LIMIT = 2 * 1024 * 1024
 RESULT_LIMIT = 128 * 1024 * 1024
 RECENT_CURRENT_LIMIT = 24
@@ -69,20 +72,104 @@ def inside(path: Path, root: Path) -> Path | None:
         return None
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def direct_path(path: Path, root: Path) -> Path | None:
+    """resolve()가 링크를 따라가기 전에 입력 경로 자체를 먼저 검사한다."""
+    try:
+        if ".." in path.parts:
+            return None
+        absolute = path.absolute()
+        base = root.absolute()
+        absolute.relative_to(base)
+        for part in (absolute, *absolute.parents):
+            if _linked(part):
+                return None
+            if part == base:
+                break
+        return inside(absolute, base)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def official_result(path: Path) -> bool:
+    return path.name == "results.json" and path.parent.name == "run_root"
+
+
+def _sidecar(output: Path) -> Path:
+    return output.with_name("manifest.json" if official_result(output) else f"{output.stem}_manifest.json")
+
+
+def _official_manifest(path: Path) -> bool:
+    return path.name == "manifest.json" and path.parent.name == "run_root"
+
+
+def _complete(payload: dict[str, Any]) -> bool:
+    for key in ("run_id", "run_spec_sha256", "plan_pin", "wal_sha256", "results_sha256"):
+        value = payload.get(key)
+        pattern = r"[0-9a-f]{32}" if key == "run_id" else r"[0-9a-f]{64}"
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            return False
+    for key in ("input_post_count", "completed_count", "flushed_count", "failed_count", "pending_count"):
+        if type(payload.get(key)) is not int or payload[key] < 0:
+            return False
+    return (payload.get("large_run_complete") is True
+            and payload["input_post_count"] == payload["completed_count"] == payload["flushed_count"]
+            and payload["failed_count"] == payload["pending_count"] == 0)
+
+
+def _official_output(payload: dict[str, Any], root: Path, manifest: Path, path: Path) -> Path | None:
+    if not _complete(payload) or direct_path(manifest, root) is None or not manifest.is_file():
+        return None
+    output = manifest.with_name("results.json")
+    duplicate = manifest.with_name("results_manifest.json")
+    if path.name != output.name or duplicate.exists() or _linked(duplicate):
+        return None
+    target = direct_path(output, root)
+    if target is None or not target.is_file():
+        return None
+    candidates = [path] if path.is_absolute() else [root / path]
+    if not path.is_absolute() and path.parts[0] == "out" and root.name == "out":
+        candidates.append(root.parent / path)
+    matches = []
+    for candidate in candidates:
+        safe = direct_path(candidate, root)
+        if safe is None:
+            return None
+        if safe.exists():
+            matches.append(safe)
+    return target if matches == [target] else None
+
+
+def _unique_keys(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return data
+
+
 def read_object(path: Path, root: Path) -> dict[str, Any] | None:
-    safe = inside(path, root)
+    safe = direct_path(path, root)
     if safe is None:
         return None
     try:
         stat = safe.stat()
         if stat.st_size > MANIFEST_LIMIT:
             return None
-        data = json.loads(safe.read_text(encoding="utf-8"))
+        if not safe.is_file():
+            return None
+        with safe.open("rb") as stream:
+            raw = stream.read(min(stat.st_size + 1, MANIFEST_LIMIT))
+        if len(raw) != stat.st_size:
+            return None
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys if _official_manifest(path) else None)
         after = safe.stat()
         if (after.st_mtime_ns, after.st_size) != (stat.st_mtime_ns, stat.st_size):
             raise ValueError("result changed while reading; retry after the writer finishes")
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RecursionError):
         return None
 
 
@@ -91,14 +178,16 @@ def manifest_output(payload: dict[str, Any], root: Path, manifest: Path | None =
     if not isinstance(name, str) or not name.strip():
         return None
     path = Path(name)
-    if ".." in path.parts:
+    if ".." in path.parts or (path.anchor and not path.is_absolute()):
         return None
-    safe = inside(path if path.is_absolute() else root / path, root)
-    # 과거 CLI는 repo-relative out/...를 기록했다. 정확한 sidecar를
-    # 읽는 경우에만 허용하며 out-relative 동명 파일이 있으면 추측하지 않는다.
+    if manifest is not None and _official_manifest(manifest):
+        return _official_output(payload, root, manifest, path)
+    safe = direct_path(path if path.is_absolute() else root / path, root)
+    # 과거 CLI는 저장소 기준의 out/... 경로를 기록했다. 해당 메타데이터 파일과
+    # 정확히 일치할 때만 허용하며 out 기준으로 같은 이름의 파일이 있으면 선택하지 않는다.
     if (not path.is_absolute() and path.parts and path.parts[0] == "out"
             and root.resolve().name == "out" and manifest is not None):
-        compatibility = inside(root.resolve().parent / path, root)
+        compatibility = direct_path(root.resolve().parent / path, root)
         safe_manifest = inside(manifest, root)
         if (compatibility is not None and safe is not None and safe != compatibility
                 and safe.exists() and compatibility.exists()):
@@ -108,7 +197,7 @@ def manifest_output(payload: dict[str, Any], root: Path, manifest: Path | None =
             if safe is None or (safe != compatibility and safe.exists()):
                 return None
             safe = compatibility
-    if safe is None or safe.suffix.lower() != ".json":
+    if safe is None or safe.suffix.lower() != ".json" or official_result(safe):
         return None
     if safe.stem.endswith(("_manifest", "_pending_snapshot", "_checkpoint")):
         return None
@@ -119,14 +208,14 @@ def manifest_target(payload: dict[str, Any], root: Path, manifest: Path) -> Path
     output = manifest_output(payload, root, manifest)
     if output is None:
         return None
-    safe_manifest = inside(manifest, root)
-    if safe_manifest == output.with_name(f"{output.stem}_manifest.json"):
+    safe_manifest = direct_path(manifest, root)
+    if safe_manifest == _sidecar(output):
         return output
     # expert_main의 실제 subset sidecar는 output_file을 주 결과로 유지한다.
     subset_name = payload.get("completed_subset_json")
     if isinstance(subset_name, str) and subset_name:
         subset = Path(subset_name)
-        subset = inside(subset if subset.is_absolute() else root / subset, root)
+        subset = direct_path(subset if subset.is_absolute() else root / subset, root)
         if (subset is not None and subset.suffix.lower() == ".json"
                 and subset.parent == output.parent and subset.stem == f"{output.stem}_completed_subset"
                 and safe_manifest == subset.with_name(f"{subset.stem}_manifest.json")):
@@ -171,13 +260,18 @@ def _row_bindings(meta: dict[str, Any], key: str) -> set[str]:
 def bound_manifest(output: Path, root: Path, *, item: dict[str, Any] | None = None,
                    manifest_path: Path | None = None, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """행 기록과 종료 기록을 섞지 않고 출처·연결 상태를 따로 반환한다."""
-    path = manifest_path or output.with_name(f"{output.stem}_manifest.json")
+    path = manifest_path or _sidecar(output)
     payload = payload if payload is not None else read_object(path, root)
     if payload is None:
         return {"binding_status": "MISSING", "reason_codes": ["MANIFEST_MISSING_OR_INVALID"], "summary": {}}
-    safe_output = inside(output, root)
+    safe_output = direct_path(output, root)
     if safe_output is None or manifest_target(payload, root, path) != safe_output:
         return {"binding_status": "MISMATCH", "reason_codes": ["MANIFEST_OUTPUT_MISMATCH"], "summary": {}}
+    kind = "COMPLETED_SUBSET" if safe_output != manifest_output(payload, root, path) else "RESULT"
+    return _row_binding(payload, item, kind)
+
+
+def _row_binding(payload, item, artifact_kind):
     reasons: list[str] = []
     missing: list[str] = []
     if item is not None:
@@ -197,7 +291,6 @@ def bound_manifest(output: Path, root: Path, *, item: dict[str, Any] | None = No
         return {"binding_status": "MISMATCH", "reason_codes": reasons, "summary": {}}
     # 읽는 대상이 원본 result인지 명시된 completed subset인지 구별한다.
     # terminal 확정은 저장 마감이며 전체 행의 성공/실패 판정이 아니다.
-    artifact_kind = "COMPLETED_SUBSET" if inside(output, root) != manifest_output(payload, root, path) else "RESULT"
     return {"binding_status": "PARTIAL" if missing else "BOUND", "reason_codes": missing,
             "artifact_kind": artifact_kind, "summary": summary(payload)}
 
@@ -210,7 +303,7 @@ def bound_manifest_rows(output: Path, root: Path, items: list[dict[str, Any]],
     MISMATCH면 즉시 MISMATCH다. 행마다 빠진 필드는 모아 PARTIAL로 표시하며, 과거 결과에 기록되지
     않은 값을 추정해 채우지 않는다. BOUND는 저장 자료가 서로 연결됐다는 뜻이지 품질 승인이 아니다.
     """
-    path = manifest_path or output.with_name(f"{output.stem}_manifest.json")
+    path = manifest_path or _sidecar(output)
     payload = read_object(path, root)
     binding = bound_manifest(output, root, manifest_path=path, payload=payload)
     if binding["binding_status"] in ("MISSING", "MISMATCH"):
@@ -219,7 +312,7 @@ def bound_manifest_rows(output: Path, root: Path, items: list[dict[str, Any]],
     for item in items:
         nested = item.get("result")
         item = nested if isinstance(nested, dict) else item
-        checked = bound_manifest(output, root, item=item, manifest_path=path, payload=payload)
+        checked = _row_binding(payload, item, binding["artifact_kind"])
         if checked["binding_status"] == "MISMATCH":
             return checked
         missing.update(checked["reason_codes"])
@@ -236,6 +329,30 @@ class RunRecord:
     payload: dict[str, Any]
     public: dict[str, Any]
 
+    def row_binding(self, item):
+        # 선택한 기록은 이미 전체 결과와 다시 대조했다.
+        return _row_binding(self.payload, item, self.public["artifact_kind"])
+
+
+def _started(value):
+    if type(value) in (int, float) and value > 0:
+        try:
+            return datetime.fromtimestamp(value)
+        except (OSError, ValueError, OverflowError):
+            pass
+    return None
+
+
+def _order(record: RunRecord):
+    run_id = record.public["run_id"] or ""
+    if official_result(record.path):
+        started = _started(record.payload.get("started_at"))
+        return (started.timestamp() if started else record.public["modified_at"], run_id)
+    try:
+        return (datetime.strptime(run_id[:15], "%Y%m%d_%H%M%S").timestamp(), run_id)
+    except (ValueError, OSError, OverflowError):
+        return (0, run_id)
+
 
 class RunIndex:
     """저장된 실행 결과를 읽기 전용으로 찾는 제한된 인덱스.
@@ -247,8 +364,9 @@ class RunIndex:
     서버를 재시작하면 비워진다.
     """
 
-    def __init__(self, *, ttl: float = 30.0, max_entries: int = 50000,
+    def __init__(self, root: Path | None = None, *, ttl: float = 30.0, max_entries: int = 50000,
                  max_manifests: int = 2000, max_depth: int = 12):
+        self.default_root = root
         self.ttl = ttl
         self.max_entries = max_entries
         self.max_manifests = max_manifests
@@ -260,26 +378,45 @@ class RunIndex:
         # 현재 실행으로 실제 확인한 경로/실행 ID만 제한적으로 기억한다.
         # payload를 기준값으로 캐시하지 않고 records()마다 sidecar를 다시 읽는다.
         self._recent_current: OrderedDict[str, tuple[Path, str]] = OrderedDict()
-        self._result_cache: OrderedDict[tuple[str, int, int], list[dict[str, Any]]] = OrderedDict()
+        self._result_cache: OrderedDict[tuple[str, int, int, str | None], list[dict[str, Any]]] = OrderedDict()
         self.truncated = False
 
-    def load_result(self, path: Path, root: Path) -> list[dict[str, Any]]:
-        safe = inside(path, root)
+    def load_result(self, path: Path, root: Path, *, record: RunRecord | None = None) -> list[dict[str, Any]]:
+        safe = direct_path(path, root)
         if safe is None:
             raise ValueError("result is outside the configured output directory")
+        expected = None
+        if official_result(safe):
+            manifest = _sidecar(safe)
+            payload = read_object(manifest, root)
+            if (payload is None or manifest_target(payload, root, manifest) != safe
+                    or (record is not None and (record.path != safe or payload != record.payload))):
+                raise ValueError("official result binding changed")
+            expected = payload["results_sha256"]
         stat = safe.stat()
         if stat.st_size > RESULT_LIMIT:
             raise ValueError("result exceeds dashboard read limit")
-        key = (str(safe), stat.st_mtime_ns, stat.st_size)
+        key = (str(safe), stat.st_mtime_ns, stat.st_size, expected)
         with self._lock:
             cached = self._result_cache.get(key)
             if cached is not None:
                 self._result_cache.move_to_end(key)
-                return cached
-        data = json.loads(safe.read_text(encoding="utf-8"))
+                if expected is None:
+                    return cached
+        # 수정 시각은 복원할 수 있으므로 공식 캐시가 일치해도 파일 내용을 다시 확인한다.
+        with safe.open("rb") as stream:
+            raw = stream.read(min(stat.st_size + 1, RESULT_LIMIT))
+        if len(raw) != stat.st_size or (expected and hashlib.sha256(raw).hexdigest() != expected):
+            raise ValueError("result digest or size mismatch")
+        data = cached if cached is not None else json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_keys if expected else None)
         after = safe.stat()
         if (after.st_mtime_ns, after.st_size) != (stat.st_mtime_ns, stat.st_size):
             raise ValueError("result changed while reading; retry after the writer finishes")
+        if expected and (direct_path(path, root) != safe or read_object(manifest, root) != payload
+                         or manifest_target(payload, root, manifest) != safe
+                         or not isinstance(data, list) or len(data) != payload["completed_count"]):
+            raise ValueError("result count or binding mismatch")
         if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
             raise ValueError("top-level JSON must be an array of objects")
         # 큰 결과는 요청할 때만 읽으며 상주 캐시 총 원본 크기도 제한한다.
@@ -301,6 +438,7 @@ class RunIndex:
         self.truncated = False
         while pending:
             parent, depth = pending.popleft()
+            children = []
             try:
                 with os.scandir(parent) as entries:
                     for entry in entries:
@@ -308,7 +446,7 @@ class RunIndex:
                         if seen > self.max_entries:
                             self.truncated = True
                             return
-                        if entry.is_symlink():
+                        if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if inside(Path(entry.path), root) is None:
@@ -317,14 +455,27 @@ class RunIndex:
                             # 디렉터리 항목 자체는 기존 예산에 세되 그 하위 캐시 파일은 열거하지 않는다.
                             if depth == 0 and entry.name == "url_fetch_cache":
                                 continue
+                            if entry.name in PRUNED:
+                                if entry.name == "frames":
+                                    self.truncated = True
+                                continue
                             if depth < self.max_depth:
-                                pending.append((Path(entry.path), depth + 1))
+                                child = Path(entry.path)
+                                if depth > 2:
+                                    pending.append((child, depth + 1))
+                                    continue
+                                try:
+                                    modified = entry.stat(follow_symlinks=False).st_mtime_ns
+                                except OSError:
+                                    modified = float("-inf")
+                                children.append((modified, entry.name, child))
                             else:
                                 self.truncated = True
                         elif entry.is_file(follow_symlinks=False):
                             if depth == 0 and FINAL_RESULT.fullmatch(entry.name):
                                 yield Path(entry.path), False
-                            elif entry.name.endswith("_manifest.json"):
+                            elif (entry.name.endswith("_manifest.json")
+                                  or (entry.name == "manifest.json" and parent.name == "run_root")):
                                 manifests += 1
                                 if manifests > self.max_manifests:
                                     self.truncated = True
@@ -332,14 +483,19 @@ class RunIndex:
                                 yield Path(entry.path), True
             except OSError:
                 continue
+            priority = []
+            for _, _, child in sorted(children, reverse=True):
+                queue = priority if OFFICIAL_PATH.fullmatch(child.relative_to(root).as_posix()) else pending
+                queue.append((child, depth + 1))
+            pending.extendleft(reversed(priority))
 
     def _record(self, path: Path, manifest: Path | None, payload: dict[str, Any], root: Path) -> RunRecord | None:
-        safe = inside(path, root)
+        safe = direct_path(path, root)
         if safe is None:
             return None
         try:
             stat = safe.stat()
-            if not safe.is_file():
+            if not safe.is_file() or (official_result(safe) and stat.st_size > RESULT_LIMIT):
                 return None
             # 배열 여부는 고정 크기만 읽는다. 전체 파싱은 선택한 실행에 한정한다.
             with safe.open("r", encoding="utf-8") as stream:
@@ -350,7 +506,8 @@ class RunIndex:
         rel = safe.relative_to(root).as_posix()
         match = FINAL_RESULT.fullmatch(safe.name)
         run_id = payload.get("run_id") or (match.group(1) if match else None)
-        run_id = run_id if isinstance(run_id, str) and RUN_ID.fullmatch(run_id) else None
+        if not official_result(safe):
+            run_id = run_id if isinstance(run_id, str) and RUN_ID.fullmatch(run_id) else None
         key = "run_" + hashlib.sha256(f"{rel}\0{run_id or ''}".encode()).hexdigest()[:32]
         is_subset = safe.stem.endswith("_completed_subset") and payload.get("completed_subset_json")
         count = payload.get("completed_subset_count" if is_subset else "completed_count")
@@ -379,38 +536,34 @@ class RunIndex:
             "log_file": None, "manifest_summary": summary(payload),
             "modified_at": stat.st_mtime,
         }
+        if official_result(safe):
+            started = _started(payload.get("started_at"))
+            public["timestamp"] = started.strftime("%Y-%m-%d %H:%M:%S") if started else None
+            public["result_format"] = "single_exposure"
         return RunRecord(safe, manifest, payload, public)
 
     def _current_record(self, output: Path | None, root: Path) -> RunRecord | None:
         """탐색 상한과 별개로 현재 실행 한 건의 유효한 sidecar만 읽는다."""
-        safe = inside(output, root) if output is not None else None
+        safe = direct_path(output, root) if output is not None else None
         if safe is None or safe.suffix.lower() != ".json":
             return None
-        manifest = safe.with_name(f"{safe.stem}_manifest.json")
+        manifest = _sidecar(safe)
         payload = read_object(manifest, root)
         if payload is None or manifest_target(payload, root, manifest) != safe:
             return None
         return self._record(safe, manifest, payload, root)
 
     def _retained_current_record(self, output: Path, run_id: str, root: Path) -> RunRecord | None:
-        """이전에 본 current 경로도 매번 경계·링크·sidecar·실행 ID를 다시 확인한다."""
-        if inside(output, root) != output:
-            return None
-        try:
-            for target in (output, output.with_name(f"{output.stem}_manifest.json")):
-                for part in (target, *target.parents):
-                    if part == root:
-                        break
-                    if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
-                        return None
-        except (OSError, ValueError, RuntimeError):
-            return None
+        """이전에 확인한 현재 실행 경로도 매번 경계, 링크, 메타데이터 파일과 실행 ID를 다시 확인한다."""
         record = self._current_record(output, root)
         if record is None or record.public["run_id"] != run_id:
             return None
         return record
 
-    def records(self, root: Path, *, current_output: Path | None = None) -> dict[str, RunRecord]:
+    def records(self, root: Path | None = None, *, current_output: Path | None = None) -> dict[str, RunRecord]:
+        root = root or self.default_root
+        if root is None:
+            raise ValueError("output directory required")
         root = root.resolve()
         with self._lock:
             if root != self._root:
@@ -418,6 +571,13 @@ class RunIndex:
                 self._result_cache.clear()
             if root == self._root and time.monotonic() < self._expires:
                 records = dict(self._records)
+                for key, record in self._records.items():
+                    if official_result(record.path):
+                        fresh = self._current_record(record.path, root)
+                        if fresh is None or fresh.public["run_key"] != key:
+                            records.pop(key)
+                        else:
+                            records[key] = fresh
             else:
                 by_path: dict[Path, RunRecord] = {}
                 for path, is_manifest in self._paths(root):
@@ -430,14 +590,14 @@ class RunIndex:
                     record = self._record(output, path if is_manifest else None, payload, root)
                     if record and (record.path not in by_path or record.manifest is not None):
                         by_path[record.path] = record
-                self._records = {r.public["run_key"]: r for r in sorted(by_path.values(), key=lambda r: r.public["run_id"] or "", reverse=True)}
+                self._records = {r.public["run_key"]: r for r in sorted(by_path.values(), key=_order, reverse=True)}
                 self._root, self._expires = root, time.monotonic() + self.ttl
                 records = dict(self._records)
             # 일반 탐색 캐시와 별개로 최근 current 좌표만 보존한다.
             # 현재 실행이 바뀌어도 탐색 상한 밖의 직전 실행을 선택할 수 있다.
             current = self._current_record(current_output, root)
             if current is not None and current.public["run_id"] is not None:
-                # symlink를 통해 들어온 별도 표면 경로는 보존 권한으로 추가하지 않는다.
+                # 심볼릭 링크로 접근한 별도 경로에는 보존 권한을 추가하지 않는다.
                 if current_output is not None and current_output.absolute() == current.path:
                     fresh = self._retained_current_record(current.path, current.public["run_id"], root)
                     if fresh is not None:
@@ -458,7 +618,7 @@ class RunIndex:
             if current is not None:
                 records = {key: record for key, record in records.items() if record.path != current.path}
                 records[current.public["run_key"]] = current
-            return dict(sorted(records.items(), key=lambda pair: pair[1].public["run_id"] or "", reverse=True))
+            return dict(sorted(records.items(), key=lambda pair: _order(pair[1]), reverse=True))
 
     def resolve(self, name: str, root: Path, *, current_output: Path | None = None) -> RunRecord | None:
         if RUN_KEY.fullmatch(name):
@@ -479,17 +639,17 @@ class RunIndex:
             if record is None:
                 return None
         elif FINAL_RESULT.fullmatch(name):
-            path = inside(root / name, root)
+            path = direct_path(root / name, root)
             if path is None:
                 return None
-            manifest = path.with_name(f"{path.stem}_manifest.json")
+            manifest = _sidecar(path)
             payload = read_object(manifest, root)
             if payload is not None and manifest_target(payload, root, manifest) != path:
                 return None
             record = self._record(path, manifest if payload is not None else None, payload or {}, root.resolve())
         else:
             return None
-        if record is None or inside(record.path, root) != record.path:
+        if record is None or direct_path(record.path, root) != record.path:
             return None
         if record.manifest is not None:
             payload = read_object(record.manifest, root)

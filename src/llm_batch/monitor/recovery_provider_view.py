@@ -1,4 +1,4 @@
-"""별도 provider 근거 보고서의 파일·base 연결만 읽는다. GET은 실행하지 않는다."""
+"""제공자 근거 보고서와 기준 파일의 연결만 읽는다. GET에서는 제공자를 호출하지 않는다."""
 from __future__ import annotations
 
 import json
@@ -21,7 +21,7 @@ def _view_path(output: Path) -> Path:
 
 
 def _check_report(report: dict, base: dict) -> None:
-    # 이 확인은 보고서 schema/self SHA만 본다. 원장·key를 읽어 검증하지 않는다.
+    # 보고서의 스키마와 자체 SHA만 확인한다. 원장이나 키를 읽어 검증하지 않는다.
     from ..measurement.recovery_provider_readback import validate_provider_report
 
     validate_provider_report(report)
@@ -47,7 +47,7 @@ def _check_manifest(manifest: dict, base: dict, output: Path) -> None:
 
 
 def publish_recovery_provider_view(bound_plan, report_path: str | Path, *, root: str | Path) -> dict:
-    """고정 원본과 검증된 보고서를 별도 companion으로 연결한다. 덮어쓰지 않는다."""
+    """고정한 원본과 검증된 보고서를 별도 파일로 연결한다. 기존 파일은 덮어쓰지 않는다."""
     from ..measurement.recovery_provider_contract import BoundRecoveryProviderPlan
     from ..measurement.recovery_provider_readback import build_provider_report
 
@@ -97,7 +97,7 @@ def publish_recovery_provider_view(bound_plan, report_path: str | Path, *, root:
 
 
 def read_recovery_provider_view(output_path: str | Path, root: str | Path, *, item: dict | None = None) -> dict:
-    """고정 companion만 읽는다. HMAC·원장·응답 검증이나 provider 실행을 하지 않는다."""
+    """고정된 연결 파일만 읽는다. HMAC·원장·응답 검증이나 제공자 호출은 수행하지 않는다."""
     result = {"binding_status": "MISSING", "verification_scope": SCOPE,
               "reason_codes": ["PROVIDER_REPORT_NOT_ATTACHED"]}
     try:

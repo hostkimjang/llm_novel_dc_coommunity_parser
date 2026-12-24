@@ -1,8 +1,7 @@
-"""native 집계의 배타 발행과 파일·base 연결 확인. GET은 실행기나 키를 쓰지 않는다."""
+"""원본 집계 보고서를 한 번만 발행하고 기준 파일과의 연결을 확인한다. GET에서는 실행기나 키를 쓰지 않는다."""
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
 import json
 import math
 import os
@@ -148,7 +147,7 @@ def _native_summary(receipt, provider, directory, root):
         event = _json(wal_raw.strip())
         _require(event.get("schema_version") == PUBLICATION_COMMIT_EVENT_SCHEMA
                  and event.get("result") == row and event.get("receipt") == commit)
-        # 원본 native 원장은 실행/수리하지 않는다. 현재 파일의 바이트를 companion에 고정한다.
+        # 원본 원장은 실행하거나 수리하지 않고 현재 파일 내용을 연결 기록에 고정한다.
         refs = [wal_ref, scope_ref]
         for name in ("native_journal.jsonl", "native_journal.jsonl.anchor.json"):
             path = _safe(directory / "native" / name, root)
@@ -157,7 +156,7 @@ def _native_summary(receipt, provider, directory, root):
     else:
         _require(receipt.get("native_result") is None)
         if receipt.get("native_result_ref") is not None:
-            # terminal 저장 뒤 finalization 실패일 수 있다. 파일은 고정하되 guard는 null이다.
+            # 종료 상태를 저장한 뒤 마무리에 실패했을 수 있다. 파일은 고정하되 guard는 null로 둔다.
             result_ref, _ = _pin_relative(receipt["native_result_ref"], directory / "native", root)
     return {"status": receipt["status"], "guard_status": outcome, "publication_scope_id": scope,
             "data_kind": provider["data_kind"], "transport_mode": receipt["transport_mode"],
@@ -245,7 +244,7 @@ def _counts(rows):
     states = {state: sum(r["execution_status"] == state for r in rows) for state in sorted(STATES)}
     calls, actual = [], []
     for row in rows:
-        # native가 진행됐을 수 있는 불완전 행에서 provider만 알려졌다고 전체를 확정하지 않는다.
+        # 원본 작업이 진행됐을 수 있는 불완전한 행은 제공자 정보만으로 전체 상태를 확정하지 않는다.
         record = row["native"] or (row["provider"] if row["execution_status"] == "PROVIDER_EVIDENCE_STORED" else None)
         known_no_call = row["execution_status"] in {"NOT_EXECUTED", "SKIPPED"}
         calls.append(record["client_http_invocations"] if record else 0 if known_no_call else None)
@@ -260,7 +259,7 @@ def _counts(rows):
 
 
 def _batch_summary(reference, base, policy, rows, root):
-    """행 성공과 별개인 마지막 batch 제어 결과를 원래 raw ref로 고정한다."""
+    """행별 성공 여부와 별개로 마지막 배치 제어 결과를 원래 참조에 고정한다."""
     if reference is None:
         return None
     report = _json(_read_ref(reference, root, LIMIT))
@@ -359,7 +358,7 @@ def _validate(payload, output, root):
 
 
 def publish_recovery_native_view(output_path, manifest_path, *, root, policy, rows, input_posts=None, batch_report_ref=None):
-    """완료 workflow의 저장 보고서를 전체 입력과 연결해 한 번 발행한다."""
+    """완료된 작업의 저장 보고서를 전체 입력과 연결해 한 번만 발행한다."""
     root = Path(root).resolve(); output = _safe(Path(output_path), root)
     manifest_path = _safe(Path(manifest_path), root)
     items, manifest, result_ref, manifest_ref = _base_files(output, manifest_path, root, policy)

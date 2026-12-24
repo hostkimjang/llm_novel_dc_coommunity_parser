@@ -1,19 +1,16 @@
 """
-DashboardForwarder — expert_main 이벤트를 외부 standalone 대시보드로 전달
+expert_main의 이벤트를 독립 대시보드에 전달한다.
 
-expert_main이 시작 시 외부 대시보드(tools/dashboard_server.py)를 감지하면
-내장 대시보드 대신 이 forwarder를 monitor 싱글턴에 attach한다.
-이후 monitor.emit()/add_log()가 enqueue()를 호출하고, 데몬 스레드가
-배치로 모아 POST {base_url}/api/ingest 로 전송한다.
+expert_main이 시작할 때 독립 대시보드(tools/dashboard_server.py)를 감지하면
+monitor에 전달기를 연결한다. monitor.emit()과 add_log()가 이벤트를 큐에 넣으면
+데몬 스레드가 모아서 POST {base_url}/api/ingest로 보낸다.
 
-설계 원칙:
-- 파이프라인을 절대 블록하지 않는다 (deque maxlen = drop-oldest).
-- 외부 대시보드가 죽어도 드롭만 하고 계속 진행한다 (서킷 브레이커).
-- 복구 시 상태 스냅샷 재동기화로 유실분을 복구한다 (expert_main 쪽
-  MonitorState가 항상 정본이므로 가능).
-- forwarder 자체 경고는 sys.__stderr__로만 출력한다 — sys.stderr는
-  expert_main의 _Tee를 거쳐 monitor.add_log → enqueue로 재진입하는
-  피드백 루프가 생기기 때문.
+큐가 가득 차면 오래된 항목부터 버려 파이프라인이 기다리지 않게 한다.
+서버가 응답하지 않으면 전송을 멈추고 복구 시 expert_main의 MonitorState로
+상태를 다시 맞춘다.
+
+경고는 sys.__stderr__에만 쓴다. sys.stderr에 쓰면 expert_main의 _Tee를 통해
+monitor.add_log와 enqueue가 다시 호출된다.
 """
 
 from __future__ import annotations
@@ -36,6 +33,8 @@ _CRITICAL_EVENT_TYPES = frozenset({
     "batch_failed",
     "post_start",
     "post_complete",
+    "worker_activity",
+    "storage_progress",
     "llm_suspend",
     "llm_resume",
     "native_recovery_complete",
@@ -98,7 +97,7 @@ class DashboardForwarder:
         atexit.register(self.flush_and_stop)
 
     def enqueue(self, item: Dict[str, Any]) -> None:
-        """monitor.emit/add_log에서 호출 — 절대 블록하지 않는다."""
+        """monitor.emit과 add_log에서 호출한다. 전송이 끝날 때까지 기다리지 않는다."""
         if self._stopped:
             return
         critical = item.get("kind") == "event" and item.get("type") in _CRITICAL_EVENT_TYPES
@@ -113,7 +112,7 @@ class DashboardForwarder:
                 self._bulk.append(item)
 
     def flush_and_stop(self, timeout: float = 5.0) -> None:
-        """잔여 critical 큐(batch_complete 포함)를 전송 시도 후 종료."""
+        """batch_complete 등 큐에 남은 중요 이벤트 전송을 시도한 뒤 종료한다."""
         if self._stopped:
             return
         self._stopped = True
@@ -167,9 +166,8 @@ class DashboardForwarder:
                     items.append(self._bulk.popleft())
             dropped = self._dropped_bulk
             self._dropped_bulk = 0
-        # 같은 플러시 윈도우 내 발행 순서 복원 — critical-우선 드레인은 보존
-        # 정책일 뿐, 전송/적용 순서까지 뒤집으면 수신 측 _handle_event가
-        # post_complete를 선행 expert_phase보다 먼저 적용하게 된다.
+        # 중요 이벤트부터 큐에서 꺼내되 같은 배치에서는 발행 순서를 복원한다.
+        # 그래야 수신 측이 expert_phase보다 post_complete를 먼저 적용하지 않는다.
         items.sort(key=lambda i: i.get("_seq", 0))
         if dropped and items:
             items.append({
@@ -233,12 +231,11 @@ class DashboardForwarder:
             self._warn(f"원격 resume 요청 처리 실패: {exc}")
 
     def _probe_health(self) -> bool:
-        """복구 프로브 — health 핸드셰이크 + 빈 배치 ingest로 인증 경로까지 검증.
+        """서버 상태를 확인하고 빈 배치를 보내 인증까지 검증한다.
 
-        standalone 플래그를 요구하는 이유: standalone이 죽은 사이 같은 포트를
-        다른 expert_main의 내장 대시보드가 차지하면 교차 주입이 되기 때문.
-        빈 배치 ingest를 함께 보내는 이유: 토큰 불일치(403) 시 프로브만 성공해
-        서킷이 무한 플랩하며 bulk를 조용히 버리는 상태를 막기 위함.
+        같은 포트를 다른 실행의 내장 대시보드가 사용할 수 있으므로 standalone 값을 확인한다.
+        토큰이 맞지 않으면 상태 조회만 성공하고 실제 전송은 403으로 실패한다.
+        빈 배치로 이를 확인해야 복구와 차단을 반복하며 일반 이벤트를 잃는 일을 막을 수 있다.
         """
         assert self._client is not None
         try:
@@ -259,7 +256,7 @@ class DashboardForwarder:
         while not self._stop.wait(self._flush_interval):
             try:
                 if self._circuit_open:
-                    # down 상태: 주기적 health 프로브만, 복구 시 스냅샷 재동기화
+                    # 연결이 끊기면 주기적으로 복구 여부만 확인한다.
                     if time.time() - self._last_post_ts < self._circuit_probe_interval:
                         continue
                     self._last_post_ts = time.time()
@@ -267,11 +264,10 @@ class DashboardForwarder:
                         continue
                     self._circuit_open = False
                     self._fail_streak = 0
-                    # 스냅샷은 보존된 critical 백로그 '뒤'에 보내야 한다 —
-                    # 앞에 보내면 스냅샷에 이미 반영된 post_complete 백로그가
-                    # 다시 적용되며 중복된다(수신 측 dedupe가 2차 방어).
-                    # _last_snapshot_ts를 리셋하면 아래 주기 스냅샷 블록이
-                    # 이번 iteration의 드레인된 배치 끝에 스냅샷을 붙인다.
+                    # 보관한 중요 이벤트를 먼저 보내고 스냅샷을 뒤에 붙인다.
+                    # 순서를 바꾸면 스냅샷에 반영된 post_complete가 다시 적용될 수 있다.
+                    # 수신 측에서도 중복을 걸러 낸다.
+                    # _last_snapshot_ts를 초기화하면 아래 주기 검사에서 이번 배치 끝에 스냅샷을 붙인다.
                     self._last_snapshot_ts = 0.0
                     self._warn("외부 대시보드 재연결 — 스냅샷 재동기화")
 
@@ -285,7 +281,7 @@ class DashboardForwarder:
                     if snapshot is not None:
                         batch.append(snapshot)
 
-                # 큐가 비어도 heartbeat 주기로 빈 배치 POST (resume piggyback 수신용)
+                # 재개 요청을 응답으로 받을 수 있도록 큐가 비어도 주기적으로 빈 배치를 보낸다.
                 if not batch and now - self._last_post_ts < self._heartbeat_interval:
                     continue
 

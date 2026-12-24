@@ -1,5 +1,5 @@
 """
-Monitor 패키지 — 웹 대시보드 + 이벤트 버스
+웹 대시보드와 이벤트 버스를 제공한다.
 
 사용법:
     from llm_batch.monitor.event_bus import monitor

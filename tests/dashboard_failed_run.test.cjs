@@ -22,7 +22,10 @@ function harness() {
     updateLogTabStyles(){},updateLogViewUI(){},updateThroughputStats(){},hydrateLlmSessions(){},
     addFlowEntry(){},updatePipeline(){},fmtTime: n=>String(n),fmtNum: n=>String(n),
     WORKER_TAB_COLORS: [], Date, Map, Set };
-  vm.createContext(sandbox); vm.runInContext(code, sandbox);
+  const storage = html.slice(html.indexOf('let storageProgress ='), html.indexOf('let lastKnownStatus ='));
+  const render = html.slice(html.indexOf('function renderStorageProgress('), html.indexOf('function handleEvent('));
+  vm.createContext(sandbox);
+  vm.runInContext(storage + render + code, sandbox);
   return {s:sandbox,node};
 }
 function failureStatus() {

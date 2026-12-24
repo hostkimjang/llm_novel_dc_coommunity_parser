@@ -31,7 +31,10 @@ function harness(fetchImpl) {
     _cacheSaveResults(){s.cacheWrites.push(s.liveResultPage.map(r=>r.post_id));},
     updateStatus(status){s.statuses.push(status);},Date,Map,Set,URLSearchParams,console,
     fetch:fetchImpl || (()=>Promise.resolve({json:()=>Promise.resolve({batch_status:'FAILED',done_count:0})}))};
+  const storage = html.slice(html.indexOf('let storageProgress ='), html.indexOf('let lastKnownStatus ='));
+  const render = html.slice(html.indexOf('function renderStorageProgress('), html.indexOf('function handleEvent('));
   vm.createContext(s);
+  vm.runInContext(storage + render, s);
   vm.runInContext(['handleEvent','loadLiveResults','_restoreLiveResultsFromCache'].map(actual).join('\n'),s);
   return s;
 }

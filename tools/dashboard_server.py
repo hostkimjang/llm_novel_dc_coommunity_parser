@@ -1,5 +1,5 @@
 """
-Standalone 대시보드 서버 — expert_main과 독립된 프로세스로 실행
+expert_main과 별도 프로세스에서 대시보드 서버를 실행한다.
 
 사용법:
     python tools/dashboard_server.py                    # 127.0.0.1:8080
@@ -7,18 +7,17 @@ Standalone 대시보드 서버 — expert_main과 독립된 프로세스로 실�
     python tools/dashboard_server.py --host 0.0.0.0 --port 8080
 
 동작:
-- 과거 런 조회(/api/runs → out/*.json, logs/*.log)는 즉시 동작한다.
-- expert_main이 시작되면 /api/health 핸드셰이크로 이 서버를 감지하고,
-  자체 대시보드를 띄우지 않은 채 이벤트를 POST /api/ingest 로 전달한다.
-  → expert_main이 끝나도 이 서버는 계속 살아 있고, 다음 런이 시작되면
-    batch_start 이벤트가 상태를 리셋하며 이어서 표시한다.
-- 포트가 이미 사용 중이면 fail-fast 한다 (내장 대시보드와 달리 포트 호핑을
-  하지 않는다 — expert_main이 DASHBOARD_PORT 기준 고정 URL로 감지하므로).
+서버를 시작하면 /api/runs에서 저장된 실행 이력을 바로 조회할 수 있다.
+expert_main은 /api/health로 이 서버를 확인한 뒤 POST /api/ingest로 이벤트를 보낸다.
+expert_main이 종료돼도 서버는 계속 동작한다. 다음 실행의 batch_start 이벤트를
+받으면 상태를 초기화한다.
+expert_main이 DASHBOARD_PORT를 기준으로 서버를 찾으므로 지정한 포트가
+사용 중이면 다른 포트를 시도하지 않고 바로 종료한다.
 
 환경 변수:
-- DASHBOARD_PORT: 기본 포트 (기본 8080; expert_main 감지 URL과 맞출 것)
-- DASHBOARD_INGEST_TOKEN: 설정 시 /api/ingest 에 X-Ingest-Token 헤더 요구
-  (expert_main 쪽도 같은 env를 읽어 자동 첨부)
+- DASHBOARD_PORT는 기본 포트(8080)를 지정한다. expert_main의 감지 주소와 맞춘다.
+- DASHBOARD_INGEST_TOKEN을 지정하면 /api/ingest에 X-Ingest-Token 헤더가 필요하다.
+  expert_main도 같은 환경 변수를 읽어 자동으로 헤더를 붙인다.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT))
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-# server.py import 전에 설정해야 /api/health 가 standalone=True 로 응답한다.
+# /api/health가 standalone=True로 응답하려면 server.py를 불러오기 전에 설정해야 한다.
 os.environ["DASHBOARD_STANDALONE"] = "1"
 
 
@@ -62,11 +61,13 @@ def main() -> int:
         default=int(os.environ.get("DASHBOARD_PORT", "8080")),
         help="포트 (기본: DASHBOARD_PORT env 또는 8080)",
     )
+    parser.add_argument("--output-root", type=Path, help="실행 결과와 매니페스트를 읽는 디렉터리")
+    parser.add_argument("--log-root", type=Path, help="실행 로그를 읽는 디렉터리")
     args = parser.parse_args()
 
     if not _port_available(args.host, args.port):
         print(
-            f"[dashboard_server] ❌ 포트 사용 중: {args.host}:{args.port}\n"
+            f"[dashboard_server] [오류] 포트 사용 중: {args.host}:{args.port}\n"
             f"  다른 포트로 띄우려면: python tools/dashboard_server.py --port <PORT>\n"
             f"  expert_main이 감지하게 하려면 같은 값으로 DASHBOARD_PORT=<PORT> "
             f"(또는 DASHBOARD_URL=http://127.0.0.1:<PORT>)를 expert_main 쪽에 설정하세요.",
@@ -77,17 +78,22 @@ def main() -> int:
 
     if args.host not in {"127.0.0.1", "localhost"} and not os.environ.get("DASHBOARD_INGEST_TOKEN", "").strip():
         print(
-            "[dashboard_server] ⚠️ 비-루프백 바인드인데 DASHBOARD_INGEST_TOKEN이 없습니다 — "
+            "[dashboard_server] [경고] 외부 연결을 허용했지만 DASHBOARD_INGEST_TOKEN이 없습니다 — "
             "/api/ingest 가 네트워크에 노출됩니다. 토큰 설정을 권장합니다.",
             file=sys.stderr,
             flush=True,
         )
 
-    from llm_batch.monitor.server import app  # noqa: E402 (sys.path 설정 후 import)
+    from llm_batch.monitor.server import app, configure_disk_roots  # noqa: E402
     import uvicorn
 
+    try:
+        configure_disk_roots(output_root=args.output_root, log_root=args.log_root)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
     print(
-        f"[dashboard_server] 📊 Standalone dashboard: http://127.0.0.1:{args.port} "
+        f"[dashboard_server] Standalone dashboard: http://127.0.0.1:{args.port} "
         f"(bind={args.host}, ingest_token={'on' if os.environ.get('DASHBOARD_INGEST_TOKEN') else 'off'})",
         file=sys.stderr,
         flush=True,

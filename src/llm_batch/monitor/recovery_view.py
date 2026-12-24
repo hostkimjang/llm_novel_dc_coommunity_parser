@@ -79,7 +79,7 @@ def _check_report(report: dict, base: dict) -> None:
 
 
 def publish_recovery_view(bound_plan, report_path: str | Path, *, root: str | Path) -> dict:
-    """따로 다시 읽어 확인한 뒤 새 companion을 만든다. 기존 companion은 덮어쓰지 않는다."""
+    """별도로 다시 읽어 확인한 뒤 새 연결 파일을 만든다. 기존 파일은 덮어쓰지 않는다."""
     root = Path(root).resolve()
     bound_plan.verify_protected_sources()
     plan = bound_plan.plan
@@ -115,7 +115,7 @@ def publish_recovery_view(bound_plan, report_path: str | Path, *, root: str | Pa
 
 
 def read_recovery_view(output_path: str | Path, root: str | Path, *, item: dict | None = None) -> dict:
-    """표시용 파일·base 연결만 확인한다. 원장/HMAC을 다시 검증한 것처럼 주장하지 않는다."""
+    """화면에 표시할 파일과 기준 파일의 연결만 확인한다. 원장이나 HMAC은 다시 검증하지 않는다."""
     result = {'binding_status': 'MISSING', 'verification_scope': 'FILE_AND_BASE_BINDING_ONLY',
               'reason_codes': ['RECOVERY_REPORT_NOT_ATTACHED']}
     try:

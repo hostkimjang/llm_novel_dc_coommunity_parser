@@ -149,7 +149,7 @@ class MonitorLlmThroughputTest(unittest.TestCase):
         seen = {}
 
         def worker() -> None:
-            monitor.add_log("[12:00:00.000|W1] 🚀 Agentic Pipeline start", worker_id=1)
+            monitor.add_log("[12:00:00.000|W1] Agentic Pipeline start", worker_id=1)
             monitor.emit("llm_stream", {"phase": "start", "tag": "decoder"})
             seen["sessions"] = monitor.get_status()["llm_throughput"]["sessions"]
 
@@ -179,6 +179,33 @@ class MonitorLlmThroughputTest(unittest.TestCase):
         self.assertEqual(session["phase"], "idle")
         self.assertEqual(session["last_call"]["tps"], 40.0)
         self.assertNotIn("_counted", session)
+
+    def test_interleaved_deliberation_streams_report_separate_usage_on_one_worker(self):
+        monitor = self._monitor()
+        now = time.time()
+
+        def emit(tag, phase, **data):
+            monitor.emit("llm_stream", {"worker_id": 1, "tag": tag, "phase": phase, **data})
+
+        with patch.object(monitor, "_broadcast") as broadcast:
+            emit("arbiter_jury_0", "start", at=now - 20)
+            emit("arbiter_jury_0", "progress", tokens=120, at=now - 18)
+            emit("debate_advocate", "start", at=now - 17)
+            emit("debate_advocate", "progress", tokens=40, at=now - 15)
+            self.assertEqual(monitor.get_status()["llm_throughput"]["streaming"], 2)
+
+            emit("arbiter_jury_0", "end", prompt_tokens=500, completion_tokens=130, at=now - 10)
+            partial = monitor.get_status()["llm_throughput"]
+            self.assertEqual(partial["streaming"], 1)
+            self.assertEqual(partial["sessions"]["1"]["tag"], "debate_advocate")
+            self.assertEqual(broadcast.call_args.args[0]["data"]["worker_session"]["phase"], "streaming")
+            emit("debate_advocate", "end", prompt_tokens=300, completion_tokens=70, at=now)
+
+        throughput = monitor.get_status()["llm_throughput"]
+        self.assertEqual((throughput["calls"], throughput["prompt_tokens"], throughput["completion_tokens"]),
+                         (2, 800, 200))
+        self.assertEqual(throughput["streaming"], 0)
+        self.assertAlmostEqual(throughput["output_tps"], 200 / 18, delta=0.5)
 
     def test_post_complete_tokens_give_approximate_rate_without_llm_stream(self):
         monitor = self._monitor()
@@ -214,10 +241,10 @@ class MonitorLlmThroughputTest(unittest.TestCase):
         sent = []
         with patch.object(monitor, "_broadcast", side_effect=sent.append):
             for worker_id in (0, 1, 2):
-                monitor.add_log(f"[12:00:00.000|W{worker_id}] ✅ Gatekeeper 완료", worker_id=worker_id)
+                monitor.add_log(f"[12:00:00.000|W{worker_id}] [OK] Gatekeeper 완료", worker_id=worker_id)
             # 진행 줄은 워커가 다르면 같은 순간에 와도 모두 보낸다.
             self.assertEqual(len(sent), 3)
-            monitor.add_log("[12:00:00.010|W0] 🔍 검색 시작", worker_id=0)
+            monitor.add_log("[12:00:00.010|W0] 검색 시작", worker_id=0)
             self.assertEqual(len(sent), 3)
             # LLM 응답 JSON 조각은 워커와 상관없이 전체 간격을 따른다.
             monitor.add_log('    "query": "a",', worker_id=1)

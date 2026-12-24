@@ -69,18 +69,15 @@
     return `<div class="reason-field"><dt title="${esc(key)}">${esc(FIELDS[key] || key)}</dt><dd>${esc(match[2])}</dd></div>`;
   }
 
+  // 구역이 길어도 접지 않는다. 판정 사유 원문(raw)도 처음부터 펼쳐 둔다.
   function renderReason(text, { raw = true } = {}) {
     const sections = parseReason(text);
     if (!sections.length) return '<p class="presentation-empty">저장된 판정 사유가 없습니다.</p>';
     const cards = sections.map(section => {
       const important = ['판정 요약', '최종 종합', '미확정 사유'].includes(section.title);
-      const content = `<dl class="reason-fields">${section.lines.map(renderReasonLine).join('')}</dl>`;
-      const long = section.lines.join('').length > 1000 || section.lines.length > 12;
-      return `<section class="reason-card${important ? ' reason-important' : ''}"><h4>${esc(section.title)}</h4>${long
-        ? `<details class="reason-more"><summary>상세 내용 펼치기 · ${section.lines.length}개 항목</summary>${content}</details>`
-        : content}</section>`;
+      return `<section class="reason-card${important ? ' reason-important' : ''}"><h4>${esc(section.title)}</h4><dl class="reason-fields">${section.lines.map(renderReasonLine).join('')}</dl></section>`;
     }).join('');
-    return `<div class="reason-cards">${cards}</div>${raw ? `<details class="raw-record"><summary>판정 사유 원문 보기</summary><pre>${esc(text)}</pre></details>` : ''}`;
+    return `<div class="reason-cards">${cards}</div>${raw ? `<details class="raw-record" open><summary>판정 사유 원문</summary><pre>${esc(text)}</pre></details>` : ''}`;
   }
 
   function safeLink(url, label) {
@@ -111,7 +108,7 @@
     for (const [key, title] of [['search_evidence_catalog', '검색 근거'], ['image_evidence_catalog', '이미지·OCR 근거']]) {
       const items = identity[key];
       if (!Array.isArray(items) || !items.length) continue;
-      html += `<details class="evidence-list detail-section"><summary>${title} · ${items.length}건</summary>${items.map(item => {
+      html += `<details class="evidence-list detail-section" open><summary>${title} · ${items.length}건</summary>${items.map(item => {
         const url = item.url || item.source_url;
         const label = item.title || item.explicit_work_title || '출처 보기';
         const source = safeLink(url, label);
@@ -126,9 +123,9 @@
       ['출력 점검 기록', ['publish_contract_trace', 'publish_ledger', 'official_title_lint', 'identity_consistency_lint', 'output_consistency_lint']],
     ].map(([title, keys]) => {
       const values = Object.fromEntries(keys.filter(key => identity[key] != null).map(key => [key, identity[key]]));
-      return Object.keys(values).length ? `<details class="raw-record"><summary>${title} · JSON</summary><pre>${esc(JSON.stringify(values, null, 2))}</pre></details>` : '';
+      return Object.keys(values).length ? `<details class="raw-record" open><summary>${title} · JSON</summary><pre>${esc(JSON.stringify(values, null, 2))}</pre></details>` : '';
     }).join('');
-    if (diagnostics) html += `<details class="evidence-list detail-section"><summary>상세 진단 기록</summary>${diagnostics}</details>`;
+    if (diagnostics) html += `<details class="evidence-list detail-section" open><summary>상세 진단 기록</summary>${diagnostics}</details>`;
     return html;
   }
 
@@ -139,7 +136,7 @@
     + '</div><div class="value">' + esc(displayValue(value)) + '</div></div>';
   const section = (title, content) => '<section class="detail-section"><h3 class="detail-section-title">'
     + esc(title) + '</h3>' + content + '</section>';
-  const rawRecord = (title, value) => '<details class="raw-record"><summary>' + esc(title)
+  const rawRecord = (title, value) => '<details class="raw-record" open><summary>' + esc(title)
     + '</summary><pre>' + esc(JSON.stringify(value, null, 2)) + '</pre></details>';
 
   function renderExplanation(identity = {}, analysis = {}, fallbackNotes) {
@@ -151,9 +148,7 @@
     const notesBody = notesText
       ? '<div class="detail-block" style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(notesText) + '</div>'
       : '<p class="presentation-empty">저장된 분석 메모가 없습니다.</p>';
-    return section('판정 사유', renderReason(reason))
-      + section('분석 메모', notesText.length > 1000
-        ? '<details class="reason-more"><summary>분석 메모 펼치기</summary>' + notesBody + '</details>' : notesBody);
+    return section('판정 사유', renderReason(reason)) + section('분석 메모', notesBody);
   }
 
   function nsfwLabel(value, assessmentStatus) {
@@ -425,7 +420,7 @@
         && report.finalization_persistence_in_budget === false) {
       html += '<p class="section-note">시간 예산은 종결 후보를 저장하고 다시 읽어 확인하는 시간까지 측정합니다. 마지막 최종화 기록 저장 I/O는 예산에서 제외됩니다.</p>';
     }
-    html += '<details class="raw-record"><summary>시도별 종결 후보·최종화</summary>'
+    html += '<details class="raw-record" open><summary>시도별 종결 후보·최종화</summary>'
       + '<p class="section-note">종결 후보만 저장되고 최종화되지 않은 시도는 미완료입니다. 후보 출력과 최종 출력은 구분합니다.</p>';
     const attempts = Array.isArray(report.attempts) ? report.attempts : [];
     if (!attempts.length) html += '<p class="presentation-empty">저장된 시도 항목이 없습니다.</p>';
@@ -439,7 +434,7 @@
         + kv('예약 수', attempt.reserved_dispatches) + kv('마지막 측정 시간(ms)', attempt.last_elapsed_ms)
         + kv('후보 출력 참조', attempt.candidate_output) + kv('최종 출력 참조', attempt.output) + '</div>';
     }
-    html += '</details><details class="raw-record"><summary>전체 입력의 명시 계획·상태</summary>'
+    html += '</details><details class="raw-record" open><summary>전체 입력의 명시 계획·상태</summary>'
       + '<p class="section-note">NO_PLAN_PROVIDED는 계획이 제공되지 않은 입력입니다. 검토 결과나 실패 판정으로 계산하지 않습니다.</p>';
     for (const item of (Array.isArray(report.input_rows) ? report.input_rows : [])) {
       const row = object(item);
@@ -549,7 +544,7 @@
       + kv('중앙 DB 쓰기', report.central_db_write) + kv('정식 KPI', report.formal_kpi_status)
       + kv('전체 입력 수', report.input_count) + kv('예산 측정', report.budget) + '</div>'
       + '<p class="section-note">MCP HTTP 요청 1회와 원격 bridge 내부 검색 횟수는 다릅니다. null/UNKNOWN은 확인하지 못한 값이며 0회로 계산하지 않습니다.</p>'
-      + '<details class="raw-record"><summary>요청별 저장 근거 참조</summary>';
+      + '<details class="raw-record" open><summary>요청별 저장 근거 참조</summary>';
     for (const receipt of receipts) {
       html += '<div class="detail-grid">' + kv('요청 ID', receipt.request_id) + kv('요청 상태', receipt.status)
         + kv('최종화 저장', receipt.finalization_recorded) + kv('client HTTP 호출 수', receipt.client_http_invocations)
@@ -557,7 +552,7 @@
         + kv('요청 SHA-256', receipt.request_sha256) + kv('응답 파일 참조', receipt.response_ref)
         + kv('전송 기록 참조', receipt.transport_ref) + '</div>';
     }
-    html += '</details><details class="raw-record"><summary>전체 입력의 명시 계획·상태</summary>';
+    html += '</details><details class="raw-record" open><summary>전체 입력의 명시 계획·상태</summary>';
     for (const row of rows) {
       html += '<div class="detail-grid">' + kv('입력 순서', row.input_index) + kv('post ID', row.post_id)
         + kv('입력 상태', row.state) + '</div>';
@@ -799,13 +794,13 @@
       + kv('대상 매체', projection.target_media) + kv('요구 조건', projection.request_conditions)
       + kv('작품 역할', projection.work_roles) + kv('관계 근거', projection.work_relation_evidence) + '</div>';
     for (const channel of (Array.isArray(d.channels) ? d.channels : []).map(object)) {
-      html += '<details class="raw-record"><summary>저장 필드 · ' + esc(displayValue(channel.field)) + '</summary>'
+      html += '<details class="raw-record" open><summary>저장 필드 · ' + esc(displayValue(channel.field)) + '</summary>'
         + '<div class="detail-block" style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(displayValue(channel.value))
         + '</div><div class="detail-grid">' + kv('값 종류', channel.value_kind)
         + kv('적용 규칙', channel.rule) + kv('원문 근거 위치', channel.locations) + '</div></details>';
     }
     for (const ledger of (Array.isArray(d.ledgers) ? d.ledgers : []).map(object)) {
-      html += '<details class="raw-record"><summary>발화 구조 · ' + esc(displayValue(ledger.source_id))
+      html += '<details class="raw-record" open><summary>발화 구조 · ' + esc(displayValue(ledger.source_id))
         + '</summary><div class="detail-grid">' + kv('출처 역할', ledger.source_role) + '</div>';
       for (const event of (Array.isArray(ledger.evaluations) ? ledger.evaluations : []).map(object)) {
         html += '<article class="evidence-card"><div class="detail-grid">'
@@ -826,7 +821,7 @@
       html += '<div class="detail-grid">' + kv('설명 근거 확인', explanation.supported)
         + kv('미해결', explanation.unresolved) + '</div>';
       for (const proof of (Array.isArray(explanation.proofs) ? explanation.proofs : []).map(object)) {
-        html += '<details class="raw-record"><summary>발화 근거 · ' + esc(displayValue(proof.claim_kind))
+        html += '<details class="raw-record" open><summary>발화 근거 · ' + esc(displayValue(proof.claim_kind))
           + '</summary><div class="detail-grid">' + kv('발화자·주장 주체', proof.claimant)
           + kv('출처', proof.source_id) + kv('원문 위치', proof.raw_path)
           + kv('원문 범위', proof.raw_span) + kv('원문 인용', proof.sourcequote)
@@ -850,7 +845,7 @@
     if (!candidates.length) html += '<p class="presentation-empty">저장된 양수 점수 후보가 없습니다. 작품 없음(NIL) 판정을 뜻하지 않습니다.</p>';
     for (const [index, value] of candidates.slice(0, 100).entries()) {
       const hit = object(value);
-      html += '<details class="raw-record"><summary>' + esc(index + 1) + ' · '
+      html += '<details class="raw-record" open><summary>' + esc(index + 1) + ' · '
         + esc(displayValue(hit.title)) + '</summary><div class="detail-grid">'
         + kv('고정 후보 ID', hit.corpus_candidate_id) + kv('회수 점수', hit.score)
         + kv('작품 ID', hit.work_id) + kv('판본 ID', hit.edition_id) + kv('매체', hit.media_type)
@@ -904,7 +899,7 @@
     for (const value of observed.slice(0, 20)) {
       const candidate = object(value);
       if (Array.isArray(candidate.role_observations) && candidate.role_observations.length) {
-        html += '<details class="raw-record"><summary>원문 역할 기록 · ' + esc(displayValue(candidate.candidate_id))
+        html += '<details class="raw-record" open><summary>원문 역할 기록 · ' + esc(displayValue(candidate.candidate_id))
           + '</summary><div class="detail-grid">' + kv('역할·원문 위치', candidate.role_observations) + '</div></details>';
       }
     }
@@ -1016,7 +1011,7 @@
         + kv('기록 receipt SHA-256', observation.receipt_sha256) + '</div>'
         + '<p class="section-note">별칭 근거가 null이면 검증된 별칭 사용을 뜻하지 않습니다. 합성 근거와 source-backed 근거를 구분하며, 갤·갤러리라는 표면만으로 현실 커뮤니티나 작품을 단정하지 않습니다.</p>';
       if (Object.keys(aliases).length) {
-        html += '<details class="raw-record"><summary>별칭 검증 · 출처 권한과 자료 구분</summary>'
+        html += '<details class="raw-record" open><summary>별칭 검증 · 출처 권한과 자료 구분</summary>'
           + '<p class="section-note">검토 권한은 원문 선언입니다. 관계의 진실·검토자 신원을 이 화면에서 인증하지 않습니다.</p>'
           + '<div class="detail-grid">' + kv('별칭 연결 상태', aliases.status) + kv('별칭 연결 사유', aliases.reason_codes)
           + kv('별칭 자료 구분', aliases.data_kind) + kv('별칭 기록 집계', aliases.counts)
@@ -1028,7 +1023,7 @@
       const rows = Array.isArray(observation.observations) ? observation.observations : [];
       for (const value of rows.slice(0, 32)) {
         const row = object(value);
-        html += '<details class="raw-record"><summary>원문 역할 · ' + esc(displayValue(row.role)) + ' · '
+        html += '<details class="raw-record" open><summary>원문 역할 · ' + esc(displayValue(row.role)) + ' · '
           + esc(displayValue(row.candidate_id)) + '</summary><div class="detail-grid">'
           + kv('고정 후보 ID', row.candidate_id) + kv('원문 역할', row.role) + kv('출현 종류', row.mention_kind)
           + kv('제목·별칭 원문 위치', row.mention) + kv('관계 단서 원문 위치', row.relation_cues)
@@ -1037,7 +1032,7 @@
           + kv('별칭 근거 ID', row.alias_evidence_ids) + '</div></details>';
       }
       if (rows.length > 32) html += '<p class="section-note">상세 카드 표시 상한 32개를 넘었습니다. 전체 기록은 아래 저장 원본에서 확인하세요.</p>';
-      html += '<details class="raw-record"><summary>모호성·부정·전언 등 미결합 근거</summary><div class="detail-grid">'
+      html += '<details class="raw-record" open><summary>모호성·부정·전언 등 미결합 근거</summary><div class="detail-grid">'
         + kv('미결합 목록', observation.unresolved) + '</div></details>';
     } else {
       html += '<p class="presentation-empty">구조화 역할 표시 대상이 아닙니다. 미실행·오류·상한 초과·미기록과 알 수 없는 스키마를 기록 성공이나 역할 0건으로 바꾸지 않습니다.</p>'
@@ -1236,7 +1231,7 @@
     if (!candidates.length) html += '<p class="presentation-empty">전달할 후보가 없습니다. 작품 없음(NIL)이나 용어에 의미가 없다는 판정은 아닙니다.</p>';
     for (const value of candidates.slice(0, 16)) {
       const candidate = object(value);
-      html += '<details class="raw-record"><summary>' + esc(displayValue(candidate.surface_raw || candidate.surface))
+      html += '<details class="raw-record" open><summary>' + esc(displayValue(candidate.surface_raw || candidate.surface))
         + ' · ' + esc(displayValue(candidate.sense_candidate_id || candidate.sense_id))
         + '</summary><div class="detail-grid">' + kv('후보 ID', candidate.candidate_id)
         + kv('구분', candidate.namespace) + kv('후보 정의', candidate.definition_text || candidate.definition)
@@ -1259,10 +1254,17 @@
     return { time: time?.[1] || '', worker, message };
   }
 
-  function stageOf(message) {
-    if (/✅\s*Post.*완료|📊\s*Post.*token usage/.test(message)) return 'result';
-    if (/VLM|\bOCR\b|🖼/.test(message)) return 'vlm';
-    if (/📌 Post ID:|📝 제목:|🤖 \[W/.test(message)) return 'input';
+  // 과거 로그의 기호는 판독할 때만 인식하고 원문은 보존한다.
+  function isPostComplete(message) {
+    return /(?:\[OK\]|\u2705)\s*Post.*완료/.test(message);
+  }
+
+  function stageOf(message, time = '') {
+    if (isPostComplete(message) || (message.startsWith('Post ') && message.includes('token usage'))
+        || /\uD83D\uDCCA\s*Post.*token usage/.test(message)) return 'result';
+    if (/VLM|\bOCR\b|\uD83D\uDDBC/.test(message)) return 'vlm';
+    if ((!time && (message.startsWith('Post ID:') || message.startsWith('제목:'))) || message.includes('Agentic Pipeline 시작')
+        || /\uD83D\uDCCC Post ID:|\uD83D\uDCDD 제목:|\uD83E\uDD16 \[W/.test(message)) return 'input';
     for (const stage of Object.keys(STAGES).filter(key => !['general', 'input', 'vlm', 'result'].includes(key))) {
       if (new RegExp(`\\b${stage.replace('_', '[_ -]?')}\\b`, 'i').test(message)) return stage;
     }
@@ -1270,8 +1272,8 @@
   }
 
   function categoryOf(message) {
-    if (/⚠|❌|\b(?:error|exception|failed|traceback)\b|오류|실패/i.test(message)) return 'warning';
-    if (/✅\s*Post.*완료|token usage|^\s*(?:is_relevant|official_title|confidence|reason):/.test(message)) return 'result';
+    if (/\[(?:WARN|ERR)\]|\u26A0|\u274C|\b(?:error|exception|failed|traceback)\b|오류|실패/i.test(message)) return 'warning';
+    if (isPostComplete(message) || /token usage|^\s*(?:is_relevant|official_title|confidence|reason):/.test(message)) return 'result';
     if (/\[llm-(?:debug|stream|usage|context)\]/.test(message)) return 'llm';
     if (/검색|\bsearch\b|\bfetch\b/i.test(message)) return 'search';
     return 'stage';
@@ -1292,6 +1294,28 @@
       else result += token;
     });
     return result;
+  }
+
+  function logExportPayload(data, { postId, runTail = false, liveRunId, cached = false } = {}) {
+    if (!Array.isArray(data?.lines) || !data.lines.length
+        || !data.lines.every(line => typeof line === 'string')) return null;
+    if (!runTail && (!Number.isSafeInteger(postId) || postId <= 0
+        || Number(data.post_id ?? postId) !== postId)) return null;
+    const source = typeof data.source === 'string' && data.source ? data.source : null;
+    const sourceRunId = source?.match(/^expert_run_(\d{8}_\d{6}(?:_\d{6})?)(?:_W\d+)?\.log$/)?.[1];
+    const runId = data.run_id || sourceRunId || (!cached && source === 'memory' ? liveRunId : null);
+    return {
+      schema_version: 'expert_dashboard_log_v1',
+      scope: runTail ? 'run_tail' : 'post',
+      post_id: runTail ? null : postId,
+      run_id: typeof runId === 'string' && runId ? runId : null,
+      source,
+      cached,
+      truncated: source === 'memory' || (runTail && data.lines.length >= 500)
+        ? true : (typeof data.truncated === 'boolean' ? data.truncated : null),
+      line_count: data.lines.length,
+      lines: data.lines,
+    };
   }
 
   function parseLogs(lines) {
@@ -1337,7 +1361,7 @@
       }
       const worker = prefix.worker || (prefix.time ? '' : lastWorker);
       if (prefix.time || prefix.worker) lastWorker = prefix.worker;
-      const detected = stageOf(prefix.message);
+      const detected = stageOf(prefix.message, prefix.time);
       if (detected) stages.set(worker, detected);
       const stage = stages.get(worker) || 'general';
       const category = categoryOf(prefix.message);
@@ -1359,21 +1383,15 @@
     return records;
   }
 
+  // 로그 기록은 접지 않는다. 여러 줄 JSON, 긴 기록, 완료 로그의 판정 사유도 처음부터 펼쳐 보여 준다.
   function renderLogRecord(record, raw = false) {
     const text = raw ? record.lines.join('\n') : record.pretty ?? record.lines.map(line => logPrefix(line).message).join('\n');
     const metadata = `<span class="log-meta">${esc(record.time)}${record.worker ? ` <b>${esc(record.worker)}</b>` : ''}<span class="log-kind">${CATEGORIES[record.category]}</span></span>`;
-    let key = 2166136261;
-    for (const char of record.lines.join('\n')) key = Math.imul(key ^ char.charCodeAt(0), 16777619);
-    const recordKey = (key >>> 0).toString(36);
-    const tone = record.category === 'stage' ? 'progress' : record.category;
-    const content = `<pre>${esc(text)}</pre>`;
     if (!raw && record.reason) {
-      return `<details class="log-record log-result" data-log-key="${recordKey}"><summary>${metadata}<span>판정 사유 · ${record.lines.length}줄 펼치기</span></summary>${renderReason(record.reason, { raw: false })}</details>`;
+      return `<div class="log-record log-result log-reason"><div class="log-reason-head">${metadata}<span class="log-reason-title">판정 사유</span></div>${renderReason(record.reason, { raw: false })}</div>`;
     }
-    if (!raw && (record.category === 'json' || text.length > 900 || record.lines.length > 12)) {
-      return `<details class="log-record log-${tone}" data-log-key="${recordKey}"><summary>${metadata}<span>${record.category === 'json' ? 'JSON 응답' : '긴 기록'} · ${record.end - record.start + 1}줄 펼치기</span></summary>${content}</details>`;
-    }
-    return `<div class="log-record log-${tone}">${raw ? '' : metadata}${content}</div>`;
+    const tone = record.category === 'stage' ? 'progress' : record.category;
+    return `<div class="log-record log-${tone}">${raw ? '' : metadata}<pre>${esc(text)}</pre></div>`;
   }
 
   function renderLogs(records, { grouped = true, raw = false } = {}) {
@@ -1412,12 +1430,17 @@
     if (!['queued', 'start', 'progress', 'end', 'error'].includes(phase)) return null;
     const base = { ...(prev || {}) };
     const tag = typeof data.tag === 'string' && data.tag ? data.tag : (base.tag || '');
+    const eventAt = numberOr(data.at, 0) > 0 ? Number(data.at) * 1000 : nowMs;
     if (phase === 'queued' || phase === 'start') {
-      return { ...base, phase: phase === 'queued' ? 'queued' : 'streaming', tag, tokens: 0, elapsedS: 0, ttftS: null, error: '', receivedAt: nowMs };
+      return { ...base, phase: phase === 'queued' ? 'queued' : 'streaming', tag, tokens: 0, elapsedS: 0,
+        ttftS: null, error: '', startedAt: eventAt, receivedAt: nowMs };
     }
     if (phase === 'progress') {
+      const elapsedS = Math.max(0, numberOr(data.elapsed_s, 0));
+      const sameCall = base.phase === 'streaming' && base.tag === tag && elapsedS >= base.elapsedS;
       return { ...base, phase: 'streaming', tag, tokens: Math.max(0, numberOr(data.tokens, 0)),
-        elapsedS: Math.max(0, numberOr(data.elapsed_s, 0)), ttftS: numberOr(data.ttft_s), error: '', receivedAt: nowMs };
+        elapsedS, ttftS: numberOr(data.ttft_s), error: '', receivedAt: nowMs,
+        startedAt: sameCall ? base.startedAt : eventAt - elapsedS * 1000 };
     }
     if (phase === 'end') {
       const completion = Math.max(0, numberOr(data.completion_tokens, numberOr(data.tokens, 0)));
@@ -1432,17 +1455,33 @@
   }
 
   // /api/status의 llm_throughput.sessions 항목을 브라우저 세션 상태로 바꾼다(새로고침 복원용).
-  function sessionFromSnapshot(snapshot, nowMs) {
+  function sessionFromSnapshot(snapshot, nowMs, previous, event) {
     const s = snapshot || {};
     const last = s.last_call;
+    const phase = ['queued', 'streaming', 'idle'].includes(s.phase) ? s.phase : 'idle';
+    const tag = typeof s.tag === 'string' ? s.tag : '';
+    const elapsedS = Math.max(0, numberOr(s.elapsed_s, 0));
+    const receivedAt = nowMs - Math.max(0, numberOr(s.age_s, 0)) * 1000;
+    // The server can display another concurrent call instead of the event's call.
+    const matchingEvent = event?.tag === tag && (
+      phase === 'queued' ? event.phase === 'queued'
+        : phase === 'streaming' && ['start', 'progress'].includes(event.phase)
+    );
+    const eventAt = matchingEvent && numberOr(event.at, 0) > 0 ? Number(event.at) * 1000 : receivedAt;
+    const estimatedStart = eventAt - (phase === 'streaming' ? elapsedS * 1000 : 0);
+    const sameCall = previous?.phase === phase && previous.tag === tag && elapsedS >= previous.elapsedS
+      && (!matchingEvent || event.phase === 'progress')
+      && Math.abs(previous.startedAt - estimatedStart) < 1500;
     return {
-      phase: ['queued', 'streaming', 'idle'].includes(s.phase) ? s.phase : 'idle',
-      tag: typeof s.tag === 'string' ? s.tag : '',
+      phase,
+      revision: Number.isInteger(s.revision) ? s.revision : null,
+      tag,
       tokens: Math.max(0, numberOr(s.tokens, 0)),
-      elapsedS: Math.max(0, numberOr(s.elapsed_s, 0)),
+      elapsedS,
       ttftS: numberOr(s.ttft_s),
       error: typeof s.last_error === 'string' ? s.last_error : '',
-      receivedAt: nowMs - Math.max(0, numberOr(s.age_s, 0)) * 1000,
+      receivedAt,
+      startedAt: sameCall ? previous.startedAt : estimatedStart,
       lastCall: last ? { tag: last.tag || '', completionTokens: numberOr(last.completion_tokens, 0),
         promptTokens: numberOr(last.prompt_tokens, 0), elapsedS: numberOr(last.elapsed_s, 0),
         ttftS: numberOr(last.ttft_s), tps: numberOr(last.tps) } : null,
@@ -1455,13 +1494,16 @@
     const receivedAt = Number.isFinite(session.receivedAt) ? session.receivedAt : nowMs;
     const sinceS = Math.max(0, Math.round((nowMs - receivedAt) / 1000));
     if (session.phase === 'queued') {
+      const startedAt = numberOr(session.startedAt, receivedAt);
       return { state: 'queued', label: `LLM 슬롯 대기 · ${session.tag}`, tps: '-', tpsShort: '슬롯 대기',
-        detail: `${sinceS}초째 대기` };
+        detail: `${Math.max(0, Math.floor((nowMs - startedAt) / 1000))}초째 대기`,
+        startedAt, timerLabel: '대기' };
     }
     if (session.phase === 'streaming') {
+      const startedAt = numberOr(session.startedAt, receivedAt - numberOr(session.elapsedS, 0) * 1000);
       if (sinceS * 1000 > LLM_STALE_MS) {
         return { state: 'stale', label: `응답 없음 · ${session.tag}`, tps: '-', tpsShort: '응답 없음',
-          detail: `마지막 수신 ${sinceS}초 전` };
+          detail: `마지막 수신 ${sinceS}초 전`, startedAt, timerLabel: '처리' };
       }
       const ttft = session.ttftS;
       const decode = ttft !== null && ttft !== undefined && session.elapsedS > ttft ? session.elapsedS - ttft : session.elapsedS;
@@ -1469,7 +1511,8 @@
       const first = ttft !== null && ttft !== undefined ? `첫 토큰 ${ttft.toFixed(1)}초` : '첫 토큰 대기';
       return { state: 'streaming', label: `생성 중 · ${session.tag}`,
         tps: rate === null ? '-' : `${formatTps(rate)} tok/s`, tpsShort: rate === null ? '생성 중' : `${formatTps(rate)} tok/s`,
-        detail: `약 ${tokenText(session.tokens)} 토큰 · ${session.elapsedS.toFixed(1)}초 · ${first}` };
+        detail: `약 ${tokenText(session.tokens)} 토큰 · ${session.elapsedS.toFixed(1)}초 · ${first}`,
+        startedAt, timerLabel: '처리' };
     }
     if (session.error) {
       return { state: 'error', label: `호출 오류 · ${session.tag}`, tps: '-', tpsShort: '오류', detail: session.error };
@@ -1481,6 +1524,128 @@
         detail: `입력 ${tokenText(last.promptTokens)} · 출력 ${tokenText(last.completionTokens)} 토큰 · ${numberOr(last.elapsedS, 0).toFixed(1)}초` };
     }
     return { state: 'idle', label: 'LLM 대기', tps: '-', tpsShort: '', detail: '' };
+  }
+
+  const workerActivityLabels = {
+    image_fetch: '이미지 가져오는 중',
+    image_analysis: '이미지·OCR 분석 중',
+    search: '검색·페이지 확인 중',
+    result_prepare: '결과 정리 중',
+  };
+
+  function workerActivityView(worker, session, nowMs) {
+    const currentSession = worker && worker.startedAt > 0 && session?.receivedAt < worker.startedAt
+      ? null : session;
+    const llm = llmSessionView(currentSession, nowMs);
+    if (!worker) return llm;
+    if (['queued', 'streaming', 'stale'].includes(llm.state)) return llm;
+    const activity = Object.hasOwn(workerActivityLabels, worker.activity)
+      ? worker.activity : null;
+    if (activity) {
+      const startedAt = worker.activityStartedAt;
+      const elapsed = startedAt > 0 ? Math.max(0, Math.floor((nowMs - startedAt) / 1000)) : null;
+      return { state: 'activity', label: workerActivityLabels[activity], tps: '-', tpsShort: '',
+        detail: elapsed === null ? '' : `${elapsed.toLocaleString('ko-KR')}초 경과`, startedAt, timerLabel: '처리' };
+    }
+    if (llm.state === 'error') return llm;
+    if (worker.status === 'running') {
+      const searching = worker.expert === 'search';
+      return { state: searching ? 'activity' : 'processing', label: searching ? '검색 단계 진행 중' : '단계 처리 중',
+        tps: '-', tpsShort: '', detail: '', startedAt: worker.expertStartedAt, timerLabel: '처리' };
+    }
+    return { state: 'processing', label: '다음 단계 확인 중', tps: '-', tpsShort: '', detail: '' };
+  }
+
+  const workerFlowStages = [
+    ['fast_path', 'Fast Path'], ['gatekeeper', 'Gatekeeper'], ['discourse', 'Discourse'],
+    ['search', 'Search'], ['decoder', 'Decoder'], ['verifier', 'Verifier'],
+    ['critic', 'Critic'], ['synthesizer', 'Synthesizer'], ['arbiter', 'Arbiter'],
+  ];
+  const workerFlowStatusLabels = {
+    pending: '미확인', seen: '시작 기록', active: '처리 중', queued: '슬롯 대기',
+    done: '완료', recalled: '재호출 중', skipped: '건너뜀', error: '호출 오류',
+  };
+  const workerFlowArrow = '<span class="worker-flow-arrow" aria-hidden="true">→</span>';
+  const workerFlowJuryTags = ['arbiter_jury_0', 'arbiter_jury_1', 'arbiter_jury_2'];
+  const workerFlowDebate = [
+    ['debate_advocate', 'Advocate'], ['debate_skeptic', 'Skeptic'], ['debate_judge', 'Judge'],
+  ];
+
+  function workerFlowNode(id, name, state = 'pending', detail = workerFlowStatusLabels[state], classes = '') {
+    return `<span class="worker-flow-node${classes ? ' ' + classes : ''}" data-step="${id}" data-state="${state}">`
+      + `<span class="worker-flow-node-label">${name}</span><span class="worker-flow-node-state">${detail}</span></span>`;
+  }
+
+  function workerFlowCallState(phase) {
+    if (phase === 'queued') return 'queued';
+    if (['start', 'progress', 'streaming'].includes(phase)) return 'active';
+    if (phase === 'end') return 'done';
+    if (phase === 'error') return 'error';
+    return 'pending';
+  }
+
+  function renderWorkerFlow(worker, session) {
+    if (!worker) return '';
+    const calls = new Map(worker.flowCalls || []);
+    const callAt = session?.startedAt ?? session?.receivedAt;
+    if (worker.startedAt > 0 && callAt >= worker.startedAt && !calls.has(session.tag)) {
+      if (['queued', 'streaming'].includes(session.phase)) calls.set(session.tag, session);
+    }
+
+    const observed = new Set();
+    const historicalRecalls = new Map();
+    for (const entry of worker.flowLog || []) {
+      if (!entry?.expert) continue;
+      observed.add(entry.expert);
+      if (entry.recall) historicalRecalls.set(entry.expert, (historicalRecalls.get(entry.expert) || 0) + 1);
+    }
+    const stageState = id => {
+      if (worker.skippedSteps?.has(id)) return 'skipped';
+      const current = worker.expert === id;
+      if (current && worker.status === 'running') {
+        if (session?.phase === 'queued' && callAt >= worker.startedAt) return 'queued';
+        return (worker.recallCounts?.[id] || historicalRecalls.get(id)) ? 'recalled' : 'active';
+      }
+      if (current && worker.status === 'error') return 'error';
+      if (worker.doneSteps?.has(id) || (current && worker.status === 'done')) return 'done';
+      if (id === 'arbiter' && calls.has('arbiter')) return workerFlowCallState(calls.get('arbiter').phase);
+      return observed.has(id) ? 'seen' : 'pending';
+    };
+    const main = workerFlowStages.map(([id, name]) => workerFlowNode(id, name, stageState(id)));
+    const base = `<div class="worker-flow-main" role="group" aria-label="전문가 단계">${main.join(workerFlowArrow)}</div>`;
+    let hasDeliberationCalls = false;
+    const roleState = id => {
+      const state = workerFlowCallState(calls.get(id)?.phase);
+      hasDeliberationCalls ||= state !== 'pending';
+      return state;
+    };
+    const juryStates = workerFlowJuryTags.map(roleState);
+    const debate = workerFlowDebate.map(([id, name]) => {
+      const state = roleState(id);
+      return workerFlowNode(id, name, state, state === 'done' ? '응답 완료' : undefined);
+    });
+    const deliberation = stageState('deliberation');
+    if (!hasDeliberationCalls && deliberation === 'pending') return base;
+
+    const juryResponses = juryStates.filter(state => state === 'done').length;
+    const juryState = juryStates.includes('active') ? 'active'
+      : juryStates.includes('queued') ? 'queued'
+        : juryResponses === workerFlowJuryTags.length ? 'done'
+          : juryStates.includes('error') ? 'error'
+            : juryResponses > 0 ? 'seen' : 'pending';
+    const responseCount = `${juryResponses}/${workerFlowJuryTags.length}`;
+    const juryDetail = juryState === 'pending' ? undefined : `${workerFlowStatusLabels[juryState]} · 응답 ${responseCount}`;
+    const jury = workerFlowNode('jury', 'Jury', juryState, juryDetail);
+    const split = workerFlowNode('deliberation_split', '심의 분기', hasDeliberationCalls ? 'seen' : 'pending',
+      hasDeliberationCalls ? '분기 기록' : '조건부', 'worker-flow-split');
+    const joined = hasDeliberationCalls && deliberation === 'done';
+    const join = workerFlowNode('deliberation_join', '심의 합성', joined ? 'done' : 'pending', undefined, 'worker-flow-join');
+    return base + `<div class="worker-flow-deliberation" role="group" aria-label="조건부 심의 분기">`
+      + '<div class="worker-flow-caption">Arbiter 이후 조건부 심의</div>'
+      + split + '<div class="worker-flow-branches">'
+      + `<div class="worker-flow-lane" aria-label="Jury">${workerFlowArrow}${jury}${workerFlowArrow}</div>`
+      + `<div class="worker-flow-lane" aria-label="Debate">${workerFlowArrow}${debate.join(workerFlowArrow)}${workerFlowArrow}</div>`
+      + '</div>' + join + '</div>';
   }
 
   // 전체 처리 속도 카드. 토큰 진행 이벤트가 없는 실행은 게시글 완료 합계로 근사한다.
@@ -1520,8 +1685,8 @@
     return base.concat(recent.slice(matched));
   }
 
-  const api = { parseReason, renderReason, renderIdentity, parseLogs, renderLogs, prettyJson, safeLink,
-    formatTps, nextLlmSession, sessionFromSnapshot, llmSessionView, throughputView, renderWorkerLogTail,
+  const api = { parseReason, renderReason, renderIdentity, parseLogs, renderLogs, prettyJson, logExportPayload, safeLink,
+    formatTps, nextLlmSession, sessionFromSnapshot, llmSessionView, workerActivityView, renderWorkerFlow, throughputView, renderWorkerLogTail,
     mergeWorkerLogTail,
     renderExplanation, nsfwLabel, nsfwReasonLabel, executionSummary, runCompletionSummary, historyRunSummary, renderHistoryRun,
     renderExecutionConfig, renderPairedExecution, renderSemanticReview, renderRecoveryActivation, renderRecoveryExecution, renderRecoveryProvider,

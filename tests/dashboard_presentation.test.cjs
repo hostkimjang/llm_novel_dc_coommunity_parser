@@ -502,7 +502,7 @@ test('현재 한 줄 사유를 구역과 항목으로 나누고 OCR·검색 참�
   const html = ui.renderReason(reason);
   assert.match(html, /웹소설 관련 여부/);
   assert.match(html, />false</);
-  assert.match(html, /판정 사유 원문 보기/);
+  assert.match(html, /<details class="raw-record" open><summary>판정 사유 원문<\/summary>/);
 });
 
 test('알 수 없는 독립 구역과 구형 자유 서술 사유를 누락하지 않는다', () => {
@@ -556,22 +556,36 @@ test('공식 URL 보류와 독립 검색 출처 링크를 순서에 관계없이
 
 test('서로 다른 시간·워커 접두사와 새 단계를 인식한다', () => {
   const rows = ui.parseLogs([
-    '[12:00:00.100|W0][🎭] Gatekeeper 분석 시작',
+    '[12:00:00.100|W0] Gatekeeper 분석 시작',
     '[12:00:01.100][W1] Critic 분석 시작',
     '[12:00:02.100|W0] [llm-stream] 토큰 생성',
-    '[12:00:03.100|W1] ⚠️ 검색 실패',
+    '[12:00:03.100|W1] [WARN] 검색 실패',
     '[12:00:04.100|W0] VLM 이미지 처리',
-    '[12:00:05.100|W0] ✅ Post 7 완료',
+    '[12:00:05.100|W0] [OK] Post 7 완료',
   ]);
   assert.equal(rows[2].stage, 'gatekeeper');
   assert.equal(rows[3].stage, 'critic');
   assert.equal(rows[3].category, 'warning');
   assert.equal(rows[4].stage, 'vlm');
   assert.equal(rows[5].category, 'result');
+  assert.deepEqual(ui.parseLogs(['Post ID: 7', '제목: 예시', 'Post 7 token usage']).map(row => row.stage),
+    ['input', 'input', 'result']);
+  assert.equal(ui.parseLogs(['[WARN] 재시도'])[0].category, 'warning');
+  assert.equal(ui.parseLogs(['[12:00:01.000|W0] [ERR] 요청 시간 초과'])[0].category, 'warning');
+  assert.equal(ui.parseLogs(['\u2705 Post 7 완료'])[0].category, 'result');
+  const midComplete = ui.parseLogs(['[12:00:05.100|W0] [Pipeline] [OK] Post 7 완료 (1.2s, 1 iterations)'])[0];
+  assert.equal(midComplete.stage, 'result');
+  assert.equal(midComplete.category, 'result');
+  const searchTitled = ui.parseLogs([
+    '[13:52:28.100|W5] Search 검색 결과 수신',
+    '[13:52:28.862|W5]       제목: 검색 결과 제목 예시',
+  ]);
+  assert.equal(searchTitled[0].stage, 'search');
+  assert.equal(searchTitled[1].stage, 'search');
   assert.match(ui.renderLogs(rows), /반론 검토/);
 });
 
-test('여러 줄 JSON은 한 묶음으로 접고 문자열·큰 정수·원문은 보존한다', () => {
+test('여러 줄 JSON은 한 기록으로 묶어 펼쳐 보이고 문자열·큰 정수·원문은 보존한다', () => {
   const lines = ['[12:00:00|W0] Decoder 시작', '{', '  "id": 9007199254740993,', '  "value": ["괄호 } 와 \\"따옴표\\"", false, 1.00]', '}', '[12:00:01|W0] 완료'];
   // 유효한 이스케이프 문자열을 실제 JSON으로 구성한다.
   lines[3] = '  "value": ["괄호 } 와 \\"따옴표\\"", false, 1.00]'.replaceAll('\\\\', '\\');
@@ -583,12 +597,14 @@ test('여러 줄 JSON은 한 묶음으로 접고 문자열·큰 정수·원문�
   assert.match(records[1].pretty, /9007199254740993/);
   assert.match(records[1].pretty, /1\.00/);
   assert.deepEqual(records.flatMap(record => record.lines), lines);
-  assert.match(ui.renderLogs(records), /JSON 응답/);
+  const html = ui.renderLogs(records);
+  assert.match(html, /class="log-kind">JSON</);
+  assert.match(html, /9007199254740993/);
 });
 
 test('잘리거나 깨진 JSON 다음의 일반 로그와 원문 줄을 잃지 않는다', () => {
   for (const lines of [
-    ['{', '  "incomplete": [', '[12:00:01|W1] ⚠️ 연결 실패'],
+    ['{', '  "incomplete": [', '[12:00:01|W1] [WARN] 연결 실패'],
     ['{', 'invalid json', '}', '[12:00:01] 다음 단계'],
     ['[', '  1,', '  2'],
   ]) {
@@ -614,21 +630,44 @@ test('완료 로그에 기록한 판정 사유는 구역별로 묶고 다음 결
   assert.equal(records[0].category, 'result');
   assert.equal(records[0].lines.length, 4);
   assert.deepEqual(records.flatMap(record => record.lines), lines);
-  assert.match(ui.renderLogs(records), /판정 사유 · 4줄/);
-  assert.match(ui.renderLogs(records), /제목 확정 허용/);
+  const html = ui.renderLogs(records);
+  assert.match(html, /class="log-reason-title">판정 사유</);
+  assert.match(html, /제목 확정 허용/);
+});
+
+test('로그는 긴 기록·JSON 응답·긴 판정 사유를 접지 않고 처음부터 펼쳐 보인다', () => {
+  const longText = '가'.repeat(1200);
+  const lines = [
+    `[12:00:00.000|W2] 검색 결과 ${longText} 끝`,
+    '[12:00:01.000|W2] {', ...Array.from({ length: 20 }, (_, i) => `  "k${i}": ${i},`), '  "last": true', '}',
+    '[12:00:02.000|W2]    reason: [판정 요약]',
+    ...Array.from({ length: 14 }, (_, i) => `[12:00:02.000|W2]            - 근거${i}: 값${i}`),
+  ];
+  const records = ui.parseLogs(lines);
+  assert.deepEqual(records.map(record => record.category), ['search', 'json', 'result']);
+  // 단계별 묶음, 전체 흐름, 작업자 카드가 모두 같은 규칙을 따른다.
+  for (const html of [ui.renderLogs(records), ui.renderLogs(records, { grouped: false }), ui.renderWorkerLogTail(lines)]) {
+    assert.doesNotMatch(html, /<details class="(?:log-record|reason-more)|펼치기/);
+    assert.ok(html.includes(`검색 결과 ${longText} 끝`));
+    assert.match(html, /&quot;k19&quot;: 19,\n  &quot;last&quot;: true/);
+    assert.match(html, /class="log-reason-title">판정 사유</);
+    assert.match(html, /근거13<\/dt><dd>값13/);
+  }
 });
 
 function logView(lines) {
   const elements = new Map();
   const get = id => {
-    if (!elements.has(id)) elements.set(id, { value: id === 'log-view-mode' ? 'pretty' : '', textContent: '', innerHTML: '', scrollTop: 0 });
+    if (!elements.has(id)) elements.set(id, { value: id === 'log-view-mode' ? 'pretty' : '', textContent: '', innerHTML: '',
+      scrollTop: 0, dataset: {}, replaceChildren(child) { this.child = child; } });
     return elements.get(id);
   };
-  const document = { getElementById: get, querySelectorAll: () => [] };
+  const document = { getElementById: get, querySelectorAll: () => [], createElement: () => ({}) };
   const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
   const start = html.indexOf('function renderLogLines()');
   const end = html.indexOf('function closeLogModal()', start);
-  const context = vm.createContext({ document, DashboardPresentation: ui, _logRawLines: lines, _logRecords: [], _logParsedSource: null, _logFilter: 'all', _logPage: 0, LOG_PAGE_SIZE: 200 });
+  const context = vm.createContext({ document, DashboardPresentation: ui, _logRawLines: lines, _logRecords: [],
+    _logParsedSource: null, _logFilter: 'all', _logPage: 0, _logExport: ui.logExportPayload({ lines }, { postId: 42 }), LOG_PAGE_SIZE: 200 });
   vm.runInContext(html.slice(start, end), context);
   return { context, get, render: () => vm.runInContext('renderLogLines()', context) };
 }
@@ -664,6 +703,44 @@ test('큰 JSON의 원문 페이지는 200줄로 제한하며 검색 결과가 �
   assert.equal(view.get('log-page-next').disabled, true);
 });
 
+test('JSON 보기는 필터와 페이지에 관계없이 받은 원문 전체를 텍스트로 표시한다', () => {
+  const lines = ['한글', '', '  "id": 999999999999999999', '<script>활성화 금지</script>'];
+  const view = logView(lines);
+  view.context._logFilter = 'llm';
+  view.context._logPage = 8;
+  view.get('log-search').value = '없는 문자열';
+  view.get('log-view-mode').value = 'json';
+  view.render();
+  assert.equal(view.get('log-modal').dataset.logView, 'json');
+  const shown = view.get('log-modal-body').child;
+  assert.equal(shown.className, 'log-json-preview');
+  assert.deepEqual(JSON.parse(shown.textContent).lines, lines);
+  assert.equal(view.get('log-modal-count').textContent, '4줄');
+});
+
+test('로그 JSON에서 게시글, 실행 이력 끝부분, 캐시의 결속과 범위를 구분한다', () => {
+  const lines = ['처리 본문'];
+  const memory = ui.logExportPayload({ source: 'memory', post_id: 17, lines }, { postId: 17, liveRunId: 'live' });
+  assert.deepEqual(memory, { schema_version: 'expert_dashboard_log_v1', scope: 'post', post_id: 17, run_id: 'live',
+    source: 'memory', cached: false, truncated: true, line_count: 1, lines });
+  const legacyCache = ui.logExportPayload({ source: 'memory', lines }, { postId: 17, liveRunId: 'different', cached: true });
+  assert.equal(legacyCache.run_id, null);
+  assert.equal(legacyCache.cached, true);
+  assert.equal(ui.logExportPayload(memory, { postId: 17, cached: true }).run_id, 'live');
+  const file = ui.logExportPayload({ source: 'expert_run_20261125_142459_593586_W1.log', lines }, { postId: 17 });
+  assert.equal(file.run_id, '20261125_142459_593586');
+  assert.equal(file.truncated, null);
+  const tail = ui.logExportPayload({ run_id: 'old-run', truncated: false, lines: Array(500).fill(lines[0]) },
+    { postId: 17, runTail: true, liveRunId: 'live' });
+  assert.equal(tail.scope, 'run_tail');
+  assert.equal(tail.post_id, null);
+  assert.equal(tail.run_id, 'old-run');
+  assert.equal(tail.truncated, true);
+  assert.equal(ui.logExportPayload({ post_id: 19, lines }, { postId: 17 }), null);
+  assert.equal(ui.logExportPayload({ lines: [] }, { postId: 17 }), null);
+  assert.equal(ui.logExportPayload({ lines: [null] }, { postId: 17 }), null);
+});
+
 test('HTML 안의 전체 스크립트가 파싱된다', () => {
   const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
   for (const [, script] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(script);
@@ -683,7 +760,11 @@ test('사유와 메모를 동시에 보존하고 구형 notes-only·긴 메모�
   const old = ui.renderExplanation({}, {}, '과거 메모');
   assert.match(old, /저장된 판정 사유가 없습니다/);
   assert.match(old, /과거 메모/);
-  assert.match(ui.renderExplanation({ reason_lines: ['첫 줄', '다음 줄'] }, { notes: '가'.repeat(1001) }), /분석 메모 펼치기/);
+  // 긴 메모와 긴 사유 구역도 접지 않는다. 판정 사유 원문은 열린 상태로 둔다.
+  const long = ui.renderExplanation({ reason: ['[판정 요약]', ...Array.from({ length: 14 }, (_, i) => `- 근거${i}: 값${i}`)].join('\n') }, { notes: '가'.repeat(1001) });
+  assert.ok(long.includes('가'.repeat(1001)));
+  assert.match(long, /근거13<\/dt><dd>값13/);
+  assert.doesNotMatch(long, /<details(?![^>]*\bopen\b)|펼치기/);
 });
 
 test('NSFW false와 결측·문자열 false를 혼동하지 않는다', () => {
@@ -1202,7 +1283,7 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
   for (const mode of ['live', 'history']) {
     vm.runInContext("showModal(" + (mode === 'live' ? 'scopeLive' : 'scopeHistory') + ", '" + mode + "')", context);
     const body = get('modal-body').innerHTML;
-    const structured = body.split('<details class="raw-record"><summary>구조화 진단 원본 · JSON')[0];
+    const structured = body.split('<details class="raw-record" open><summary>구조화 진단 원본 · JSON')[0];
     for (const text of ['상태 보정 guard · 저장 기록', '표면 제목 상태 검사', '질문 발화 범위 검사',
       '같은 문맥의 상태 반영 검사', 'DECODER_GENERAL_NOUN_HIGH_MISSING', 'LITERAL_TITLE_QUESTION_PROOF_BOUND',
       'CONTEXT_ONLY_SAME_NATIVE']) assert.ok(structured.includes(text), mode + ': ' + text);
@@ -1228,6 +1309,63 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
         assert.match(body, /기존 관련 플래그 \(is_relevant\)/);
         assert.ok(body.includes('>' + relevant + '</div>'));
       }
+    }
+  }
+});
+
+test('게시글 상세 화면은 판정 사유 원문·근거 자료·진단 기록·분석 메모·본문을 모두 펼쳐 보여 준다', () => {
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', style: {} });
+    return elements.get(id);
+  };
+  const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const context = vm.createContext({
+    document: { getElementById: get, body: { style: {} } }, DashboardPresentation: ui,
+    historyFileName: 'opaque-run', modalHistoryRunKey: '', _modalCurrentData: null, _updateModalNavButtons() {},
+    escHtml: value => ui.safeLink('', String(value ?? '')), dkv: (label, value) => '<div>' + label + ': ' + value + '</div>',
+    TOPICALITY_LABELS: {}, pickDisplayWorkTitle: () => '미확정',
+    enumLabel: value => value || '미기록', confBadge: () => '', fmtNum: value => String(value),
+    SUBTYPE_LABELS: {}, WORK_RESOLUTION_LABELS: {}, ANCHOR_TYPE_LABELS: {}, ANCHOR_STRENGTH_LABELS: {},
+  });
+  vm.runInContext(html.slice(html.indexOf('function topicalityMeta('), html.indexOf('function compactStructureText(')), context);
+  vm.runInContext(html.slice(html.indexOf('function showModal(d, mode)'), html.indexOf('function closeModal()')), context);
+  const longNotes = '메모'.repeat(700);
+  const identity = {
+    reason: ['[판정 요약]', ...Array.from({ length: 14 }, (_, i) => `- 근거${i}: 값${i}`)].join('\n'), is_relevant: true,
+    search_evidence_catalog: [{ eid: 'E001', url: 'https://example.com/a', title: '검색 근거 제목', snippet: '검색 요약' }],
+    image_evidence_catalog: [{ eid: 'IMG001', ocr_text: '이미지 글자' }],
+    candidate_ledger: { status: 'HELD' }, publish_contract_trace: { stage: 'final' },
+  };
+  const analysis = { notes: longNotes };
+  const base = { post_id: 7, title: '제목', recovery_execution: recoveryViewFixture(),
+    content: Array.from({ length: 30 }, (_, i) => `본문 ${i}줄`), comments: Array.from({ length: 20 }, (_, i) => `댓글 ${i}번`),
+    run_meta: { source_context_diagnostics: scopeGuardDisplayFixture() } };
+  context.samples = { live: { ...base, ...identity, analysis }, history: { ...base, analysis_result: { identity, analysis } } };
+  for (const mode of ['live', 'history']) {
+    vm.runInContext(`showModal(samples.${mode}, '${mode}')`, context);
+    const body = get('modal-body').innerHTML;
+    const tags = body.match(/<details\b[^>]*>/g) || [];
+    assert.ok(tags.length >= 8, mode + ': ' + tags.length);
+    assert.deepEqual(tags.filter(tag => !/\bopen\b/.test(tag)), [], mode);
+    assert.doesNotMatch(body, /펼치기|expand-toggle-btn|max-height/, mode);
+    for (const text of ['본문 29줄', '댓글 19번', longNotes, '근거13</dt><dd>값13', '<summary>판정 사유 원문</summary>',
+      '검색 근거 · 1건', '이미지·OCR 근거 · 1건', '상세 진단 기록', '후보 검토 기록 · JSON', '구조화 진단 원본 · JSON',
+      '원본 게시글과 댓글']) assert.ok(body.includes(text), mode + ': ' + text);
+  }
+});
+
+test('대시보드의 접는 구역은 모두 펼친 채 시작하고 원문·JSON 블록 높이를 자르지 않는다', () => {
+  const read = name => fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/' + name), 'utf8');
+  const html = read('index.html');
+  // 실행 이력의 설정·종료 계측도 게시글 상세 화면과 같은 규칙을 따른다.
+  assert.match(html, /<details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측<\/summary>/);
+  const tags = [html, read('presentation.js')].flatMap(source => source.match(/<details\b[^>]*>/g) || []);
+  assert.ok(tags.length >= 10, String(tags.length));
+  assert.deepEqual(tags.filter(tag => !/\bopen\b/.test(tag)), []);
+  for (const [, selector, body] of read('dashboard.css').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/\.(?:raw-record|source-record|evidence-list|detail-block|reason-card|log-record)\b/.test(selector)) {
+      assert.doesNotMatch(body, /max-height/, selector.trim());
     }
   }
 });
@@ -1383,29 +1521,69 @@ test('R6 저장 상태와 알 수 없는 값은 바꾸지 않고 원문·참조�
 
 test('이력 로그는 post ID 캐시와 현재 실행 로그를 사용하지 않는다', async () => {
   const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
-  const start = html.indexOf('async function openPostLog(');
+  const start = html.indexOf('function setLogExport(');
   const end = html.indexOf('function renderLogLines()', start);
   const elements = new Map();
   const get = id => {
-    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', style: {} });
+    if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', value: '', style: {}, dataset: {},
+      querySelector: () => get(id + '-option') });
     return elements.get(id);
   };
   const paths = [];
   const context = vm.createContext({
     document: { getElementById: get, body: { style: {} }, querySelectorAll: () => [] },
     clearTimeout() {}, _logSearchTimer: null, _logRequestId: 0, _logRawLines: [],
-    _logParsedSource: null, _logRecords: [], _logFilter: 'all', _logPage: 0, encodeURIComponent,
+    _logParsedSource: null, _logRecords: [], _logFilter: 'all', _logPage: 0, encodeURIComponent, _logExport: null,
+    lastKnownStatus: { run_id: 'current' }, DashboardPresentation: ui,
     _cacheGetPostLog() { throw new Error('history must not read post cache'); },
     _cacheSavePostLog() { throw new Error('history must not write post cache'); },
     renderLogLines() {}, escHtml: value => String(value),
     fetch: async url => { paths.push(url); return { ok: true, headers: { get: () => 'application/json' },
-      json: async () => ({ lines: ['선택 실행 원문 로그'], source: 'bound-run' }) }; },
+      json: async () => ({ lines: ['선택 실행 원문 로그'], source: 'bound-run', run_id: 'past-run' }) }; },
   });
   vm.runInContext(html.slice(start, end), context);
   await vm.runInContext("openPostLog(42, false, 'run opaque')", context);
   assert.deepEqual(paths, ['/api/runs/run%20opaque/log?tail=500']);
   assert.equal(context._logRawLines[0], '선택 실행 원문 로그');
+  assert.equal(context._logExport.scope, 'run_tail');
+  assert.equal(context._logExport.post_id, null);
+  assert.equal(context._logExport.run_id, 'past-run');
+  assert.equal(get('log-json-copy').disabled, false);
   assert.match(get('log-modal-title').textContent, /선택 실행 로그/);
+});
+
+test('JSON 복사와 다운로드가 같은 로그를 쓰며 새 로그를 불러오면 이전 로그 공유를 막는다', async () => {
+  const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const code = html.slice(html.indexOf('function setLogExport('), html.indexOf('async function openPostLog('));
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { querySelector: () => get(id + '-option') });
+    return elements.get(id);
+  };
+  const lines = ['중복', '중복', '끝'];
+  const payload = ui.logExportPayload({ lines, run_id: 'test/42' }, { postId: 42 });
+  const link = { click() { this.clicked = true; }, remove() { this.removed = true; } };
+  let file, clipboard, revoked;
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: () => link, body: { appendChild() {} } },
+    Blob, URL: { createObjectURL(blob) { file = blob; return 'blob:log'; }, revokeObjectURL(url) { revoked = url; } },
+    _logExport: null, payload, setTimeout: callback => callback(),
+    async copyTextToClipboard(text) { clipboard = text; return true; },
+  });
+  vm.runInContext(code, context);
+  await vm.runInContext('setLogExport(payload); downloadLogJson(); copyLogJson()', context);
+  assert.equal(link.download, 'post-42-log-test_42.json');
+  assert.ok(link.clicked && link.removed);
+  assert.equal(revoked, 'blob:log');
+  assert.equal(file.type, 'application/json');
+  assert.deepEqual(JSON.parse(await file.text()), payload);
+  assert.deepEqual(JSON.parse(clipboard), payload);
+  assert.match(get('log-json-status').textContent, /복사했습니다/);
+  vm.runInContext('setLogExport(null)', context);
+  assert.equal(get('log-json-status').textContent, '');
+  assert.equal(get('log-json-copy').disabled, true);
+  assert.equal(get('log-json-download').disabled, true);
+  assert.equal(get('log-view-mode-option').disabled, true);
 });
 
 test('후보 회수는 SHADOW 상태·출처·행 결속을 표시하고 문자열을 escape한다', () => {
@@ -1844,7 +2022,7 @@ function scopeGuardDisplayFixture() {
 }
 
 function scopeGuardStructured(value) {
-  return ui.renderContextDiagnostics(value).split('<details class="raw-record"><summary>구조화 진단 원본 · JSON')[0];
+  return ui.renderContextDiagnostics(value).split('<details class="raw-record" open><summary>구조화 진단 원본 · JSON')[0];
 }
 
 test('상태 guard 세 단계와 적용·거절 근거를 원본 JSON 밖에서 읽을 수 있다', () => {
@@ -1956,6 +2134,151 @@ test('LLM 세션 표시는 생성 중 디코드 속도와 직전 호출 속도�
   assert.equal(failed.state, 'error');
 });
 
+test('현재 게시글의 검색과 OCR을 이전 LLM 호출과 구분한다', () => {
+  const worker = { startedAt: 5000, activity: 'search', activityStartedAt: 10000 };
+  const old = ui.nextLlmSession(null, { phase: 'start', tag: 'decoder' }, 2000);
+  const search = ui.workerActivityView(worker, old, 21000);
+  assert.equal(search.label, '검색·페이지 확인 중');
+  assert.equal(search.timerLabel, '처리');
+  assert.equal(search.startedAt, 10000);
+  assert.equal(search.detail, '11초 경과');
+  assert.equal(search.tps, '-');
+  const queued = ui.nextLlmSession(null, { phase: 'queued', tag: 'decoder' }, 22000);
+  assert.equal(ui.workerActivityView(worker, queued, 23000).state, 'queued');
+  const end = ui.nextLlmSession(queued, { phase: 'end', tag: 'decoder' }, 24000);
+  const ocr = { ...worker, activity: 'image_analysis', activityStartedAt: 25000 };
+  assert.equal(ui.workerActivityView(ocr, end, 27000).label, '이미지·OCR 분석 중');
+  assert.equal(ui.workerActivityView({ status: 'running' }, end, 27000).label, '단계 처리 중');
+  assert.equal(ui.workerActivityView({ expert: 'search', status: 'running' }, end, 27000).label, '검색 단계 진행 중');
+  const phase = ui.workerActivityView({ status: 'running', expertStartedAt: 25000 }, end, 27000);
+  assert.equal(phase.timerLabel, '처리');
+  assert.equal(phase.startedAt, 25000);
+});
+
+test('LLM 슬롯 대기는 시작 시각부터 증가하고 생성 진행 이벤트는 처리 시간을 초기화하지 않는다', () => {
+  const queued = ui.nextLlmSession(null, { phase: 'queued', tag: 'decoder', at: 22 }, 24000);
+  const waiting = ui.llmSessionView(queued, 28000);
+  assert.equal(waiting.timerLabel, '대기');
+  assert.equal(waiting.startedAt, 22000);
+  assert.equal(waiting.detail, '6초째 대기');
+  const started = ui.nextLlmSession(queued, { phase: 'start', tag: 'decoder', at: 31 }, 33000);
+  const streamed = ui.nextLlmSession(started, { phase: 'progress', tag: 'decoder', elapsed_s: 5, tokens: 40, ttft_s: 2 }, 37000);
+  const processing = ui.llmSessionView(streamed, 38000);
+  assert.equal(processing.timerLabel, '처리');
+  assert.equal(processing.startedAt, 31000);
+  assert.equal(streamed.receivedAt, 37000);
+});
+
+test('스냅샷으로 현재 LLM 대기와 처리 시작 시각을 복원한다', () => {
+  const queued = ui.sessionFromSnapshot({ phase: 'queued', tag: 'decoder', age_s: 5, elapsed_s: 0 }, 20000);
+  assert.equal(ui.llmSessionView(queued, 20000).startedAt, 15000);
+  const started = ui.sessionFromSnapshot({ phase: 'streaming', tag: 'decoder', age_s: 0, elapsed_s: 0 },
+    26000, queued, { phase: 'start', tag: 'decoder', at: 25 });
+  assert.equal(started.startedAt, 25000);
+  const progress = ui.sessionFromSnapshot({ phase: 'streaming', tag: 'decoder', age_s: 1, elapsed_s: 4 },
+    30600, started, { phase: 'progress', tag: 'another_call', at: 30 });
+  assert.equal(progress.startedAt, 25000);
+  const restored = ui.sessionFromSnapshot({ phase: 'streaming', tag: 'decoder', age_s: 3, elapsed_s: 12 }, 40000);
+  assert.equal(restored.startedAt, 25000);
+  const next = ui.sessionFromSnapshot({ phase: 'queued', tag: 'decoder', age_s: 2, elapsed_s: 0 }, 43000, restored);
+  assert.equal(ui.llmSessionView(next, 43000).startedAt, 41000);
+});
+
+test('워커 단계 그래프는 시작 기록과 명시적 완료, 건너뜀 및 재호출을 구분한다', () => {
+  const worker = {
+    startedAt: 1000,
+    expert: 'search',
+    status: 'running',
+    doneSteps: new Set(['gatekeeper', 'critic']),
+    skippedSteps: new Set(['critic']),
+    flowLog: [{ expert: 'discourse' }, { expert: 'search', recall: true }],
+  };
+  const idle = ui.renderWorkerFlow(worker);
+  assert.match(idle, /Fast Path.*Gatekeeper.*Discourse.*Search.*Decoder.*Verifier.*Critic.*Synthesizer.*Arbiter/);
+  assert.equal((idle.match(/class="worker-flow-arrow"/g) || []).length, 8);
+  assert.match(idle, /data-step="gatekeeper" data-state="done"/);
+  assert.match(idle, /data-step="discourse" data-state="seen"/);
+  assert.match(idle, /data-step="search" data-state="recalled"/);
+  assert.match(idle, /data-step="critic" data-state="skipped"/);
+  assert.match(idle, /data-step="decoder" data-state="pending"/);
+  assert.doesNotMatch(idle, /worker-flow-deliberation/);
+
+  const queued = ui.renderWorkerFlow(worker, { phase: 'queued', tag: 'page_analyzer', startedAt: 2000 });
+  assert.match(queued, /data-step="search" data-state="queued"/);
+  const stale = ui.renderWorkerFlow(worker, { phase: 'queued', tag: 'debate_judge', startedAt: 500 });
+  assert.doesNotMatch(stale, /worker-flow-deliberation/);
+});
+
+test('심의 그래프는 두 분기에서 실제 관찰한 호출을 동시에 표시한다', () => {
+  const worker = {
+    startedAt: 1000,
+    expert: 'deliberation',
+    status: 'running',
+    flowCalls: new Map([
+      ['arbiter', { phase: 'end' }],
+      ['arbiter_jury_0', { phase: 'end' }],
+      ['arbiter_jury_1', { phase: 'start' }],
+      ['arbiter_jury_2', { phase: 'queued' }],
+      ['debate_advocate', { phase: 'end' }],
+      ['debate_skeptic', { phase: 'queued' }],
+    ]),
+  };
+  const live = ui.renderWorkerFlow(worker);
+  assert.match(live, /data-step="arbiter" data-state="done"/);
+  assert.match(live, /aria-label="Jury".*data-step="jury" data-state="active".*응답 1\/3/);
+  assert.match(live, /aria-label="Debate".*debate_advocate" data-state="done".*debate_skeptic" data-state="queued".*debate_judge" data-state="pending"/);
+  assert.match(live, /data-step="deliberation_join" data-state="pending"/);
+  const closed = ui.renderWorkerFlow({ ...worker, status: 'done' });
+  assert.match(closed, /data-step="deliberation_join" data-state="done"/);
+
+  const restored = ui.renderWorkerFlow({ ...worker, flowCalls: null }, { phase: 'streaming', tag: 'debate_judge', startedAt: 3000 });
+  assert.match(restored, /debate_advocate" data-state="pending".*debate_judge" data-state="active"/);
+  const withoutBranchEvidence = ui.renderWorkerFlow({ ...worker, status: 'done', flowCalls: null });
+  assert.match(withoutBranchEvidence, /deliberation_split" data-state="pending".*조건부/);
+  assert.match(withoutBranchEvidence, /data-step="deliberation_join" data-state="pending"/);
+});
+
+test('저장 건수는 다시 연결해도 이전 상태로 돌아가지 않는다', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const node = {};
+  const context = vm.createContext({ document: { getElementById: () => node } });
+  vm.runInContext(`let storageProgress = null, storageRunId = null;
+    ${html.slice(html.indexOf('function renderStorageProgress('), html.indexOf('// ─── Event Handlers'))}`, context);
+  vm.runInContext("renderStorageProgress({run_id:'r1',at_epoch:10,flushed_count:4,pending_count:3,failed_count:0})", context);
+  assert.equal(node.textContent, '파일 저장 4건 · 저장 순서 대기 3건');
+  vm.runInContext("renderStorageProgress({run_id:'r2',at_epoch:20,flushed_count:1,pending_count:0,failed_count:0})", context);
+  vm.runInContext("renderStorageProgress({run_id:'r1',updated_at:8,flushed_count:4,pending_count:2,failed_count:0})", context);
+  assert.equal(node.textContent, '파일 저장 4건 · 저장 순서 대기 3건');
+  vm.runInContext("renderStorageProgress({run_id:'r1',updated_at:10,flushed_count:7,pending_count:0,failed_count:1})", context);
+  assert.equal(node.textContent, '파일 저장 7건 · 저장 순서 대기 0건 · 실패 1건');
+  vm.runInContext("renderStorageProgress(null)", context);
+  assert.equal(node.hidden, true);
+});
+
+test('심의 호출 이벤트를 해당 워커의 최신 게시글에 연결한다', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const html = fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/index.html'), 'utf8');
+  const start = html.indexOf('function recordWorkerFlowCall(');
+  const stop = html.indexOf('function hydrateLlmSessions(', start);
+  const prior = { worker_id: 16, startedAt: 10000 };
+  const current = { worker_id: 16, startedAt: 30000 };
+  const context = vm.createContext({ activeWorkers: new Map([[1, prior], [2, current]]) });
+  const record = vm.runInContext(`${html.slice(start, stop)}\nrecordWorkerFlowCall`, context);
+  assert.equal(record(16, { tag: 'arbiter', phase: 'end', at: 35 }), true);
+  assert.equal(record(16, { tag: 'arbiter_jury_0', phase: 'start', at: 36 }), true);
+  assert.equal(record(16, { tag: 'arbiter_jury_0', phase: 'queued', at: 34 }), false);
+  assert.equal(record(16, { tag: 'debate_advocate', phase: 'start', at: 28 }), true);
+  assert.equal(record(16, { tag: 'debate_skeptic', phase: 'start', at: 5 }), false);
+  assert.equal(current.flowCalls.get('arbiter').phase, 'end');
+  assert.equal(current.flowCalls.get('arbiter_jury_0').phase, 'start');
+  assert.equal(current.flowCalls.has('debate_advocate'), false);
+  assert.equal(prior.flowCalls.get('debate_advocate').phase, 'start');
+});
+
 test('끊긴 세션과 처리 속도 근사를 구분해 표시한다', () => {
   const stalled = ui.nextLlmSession(null, { phase: 'progress', tag: 'verifier', tokens: 10, elapsed_s: 3, ttft_s: 1 }, 0);
   assert.equal(ui.llmSessionView(stalled, 31000).state, 'stale');
@@ -1973,7 +2296,7 @@ test('끊긴 세션과 처리 속도 근사를 구분해 표시한다', () => {
 });
 
 test('작업자 로그 꼬리는 최근 기록만 같은 표시 규칙으로 그린다', () => {
-  const lines = Array.from({ length: 60 }, (_, i) => `[12:00:${String(i).padStart(2, '0')}.000|W3] ✅ step ${i}`);
+  const lines = Array.from({ length: 60 }, (_, i) => `[12:00:${String(i).padStart(2, '0')}.000|W3] [OK] step ${i}`);
   const html = ui.renderWorkerLogTail(lines, { tailLines: 30, maxRecords: 5 });
   assert.match(html, /step 59/);
   assert.doesNotMatch(html, /step 54(?!\d)/);
@@ -1981,9 +2304,9 @@ test('작업자 로그 꼬리는 최근 기록만 같은 표시 규칙으로 그
 });
 
 test('작업자 로그 복원은 SSE에서 빠진 줄과 반복 줄이 있어도 같은 줄을 두 번 넣지 않는다', () => {
-  const fetched = ['[23:01:02.000|W3] ▶ decoder 단계 시작', '    "a": 1,', '  },', '    "b": 2,', '  },'];
+  const fetched = ['[23:01:02.000|W3] decoder 단계 시작', '    "a": 1,', '  },', '    "b": 2,', '  },'];
   // SSE는 "b" 줄을 건너뛰었고, 서버 응답 뒤에 완료 줄이 새로 왔다.
-  const done = '[23:01:09.000|W3] ✅ Decoder 완료 (7.0s)';
+  const done = '[23:01:09.000|W3] [OK] Decoder 완료 (7.0s)';
   assert.deepEqual(ui.mergeWorkerLogTail(fetched, ['  },', '  },', done]), [...fetched, done]);
   assert.deepEqual(ui.mergeWorkerLogTail(fetched, []), fetched);
   assert.deepEqual(ui.mergeWorkerLogTail([], [done]), [done]);

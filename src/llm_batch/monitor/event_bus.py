@@ -1,10 +1,9 @@
 """
-Monitor Event Bus — 싱글턴 상태 추적 + SSE 브로드캐스트
+대시보드 상태를 한 곳에서 관리하고 SSE로 구독자에게 변경 사항을 알린다.
 
-expert_main.py / orchestrator.py 에서
+expert_main.py와 orchestrator.py에서 다음과 같이 이벤트를 발행한다.
     from llm_batch.monitor.event_bus import monitor
     monitor.emit("post_start", {...})
-형태로 호출하면, 웹 대시보드에 SSE로 실시간 전달됩니다.
 """
 
 from __future__ import annotations
@@ -29,6 +28,8 @@ _LLM_STREAM_PHASES = frozenset({"queued", "start", "progress", "end", "error"})
 _LLM_SESSION_STALE_S = 30.0  # 이 시간 동안 소식이 없는 세션은 생성 중·대기 수에서 뺀다
 _LOG_SSE_WORKER_MIN_INTERVAL = 0.1  # 진행 줄의 워커별 SSE 최소 간격(초)
 _PROGRESS_LOG_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2}")
+_WORKER_ACTIVITIES = frozenset({"image_fetch", "image_analysis", "search", "result_prepare"})
+_STORAGE_FIELDS = ("flushed_count", "pending_count", "failed_count", "next_save_idx")
 
 
 def _is_progress_log_line(line: str) -> bool:
@@ -66,6 +67,22 @@ def _optional_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return round(number, 3) if math.isfinite(number) and number >= 0 else None
+
+
+def _progress_epoch(value: Any) -> Optional[float]:
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def _progress_event_epoch(data: Dict[str, Any], timestamp: Optional[str]) -> float:
+    at = _progress_epoch(data.get("at_epoch"))
+    if at is not None:
+        return at
+    try:
+        return datetime.fromisoformat(timestamp).timestamp() if timestamp else time.time()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return time.time()
 
 
 def _native_progress(value):
@@ -112,7 +129,7 @@ class MonitorState:
     """
     프로세스 전역 싱글턴 — 배치 진행 상태를 인메모리로 추적하고
     SSE 구독자에게 이벤트를 브로드캐스트합니다.
-    
+
     병렬 모드 지원: 동시에 여러 게시글을 추적합니다.
     """
 
@@ -149,8 +166,10 @@ class MonitorState:
         self.current_expert: str = ""  # gatekeeper, discourse, ...
         self.current_expert_status: str = ""  # running / done
 
-        # 🔥 병렬 모드: 동시에 처리 중인 게시글들
+        # 병렬로 처리 중인 게시글을 ID별로 관리한다.
         self.active_posts: Dict[int, Dict[str, Any]] = {}  # {post_id: {title, expert, status, worker_id, flow_log, ...}}
+        self._active_snapshot_at = 0.0
+        self.storage_progress: Optional[Dict[str, Any]] = None
 
         # 토큰 통계 (누적)
         self.token_usage: Dict[str, int] = {
@@ -210,28 +229,33 @@ class MonitorState:
         # ─ LLM 처리 속도(TPS) ─
         # 워커 스레드가 add_log를 부를 때 스레드→워커를 기록해 두고, LLM 클라이언트가
         # 워커 ID 없이 보낸 llm_stream 이벤트에 붙인다(분석을 실행하는 프로세스에서만 쓰인다).
-        self._thread_worker: Dict[int, int] = {}
+        self._log_worker = threading.local()
         self._log_sse_worker_last_ts: Dict[int, float] = {}
         self._reset_llm_throughput()
 
     # ─── 외부 호출 API ────────────────────────────────────
 
     def attach_forwarder(self, forwarder: Any) -> None:
-        """외부 대시보드 forwarder를 연결한다 (expert_main 외부 대시보드 모드)."""
+        """expert_main의 이벤트를 독립 대시보드로 보낼 전달기를 연결한다."""
         self._forwarder = forwarder
 
     def emit(self, event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
         """이벤트를 발행하고 SSE 구독자에게 브로드캐스트"""
         data = data or {}
-        if event_type == "llm_stream" and data.get("worker_id") is None:
-            data = {**data, "worker_id": self._thread_worker.get(threading.get_ident(), -1)}
-        if self._handle_event(event_type, data) is False:
+        if event_type == "llm_stream":
+            data = dict(data)
+            if data.get("worker_id") is None:
+                data["worker_id"] = getattr(self._log_worker, "worker_id", -1)
+        timestamp = datetime.now().isoformat()
+        if event_type in {"post_start", "worker_activity", "storage_progress"}:
+            data = {**data, "at_epoch": _progress_event_epoch(data, timestamp)}
+        if self._handle_event(event_type, data, timestamp) is False:
             return
 
         payload = {
             "type": event_type,
             "data": data,
-            "ts": datetime.now().isoformat(),
+            "ts": timestamp,
         }
         self._broadcast(payload)
 
@@ -248,26 +272,31 @@ class MonitorState:
         event_type: str,
         data: Optional[Dict[str, Any]] = None,
         ts: Optional[str] = None,
-    ) -> None:
-        """외부 프로세스(expert_main forwarder)가 보낸 이벤트를 주입한다.
+    ) -> bool:
+        """외부의 expert_main 프로세스가 보낸 이벤트를 반영한다.
 
-        emit()을 재사용하지 않는 이유: 원본 ts 보존 + forwarder 재전달 차단.
+        원래 시각을 유지하고 이벤트를 되돌려 보내지 않도록 emit()을 거치지 않는다.
         """
         data = data or {}
-        if self._handle_event(event_type, data) is False:
+        if event_type == "llm_stream":
+            data = dict(data)
+        timestamp = ts or datetime.now().isoformat()
+        if event_type in {"post_start", "worker_activity", "storage_progress"}:
+            data = {**data, "at_epoch": _progress_event_epoch(data, timestamp)}
+        if self._handle_event(event_type, data, timestamp) is False:
             return False
         self._broadcast({
             "type": event_type,
             "data": data,
-            "ts": ts or datetime.now().isoformat(),
+            "ts": timestamp,
         })
         return True
 
     def load_status_snapshot(self, snapshot: Dict[str, Any]) -> None:
-        """forwarder 스냅샷 재동기화: 누계 카운터/요약을 정본 상태로 덮어쓴다.
+        """expert_main의 스냅샷으로 누계와 요약을 다시 맞춘다.
 
-        대시보드 프로세스가 런 도중 재시작되면 그 사이 이벤트가 유실되는데,
-        expert_main 쪽 MonitorState가 항상 정본이므로 주기 스냅샷으로 복구한다.
+        실행 중 대시보드가 재시작되면 그 사이에 놓친 이벤트가 있을 수 있다.
+        주기적으로 받는 MonitorState 스냅샷을 기준으로 상태를 복원한다.
         """
         with self._lock:
             failure = snapshot.get("batch_failure")
@@ -275,7 +304,10 @@ class MonitorState:
                 if (not isinstance(failure, dict) or snapshot.get("run_id") != failure.get("run_id")
                         or self._output_key(snapshot.get("output_file")) != self._output_key(failure.get("output_file"))):
                     return False
-                return self._accept_run_failure(failure)
+                if not self._accept_run_failure(failure):
+                    return False
+                self._restore_storage_progress(snapshot)
+                return True
             # batch_start를 놓쳤어도 새 결과 경로의 정본 snapshot에 이전 복구를 섞지 않는다.
             incoming_output = snapshot.get("output_file")
             incoming_run = snapshot.get("run_id") or ""
@@ -292,7 +324,12 @@ class MonitorState:
                     and self._output_key(incoming_output) == self._output_key(self.output_file)
                     and incoming_run and self.run_id and incoming_run != self.run_id):
                 return False
-            if incoming_output and self.output_file and incoming_output != self.output_file:
+            new_output = bool(incoming_output and self.output_file
+                              and output_key != self._output_key(self.output_file))
+            captured_at = _progress_epoch(snapshot.get("active_snapshot_at"))
+            if not new_output and captured_at is not None and captured_at < self._active_snapshot_at:
+                return False
+            if new_output:
                 self.batch_failure = None
                 self.batch_status = "IDLE"
                 self.run_id = ""
@@ -301,6 +338,8 @@ class MonitorState:
                 self.post_summaries = []
                 self._summary_post_ids = set()
                 self.active_posts = {}
+                self._active_snapshot_at = 0.0
+                self.storage_progress = None
                 self._active_post_by_worker = {}
                 self.native_recovery = None
                 self._native_binding = {}
@@ -344,11 +383,11 @@ class MonitorState:
             summaries = snapshot.get("post_summaries")
             if isinstance(summaries, list) and len(summaries) > len(self.post_summaries):
                 self.post_summaries = list(summaries)
-                self._summary_post_ids = {
+                self._summary_post_ids.update(
                     s.get("post_id") for s in self.post_summaries
                     if isinstance(s, dict) and s.get("post_id") is not None
-                }
-            # 누계 카운터 복원 — 스냅샷이 정본(expert_main)에서 오므로 max 패턴.
+                )
+            # 이미 받은 이벤트보다 누계가 줄지 않도록 더 큰 값을 택한다.
             # 요약 리스트가 500건 캡으로 잘려도 진행률은 이 값으로 유지된다.
             self.done_count = max(self.done_count, int(snapshot.get("done_count", 0) or 0))
             self.relevant_done_count = max(
@@ -357,10 +396,11 @@ class MonitorState:
             self.noise_done_count = max(
                 self.noise_done_count, int(snapshot.get("noise_count", 0) or 0)
             )
-            # LLM suspend 상태 복원 — suspend 도중 대시보드가 재시작돼도
-            # 웹 resume 버튼(standalone 분기)이 계속 동작해야 한다.
-            # 스냅샷은 point-in-time 정본이라 resume 이후 스냅샷은 False를
-            # 실어 오므로 stale suspend가 부활할 위험이 없다.
+            if captured_at is not None and isinstance(snapshot.get("active_posts"), dict):
+                self._restore_active_posts(snapshot["active_posts"], captured_at)
+            self._restore_storage_progress(snapshot)
+            # LLM 일시 중지 중에 대시보드가 재시작돼도 재개 버튼이 동작해야 한다.
+            # 재개 이후에는 스냅샷에 False가 담기므로 이전 일시 중지 상태가 되살아나지 않는다.
             if "llm_suspended" in snapshot:
                 self.llm_suspended = bool(snapshot.get("llm_suspended"))
                 self.llm_suspend_message = str(snapshot.get("llm_suspend_message", "") or "")
@@ -391,7 +431,7 @@ class MonitorState:
                     self._post_log_lines[pid].append(line)
 
     def ingest_log(self, line: str, worker_id: int = -1) -> None:
-        """외부 프로세스(forwarder)가 보낸 로그 라인을 주입한다.
+        """외부 프로세스에서 보낸 로그 한 줄을 반영한다.
 
         발신 측 add_log가 이미 skip-tag 필터와 쓰로틀(진행 줄은 워커별 0.1초, 그 밖의
         줄은 전체 0.05초 간격)을 적용한 뒤에만 forwarder로 보내므로, 수신 측에서 다시 걸면
@@ -415,7 +455,7 @@ class MonitorState:
         self._store_log_line(line, worker_id)
 
         if worker_id >= 0:
-            self._thread_worker[threading.get_ident()] = worker_id
+            self._log_worker.worker_id = worker_id
 
         # SSE 최적화: verbose LLM 태그는 SSE에서 제외 (로그 파일/REST API로는 조회 가능)
         for tag in self._LOG_SSE_SKIP_TAGS:
@@ -441,7 +481,7 @@ class MonitorState:
             "ts": datetime.now().isoformat(),
         })
 
-        # 외부 대시보드 전달 — SSE와 동일한 skip-tag/쓰로틀을 상속한 위치
+        # 외부 대시보드에도 SSE와 같은 태그 제외 규칙과 전송 간격을 적용한다.
         if self._forwarder is not None:
             try:
                 self._forwarder.enqueue({"kind": "log", "line": line, "worker_id": worker_id})
@@ -490,10 +530,12 @@ class MonitorState:
                 "input_file": self.input_file,
                 "output_file": self.output_file,
                 "flow_log": list(self._flow_log),
-                # 🔥 병렬 모드 필드
+                # 병렬 처리 상태
                 "parallel_count": self.parallel_count,
                 "native_recovery": deepcopy(self.native_recovery),
-                "active_posts": {str(k): dict(v) for k, v in self.active_posts.items()},
+                "active_posts": {str(k): deepcopy(v) for k, v in self.active_posts.items()},
+                "active_snapshot_at": time.time(),
+                "storage_progress": dict(self.storage_progress) if self.storage_progress is not None else None,
                 "llm_suspended": self.llm_suspended,
                 "llm_suspend_message": self.llm_suspend_message,
                 "llm_suspend_error": self.llm_suspend_error,
@@ -558,7 +600,7 @@ class MonitorState:
 
     def get_logs(self, n: int = 200, worker_id: int = -1) -> List[str]:
         """최근 로그 n줄
-        
+
         Args:
             n: 반환할 최대 줄 수
             worker_id: -1=전체, 0+=해당 워커만
@@ -570,7 +612,7 @@ class MonitorState:
 
     def get_post_logs(self, post_id: int) -> List[str]:
         """특정 post_id의 인메모리 처리 로그를 반환합니다.
-        
+
         현재 실행 중이거나 최근 완료된 게시글의 로그를 반환합니다.
         """
         with self._lock:
@@ -684,6 +726,100 @@ class MonitorState:
         self._search_stats_workers = merged
         self._sum_search_stats()
 
+    def _restore_active_posts(self, active: Dict[str, Any], captured_at: float) -> None:
+        self._active_snapshot_at = captured_at
+        if not self.batch_running:
+            self.active_posts = {}
+            return
+
+        restored = {}
+        for entry in active.values():
+            if not isinstance(entry, dict):
+                continue
+            post_id, worker = entry.get("post_id"), entry.get("worker_id")
+            if type(post_id) is not int or type(worker) is not int or post_id in self._summary_post_ids:
+                continue
+            prior = self.active_posts.get(post_id)
+            if prior is not None and self._active_post_observed_at(prior) > captured_at:
+                restored[post_id] = prior
+            else:
+                restored[post_id] = deepcopy(entry)
+        for post_id, prior in self.active_posts.items():
+            if post_id not in restored and post_id not in self._summary_post_ids and (
+                self._active_post_observed_at(prior) > captured_at
+            ):
+                restored[post_id] = prior
+        self.active_posts = restored
+        self._active_post_by_worker.update({entry["worker_id"]: post_id for post_id, entry in restored.items()})
+
+    @staticmethod
+    def _active_post_observed_at(entry: Dict[str, Any]) -> float:
+        return max(_progress_epoch(entry.get(field)) or 0.0
+                   for field in ("post_started_at", "expert_updated_at", "activity_updated_at"))
+
+    def _accept_worker_activity(self, data: Dict[str, Any], at: float) -> bool:
+        if not self.batch_running or data.get("run_id") not in (None, self.run_id):
+            return False
+        post_id, worker = data.get("post_id"), data.get("worker_id")
+        activity, state = data.get("activity"), data.get("state")
+        if (type(post_id) is not int or type(worker) is not int or not isinstance(activity, str)
+                or activity not in _WORKER_ACTIVITIES or state not in ("start", "done")):
+            return False
+        entry = self.active_posts.get(post_id)
+        if (
+            entry is None or entry.get("worker_id") != worker or self._active_post_by_worker.get(worker) != post_id
+            or at < max(self._active_snapshot_at, _progress_epoch(entry.get("post_started_at")) or 0.0,
+                        _progress_epoch(entry.get("activity_updated_at")) or 0.0)
+        ):
+            return False
+        previous = entry.get("active_activity_since")
+        running = dict(previous) if isinstance(previous, dict) else {}
+        if state == "start":
+            running.pop(activity, None)
+            running[activity] = at
+        elif activity in running:
+            del running[activity]
+        else:
+            return False
+        current = next(reversed(running), None)
+        entry["activity"] = current
+        entry["activity_started_at"] = running.get(current)
+        entry["activity_updated_at"] = at
+        entry["active_activity_since"] = running
+        if self.run_id:
+            data.setdefault("run_id", self.run_id)
+        data["active_activity"] = current
+        data["activity_started_at"] = entry["activity_started_at"]
+        return True
+
+    def _restore_storage_progress(self, snapshot: Dict[str, Any]) -> None:
+        storage = snapshot.get("storage_progress")
+        if isinstance(storage, dict):
+            self._accept_storage_progress(storage, storage.get("updated_at"))
+
+    def _accept_storage_progress(self, data: Dict[str, Any], timestamp: Any) -> bool:
+        run_id = data.get("run_id")
+        at = _progress_epoch(timestamp)
+        if not self.run_id or run_id != self.run_id or at is None:
+            return False
+        counts = {key: data.get(key) for key in _STORAGE_FIELDS}
+        if (
+            any(type(value) is not int or value < 0 for value in counts.values())
+            or not (1 <= counts["next_save_idx"] <= self.total_posts + 1)
+            or counts["flushed_count"] + counts["pending_count"] > self.total_posts
+            or counts["failed_count"] > self.total_posts
+        ):
+            return False
+        previous = self.storage_progress
+        if previous is not None and (
+            at < previous["updated_at"] or counts["flushed_count"] < previous["flushed_count"]
+            or counts["failed_count"] < previous["failed_count"]
+            or counts["next_save_idx"] < previous["next_save_idx"]
+        ):
+            return False
+        self.storage_progress = {"run_id": run_id, **counts, "updated_at": at}
+        return True
+
     @staticmethod
     def _output_key(value):
         return os.path.normcase(os.path.abspath(value)) if isinstance(value, str) and value else ""
@@ -761,7 +897,7 @@ class MonitorState:
             if self.batch_failure.get("process_exited") is not False:
                 return False
             if data.get("process_exited") is False:
-                # Core drain observations do not prove OS exit and cannot regress.
+                # 대기 작업 처리 경과는 되돌리지 않는다. 이 값만으로 운영체제에서 프로세스가 종료됐다고 볼 수 없다.
                 order = {"NOT_STARTED": 0, "DRAINING": 1, "DRAINED": 2, "CLEANUP_ERROR": 2}
                 prior = self.batch_failure
                 if (order[data["shutdown_status"]] < order[prior.get("shutdown_status", "NOT_STARTED")]
@@ -785,7 +921,7 @@ class MonitorState:
         self.llm_suspended = False
         return True
 
-    def _handle_event(self, event_type: str, data: Dict[str, Any]) -> Optional[bool]:
+    def _handle_event(self, event_type: str, data: Dict[str, Any], timestamp: Optional[str] = None) -> Optional[bool]:
         """이벤트 타입에 따라 내부 상태 갱신 (병렬 모드 대응)"""
         with self._lock:
             if event_type == "batch_failed":
@@ -831,6 +967,8 @@ class MonitorState:
                 self.noise_done_count = 0
                 self._summary_post_ids = set()
                 self.active_posts = {}
+                self._active_snapshot_at = 0.0
+                self.storage_progress = None
                 self.token_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
                 self._reset_search_stats()
                 self._reset_llm_throughput()
@@ -857,12 +995,19 @@ class MonitorState:
 
             elif event_type == "post_start":
                 post_id = data.get("post_id")
+                started = _progress_event_epoch(data, timestamp)
+                if (self.batch_status in {"COMPLETED", "INCOMPLETE"} or post_id in self._summary_post_ids
+                        or started < self._active_snapshot_at):
+                    return False
+                existing = self.active_posts.get(post_id)
+                if existing is not None and started <= self._active_post_observed_at(existing):
+                    return False
                 self.current_index = data.get("index", 0)
                 self.current_post_id = post_id
                 self.current_post_title = data.get("title", "")
                 self.current_expert = ""
                 self.current_expert_status = ""
-                
+
                 # 병렬 모드: active_posts에 추가
                 if post_id is not None:
                     self.active_posts[post_id] = {
@@ -872,6 +1017,9 @@ class MonitorState:
                         "worker_id": data.get("worker_id", 0),
                         "expert": "",
                         "expert_status": "",
+                        "post_started_at": started,
+                        "activity": None,
+                        "activity_started_at": None,
                         "flow_log": [],
                     }
                     # 게시글별 로그 버퍼 초기화 및 워커 매핑
@@ -882,24 +1030,33 @@ class MonitorState:
                     if len(self._post_log_lines) > 200:
                         oldest = list(self._post_log_lines.keys())[0]
                         del self._post_log_lines[oldest]
-                
+
                 # 순차 모드 호환: flow_log 초기화
                 if self.parallel_count <= 1:
                     self._flow_log = []
+
+            elif event_type == "worker_activity":
+                return self._accept_worker_activity(data, _progress_event_epoch(data, timestamp))
+
+            elif event_type == "storage_progress":
+                if not self.batch_running:
+                    return False
+                return self._accept_storage_progress(data, _progress_event_epoch(data, timestamp))
 
             elif event_type == "expert_phase":
                 expert = data.get("expert", "")
                 status = data.get("status", "")
                 post_id = data.get("post_id")
-                
-                # 순차 모드 호환
-                self.current_expert = expert
-                self.current_expert_status = status
-                
+
                 # 병렬 모드: 해당 게시글의 전문가 상태 갱신
                 if post_id is not None and post_id in self.active_posts:
-                    self.active_posts[post_id]["expert"] = expert
-                    self.active_posts[post_id]["expert_status"] = status
+                    entry = self.active_posts[post_id]
+                    at = _progress_event_epoch(data, timestamp)
+                    if at < max(self._active_snapshot_at, _progress_epoch(entry.get("expert_updated_at")) or 0.0):
+                        return False
+                    entry["expert"] = expert
+                    entry["expert_status"] = status
+                    entry["expert_updated_at"] = at
                     if status == "running":
                         flow = self.active_posts[post_id]["flow_log"]
                         flow.append({
@@ -918,7 +1075,10 @@ class MonitorState:
                                 self.active_posts[post_id].get("flow_dropped", 0) + dropped
                             )
                             del flow[:dropped]
-                
+                # 순차 모드 호환
+                self.current_expert = expert
+                self.current_expert_status = status
+
                 # 순차 모드: flow_log에도 기록
                 # (병렬 모드에서는 프론트가 이 리스트를 쓰지 않는데도 런 내내
                 #  무한 누적되어 status 스냅샷/SSE 페이로드를 비대하게 만들므로
@@ -1005,6 +1165,7 @@ class MonitorState:
                 self.batch_status = "COMPLETED"
                 self.batch_running = False
                 self.active_posts = {}
+                self._active_snapshot_at = max(self._active_snapshot_at, _progress_event_epoch(data, timestamp))
                 self.llm_suspended = False
 
     # ─── LLM 처리 속도(TPS) ─────────────────────────────
@@ -1070,30 +1231,34 @@ class MonitorState:
         if session is None:
             session = {"phase": "idle", "tag": "", "tokens": 0, "elapsed_s": 0.0, "ttft_s": None,
                        "updated_at": now, "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
-                       "decode_seconds": 0.0, "last_call": None, "last_error": "", "_counted": 0}
+                       "decode_seconds": 0.0, "last_call": None, "last_error": "",
+                       "_active": {}, "_revision": 0}
             self.llm_sessions[worker_id] = session
-        if tag:
-            session["tag"] = tag
-        session["updated_at"] = now
+        tag = tag or session["tag"]
+        active = session["_active"]
+        call = active.get(tag, {"_counted": 0})
         if phase in {"queued", "start"}:
-            session.update(phase="queued" if phase == "queued" else "streaming",
-                           tokens=0, elapsed_s=0.0, ttft_s=None, _counted=0)
+            active[tag] = {"phase": "queued" if phase == "queued" else "streaming",
+                           "tag": tag, "tokens": 0, "elapsed_s": 0.0, "ttft_s": None,
+                           "updated_at": now, "_counted": 0}
         elif phase == "progress":
             tokens = _non_negative_int(data.get("tokens"))
-            if tokens > session["_counted"]:
-                self._add_llm_sample(now, 0, tokens - session["_counted"])
-                session["_counted"] = tokens
-            session.update(phase="streaming", tokens=tokens,
-                           elapsed_s=round(_non_negative_float(data.get("elapsed_s")), 3),
-                           ttft_s=_optional_float(data.get("ttft_s")))
+            if tokens > call["_counted"]:
+                self._add_llm_sample(now, 0, tokens - call["_counted"])
+                call["_counted"] = tokens
+            call.update(phase="streaming", tag=tag, tokens=tokens, updated_at=now,
+                        elapsed_s=round(_non_negative_float(data.get("elapsed_s")), 3),
+                        ttft_s=_optional_float(data.get("ttft_s")))
+            active[tag] = call
         elif phase == "end":
+            active.pop(tag, None)
             prompt = _non_negative_int(data.get("prompt_tokens"))
             completion = _non_negative_int(data.get("completion_tokens", data.get("tokens")))
             elapsed = _non_negative_float(data.get("elapsed_s"))
             ttft = _optional_float(data.get("ttft_s"))
             decode = elapsed - ttft if ttft is not None and elapsed > ttft else elapsed
             # 진행 이벤트로 이미 센 출력 토큰은 빼고 provider 사용량으로 맞춘다.
-            self._add_llm_sample(now, prompt, completion - session["_counted"])
+            self._add_llm_sample(now, prompt, completion - call["_counted"])
             session["calls"] += 1
             session["prompt_tokens"] += prompt
             session["completion_tokens"] += completion
@@ -1104,14 +1269,41 @@ class MonitorState:
                 "tps": round(completion / decode, 1) if decode > 0 and completion > 0 else None,
                 "usage_source": str(data.get("usage_source") or "")[:16],
             }
-            session.update(phase="idle", tokens=completion, elapsed_s=round(elapsed, 3), ttft_s=ttft, _counted=0)
+            session.update(phase="idle", tag=tag, tokens=completion, elapsed_s=round(elapsed, 3),
+                           ttft_s=ttft, updated_at=now, last_error="")
             self._llm_totals["calls"] += 1
             self._llm_totals["prompt_tokens"] += prompt
             self._llm_totals["completion_tokens"] += completion
         else:
-            session.update(phase="idle", _counted=0, last_error=str(data.get("error") or "error")[:80])
+            active.pop(tag, None)
+            session.update(phase="idle", tag=tag, updated_at=now,
+                           last_error=str(data.get("error") or "error")[:80])
             self._llm_totals["errors"] += 1
+        if phase in {"queued", "start", "progress"}:
+            session["last_error"] = ""
+        session["_revision"] += 1
+        data["worker_session"] = self._public_llm_session(session, time.time())
         return None
+
+    @staticmethod
+    def _public_llm_session(session: Dict[str, Any], now: float) -> Dict[str, Any]:
+        # 한 카드에는 진행 중인 호출을 우선 표시하고, 마지막 완료 호출은 별도로 유지한다.
+        active = max(
+            session["_active"].values(),
+            key=lambda call: (
+                now - call["updated_at"] <= _LLM_SESSION_STALE_S,
+                call["phase"] == "streaming",
+                call["updated_at"],
+            ),
+            default={},
+        )
+        displayed = {**session, **active}
+        public = {key: value for key, value in displayed.items()
+                  if not key.startswith("_") and key != "updated_at"}
+        public["last_call"] = dict(session["last_call"]) if session["last_call"] else None
+        public["age_s"] = round(max(0.0, now - displayed["updated_at"]), 1)
+        public["revision"] = session["_revision"]
+        return public
 
     def _llm_throughput_snapshot(self) -> Dict[str, Any]:
         """최근 구간의 전체 처리 속도와 워커별 LLM 세션 상태를 만든다(락 안에서 호출)."""
@@ -1133,15 +1325,11 @@ class MonitorState:
         sessions: Dict[str, Any] = {}
         streaming = queued = 0
         for worker_id, session in sorted(self.llm_sessions.items()):
-            age = max(0.0, now - session["updated_at"])
-            fresh = age <= _LLM_SESSION_STALE_S
-            streaming += int(fresh and session["phase"] == "streaming")
-            queued += int(fresh and session["phase"] == "queued")
-            public = {key: value for key, value in session.items()
-                      if not key.startswith("_") and key != "updated_at"}
-            public["last_call"] = dict(session["last_call"]) if session["last_call"] else None
-            public["age_s"] = round(age, 1)
-            sessions[str(worker_id)] = public
+            for call in session["_active"].values():
+                fresh = now - call["updated_at"] <= _LLM_SESSION_STALE_S
+                streaming += int(fresh and call["phase"] == "streaming")
+                queued += int(fresh and call["phase"] == "queued")
+            sessions[str(worker_id)] = self._public_llm_session(session, now)
         return {
             "source": source, "window_s": _LLM_TPS_WINDOW_S,
             "output_tps": output_tps, "processed_tps": processed_tps,

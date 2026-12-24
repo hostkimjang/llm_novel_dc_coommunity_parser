@@ -105,7 +105,7 @@ class DashboardStaticUiContractTest(unittest.TestCase):
         version = "20260922-reason-log-v1"
         for name in ("theme.js", "presentation.js", "utilities.css", "dashboard.css"):
             with self.subTest(name=name):
-                asset_version = "20261116-worker-log-grid-v1" if name in {"presentation.js", "dashboard.css"} else version
+                asset_version = "20261126-worker-flow-v1" if name in {"presentation.js", "dashboard.css"} else version
                 self.assertIn(f"/static/{name}?v={asset_version}", html)
 
     def test_modal_json_copy_sanitizes_internal_warning_and_has_fallback(self):
@@ -406,6 +406,120 @@ class MonitorIngestTest(unittest.TestCase):
         state.add_log("[llm-debug] verbose", worker_id=0)
         self.assertEqual(len(captured), before)
 
+    def test_worker_activity_keeps_latest_matching_post_and_clears_on_completion(self):
+        state = MonitorState()
+        forwarded = []
+        state.attach_forwarder(SimpleNamespace(enqueue=forwarded.append))
+        state.ingest_event("batch_start", {"run_id": "run1", "total": 2, "parallel_count": 2})
+        state.ingest_event("post_start", {"post_id": 11, "worker_id": 1, "at_epoch": 100})
+
+        def activity(at, stage, phase, **changes):
+            return state.ingest_event("worker_activity", {
+                "post_id": 11, "worker_id": 1, "activity": stage, "state": phase, "at_epoch": at, **changes,
+            })
+
+        state.emit("worker_activity", {
+            "post_id": 11, "worker_id": 1, "activity": "result_prepare", "state": "start", "at_epoch": 100,
+        })
+        self.assertEqual(forwarded[-1]["data"]["active_activity"], "result_prepare")
+        self.assertEqual(forwarded[-1]["data"]["activity_started_at"], 100)
+        self.assertEqual(forwarded[-1]["data"]["run_id"], "run1")
+        self.assertTrue(activity(100, "search", "start"))
+        self.assertFalse(activity(101, "image_fetch", "done"))
+        self.assertFalse(activity(99, "search", "done"))
+        self.assertFalse(activity(105, "search", "done", worker_id=0))
+        self.assertFalse(activity(105, "search", "done", run_id="old"))
+        active = state.get_status()["active_posts"]["11"]
+        self.assertEqual((active["activity"], active["activity_started_at"]), ("search", 100))
+
+        self.assertTrue(activity(106, "search", "done"))
+        active = state.get_status()["active_posts"]["11"]
+        self.assertEqual((active["activity"], active["activity_started_at"]), ("result_prepare", 100))
+        self.assertTrue(activity(107, "result_prepare", "done"))
+        self.assertIsNone(state.get_status()["active_posts"]["11"]["activity"])
+        state.ingest_event("post_complete", {"post_id": 11, "worker_id": 1})
+        self.assertFalse(activity(108, "search", "start"))
+        self.assertEqual(state.get_status()["active_posts"], {})
+
+    def test_worker_and_storage_snapshot_restore_without_stale_overwrites(self):
+        sender = MonitorState()
+        sender.ingest_event("batch_start", {"run_id": "run1", "total": 3, "parallel_count": 2})
+        sender.ingest_event("post_start", {"post_id": 11, "worker_id": 1, "at_epoch": 100})
+        sender.ingest_event("worker_activity", {
+            "post_id": 11, "worker_id": 1, "activity": "image_analysis", "state": "start", "at_epoch": 101,
+        })
+        counters = {"run_id": "run1", "flushed_count": 0, "pending_count": 1, "failed_count": 0, "next_save_idx": 1}
+        self.assertTrue(sender.ingest_event("storage_progress", {**counters, "at_epoch": 102}))
+
+        dashboard = MonitorState()
+        forwarder = DashboardForwarder("http://127.0.0.1:8080", monitor=sender)
+        snapshot = forwarder._make_snapshot_item()["data"]
+        dashboard.load_status_snapshot(snapshot)
+        current = dashboard.get_status()
+        self.assertEqual(current["active_posts"]["11"]["activity"], "image_analysis")
+        self.assertEqual(current["storage_progress"]["pending_count"], 1)
+
+        captured = snapshot["active_snapshot_at"]
+        worker = {"post_id": 11, "worker_id": 1, "activity": "search", "state": "start"}
+        self.assertFalse(dashboard.ingest_event("worker_activity", {**worker, "at_epoch": captured - 1}))
+        self.assertTrue(dashboard.ingest_event("worker_activity", {**worker, "at_epoch": captured + 1}))
+        self.assertTrue(dashboard.ingest_event("storage_progress", {
+            **counters, "flushed_count": 1, "pending_count": 0, "next_save_idx": 2, "at_epoch": captured + 1,
+        }))
+        dashboard.load_status_snapshot(snapshot)
+        current = dashboard.get_status()
+        self.assertEqual(current["active_posts"]["11"]["activity"], "search")
+        self.assertEqual(current["storage_progress"]["flushed_count"], 1)
+        self.assertFalse(dashboard.ingest_event("storage_progress", {**counters, "at_epoch": captured + 2}))
+
+        dashboard.ingest_event("batch_start", {"run_id": "run2", "total": 3})
+        self.assertFalse(dashboard.ingest_event("storage_progress", {**counters, "at_epoch": captured + 3}))
+        self.assertIsNone(dashboard.get_status()["storage_progress"])
+        self.assertEqual(dashboard.get_status()["active_posts"], {})
+
+    def test_stale_running_snapshot_cannot_restore_completed_batch(self):
+        state = MonitorState()
+        state.ingest_event("batch_start", {"run_id": "run1", "total": 1})
+        state.ingest_event("post_start", {"post_id": 11})
+        running_snapshot = state.get_status()
+        running_snapshot["active_snapshot_at"] -= 1.0
+        state.ingest_event("batch_complete")
+        self.assertFalse(state.load_status_snapshot(running_snapshot))
+        current = state.get_status()
+        self.assertFalse(current["batch_running"])
+        self.assertEqual(current["active_posts"], {})
+
+    def test_failed_snapshot_restores_last_measured_storage_progress(self):
+        state = MonitorState()
+        run_id = "run1"
+        output = str(Path.cwd() / "worker-progress-test.json")
+        state.ingest_event("batch_start", {"run_id": run_id, "total": 2, "output_file": output})
+        self.assertTrue(state.ingest_event("storage_progress", {
+            "run_id": run_id, "flushed_count": 1, "pending_count": 0, "failed_count": 0, "next_save_idx": 2,
+        }))
+        self.assertTrue(state.ingest_event("batch_failed", {
+            "schema_version": "expert_batch_failure_v1", "run_id": run_id,
+            "publication_scope_id": None, "output_file": output, "parallel_count": 1,
+            "failure_origin": "CORE_EXCEPTION", "reason_code": "CORE_EXCEPTION",
+            "shutdown_status": "DRAINED", "process_exited": False, "exit_code": None,
+            "started_at_epoch": 100, "ended_at_epoch": 200, "message": "fixture",
+            "manifest_counts": {
+                "input_post_count": 2, "completed_count": 1, "flushed_count": 1, "pending_count": 0,
+                "failed_count": 1,
+            },
+        }))
+        snapshot = DashboardForwarder("http://127.0.0.1:8080", monitor=state)._make_snapshot_item()["data"]
+        receiver = MonitorState()
+        self.assertTrue(receiver.load_status_snapshot(snapshot))
+        self.assertEqual(receiver.get_status()["storage_progress"], snapshot["storage_progress"])
+        self.assertEqual(receiver.get_status()["active_posts"], {})
+
+    def test_legacy_snapshot_does_not_infer_storage_from_completed_posts(self):
+        state = MonitorState()
+        state.load_status_snapshot({"batch_status": "RUNNING", "total_posts": 20, "done_count": 7})
+        self.assertEqual(state.get_status()["done_count"], 7)
+        self.assertIsNone(state.get_status()["storage_progress"])
+
     def test_ingest_event_does_not_reforward(self):
         state = MonitorState()
         captured = []
@@ -452,8 +566,8 @@ class MonitorIngestTest(unittest.TestCase):
         state.emit("post_start", {"post_id": 1, "worker_id": 0})
         state.add_log("처리 중 라인", worker_id=0)
         state.emit("post_complete", {"post_id": 1, "worker_id": 0})
-        state.add_log("✅ Post 1 완료 요약 라인", worker_id=0)
-        self.assertIn("✅ Post 1 완료 요약 라인", state.get_post_logs(1))
+        state.add_log("[OK] Post 1 완료 요약 라인", worker_id=0)
+        self.assertIn("[OK] Post 1 완료 요약 라인", state.get_post_logs(1))
         # 같은 워커의 다음 포스트가 시작되면 라우팅이 넘어간다
         state.emit("post_start", {"post_id": 2, "worker_id": 0})
         state.add_log("다음 포스트 라인", worker_id=0)
@@ -718,6 +832,40 @@ class DetectExternalDashboardTest(unittest.TestCase):
                     "http://127.0.0.1:9999",
                 )
                 self.assertTrue(mock_get.call_args[0][0].startswith("http://127.0.0.1:9999/"))
+
+
+class ExtractPostLogHeaderTest(unittest.TestCase):
+    def test_extracts_post_log_for_prefixed_midline_and_legacy_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "expert_run_20261224_120000_W1.log"
+            log_path.write_text(
+                "\n".join([
+                    "============",
+                    "[13:52:28.100|W1] Post ID: 1001",
+                    "[13:52:28.200|W1] 본문 로그",
+                    "[13:52:29.000|W1] [OK] Post 1001 완료 (0.9s, 1 iterations)",
+                    "============",
+                    "이전 줄 끝 Post ID: 1002",
+                    "[13:52:30.000|W1] 두 번째 본문",
+                    "[13:52:31.000|W1] [OK] Post 1002 완료 (1.0s, 1 iterations)",
+                    "============",
+                    "[13:52:32.000|W1] \U0001f4cc Post ID: 1003",
+                    "[13:52:33.000|W1] \u2705 Post 1003 완료 (1.0s, 1 iterations)",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(server_module, "_LOG_DIR", Path(tmp)):
+                lines_1001 = server_module._extract_post_log_from_file(log_path, 1001)
+                lines_1002 = server_module._extract_post_log_from_file(log_path, 1002)
+                lines_1003 = server_module._extract_post_log_from_file(log_path, 1003)
+            self.assertIsNotNone(lines_1001)
+            self.assertIsNotNone(lines_1002)
+            self.assertIsNotNone(lines_1003)
+            self.assertTrue(any("Post ID: 1001" in line for line in lines_1001))
+            self.assertFalse(any("Post ID: 1002" in line for line in lines_1001))
+            self.assertTrue(any("Post ID: 1002" in line for line in lines_1002))
+            self.assertFalse(any("Post ID: 1003" in line for line in lines_1002))
+            self.assertTrue(any("Post ID: 1003" in line for line in lines_1003))
 
 
 if __name__ == "__main__":
