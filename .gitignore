@@ -24,6 +24,7 @@ docker/warp/state/
 scratch/
 
 # IDE
+/.codex/
 .vscode/
 .idea/
 
@@ -80,6 +81,7 @@ tests/inputs/test01.jsonl
 !/tests/test_goal_action_queue.py
 !/tests/test_semantic_coverage_audit.py
 !/tests/test_title_lead_search_inferred_guard.py
+!/tests/test_reviewed_work_details.py
 !/tests/test_title_integrity.py
 !/tests/test_known_title_abbreviation_support.py
 !/tests/test_arbiter_curated_alias_guard.py
@@ -105,6 +107,9 @@ tests/inputs/test01.jsonl
 !/tests/test_completed_source_candidate_audit.py
 !/tests/test_regression_safe_work_bridge_contract.py
 !/tests/test_audit_expert_run_health.py
+!/tests/test_wave48_uev_b2_series_badge_and_dashboard.py
+!/tests/test_wave49_strong_cue_and_novelpia_ep1.py
+!/tests/test_wave50_gate2_and_ep1_margin.py
 !/tests/test_publication_contract_convergence_audit.py
 !/tests/test_regression_safe_grounding_bootstrap.py
 !/tests/test_triage_collateral_regressions.py
@@ -116,7 +121,17 @@ tests/inputs/test01.jsonl
 !/tests/test_audit_search_non_ok_split.py
 !/tests/test_projection_followup_queue.py
 !/tests/test_mcp_bridge_direct_search.py
+!/tests/test_mcp_bridge_readiness.py
+!/tests/test_mcp_bridge_optional_engines.py
+!/tests/test_bridge_solver_graft.py
+!/tests/test_solver_gate.py
+!/tests/solverkit/
+!/tests/test_openserp_adapter.py
+!/tests/test_searxng_naver_parser.py
 !/tests/test_search_recovery_contract.py
+!/tests/test_search_core.py
+!/tests/test_search_tracking_query.py
+!/tests/test_search_core_diagnostics.py
 !/tests/test_audit_search_shards.py
 !/tests/test_llm_client_stream_timeout.py
 !/tests/test_synthesizer_hardcap_quarantine.py
@@ -283,6 +298,7 @@ tests/inputs/test01.jsonl
 !/tools/run_agbrowse_llm_judge.py
 !/tools/build_judge_seed_registry.py
 !/tools/audit_expert_run_health.py
+!/tools/audit_sidecar_v2.py
 !/tools/audit_publication_contract_convergence.py
 !/tools/run_search_query_expansion_probe.py
 !/tools/build_collateral_triage_review_batch.py
@@ -310,6 +326,7 @@ tests/inputs/test01.jsonl
 !/tools/run_candidate_set_nil_shadow_harness.py
 !/tools/run_candidate_generation_completeness_harness.py
 !/tools/search_fail_close_probe.py
+!/tools/search_core.py
 !/tools/run_publication_exact_once_harness.py
 !/tools/run_candidate_set_calibration_shadow_harness.py
 !/tools/run_calibration_dataset_readiness.py
@@ -787,10 +804,17 @@ tests/inputs/test01.jsonl
 !/tests/test_candidate_alias_search_guard.py
 !/tests/test_comment_answer_original_recall.py
 !/tests/test_comment_answer_source_binding.py
+!/tests/test_confidence_labels.py
 !/tests/test_decoder_known_abbreviation_guard.py
 !/tests/test_decoder_resolved_mapping.py
 !/tests/test_decoder_slang_dictionary_guard.py
+!/tests/test_decoder_fetched_page_prompt.py
+!/tests/test_decoder_character_work_link_branch_order.py
+!/tests/test_official_detail_edition_display_binding.py
+!/tests/test_mg_healer_saved_expert_replay.py
+!/tests/test_orchestrator_adaptive_fetch_entry.py
 !/tests/test_deliberation_curated_alias_guard.py
+!/tests/test_debate_evidence_provenance.py
 !/tests/test_empty_neighbor_metadata.py
 !/tests/test_monitor_event_bus.py
 !/tests/test_munpia_author_byline_repair.py
@@ -833,6 +857,8 @@ tests/inputs/test01.jsonl
 !/tests/test_llm_retry_observer.py
 !/tools/build_community_knowledge_snapshot.py
 !/tools/build_research_evaluation_snapshot.py
+!/tools/read_identity_grade_accuracy.py
+!/tests/test_identity_grade_accuracy.py
 
 # README 정리 전 작업 기록은 로컬에만 보존
 /docs/devs/archive/20261015/
