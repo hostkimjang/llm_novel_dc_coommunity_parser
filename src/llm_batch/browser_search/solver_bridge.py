@@ -16,15 +16,15 @@ Google/Naver 차단 화면 처리에 연결하는 브리지다. 마스터 스위
   - `BROWSER_SEARCH_SOLVER_ENGINES`(기본 `google,naver`): 엔진별 개입 범위.
   - `BROWSER_SEARCH_SOLVER_CAPTCHA_SELECTOR`(기본 빈 값=키트 기본 셀렉터): 챌린지 위젯 조회.
 
-예산: 이 서비스에는 요청 단위 데드라인 계약이 없어 키트 예산만 적용된다 — mcp-bridge의
-headless 검색 호출 시간초과(45초)보다 충분히 낮게 유지한다. 무한 재시도 방지는 키트가
-이미 보장한다(예산 페이서·max_rounds·헬스체크 게이트·행동기 화이트리스트).
+브리지가 남은 검색 시간을 전달하면 키트 예산과 함께 적용한다.
+직접 호출에서 기한을 생략하면 키트 예산만 사용한다.
 """
 from __future__ import annotations
 
 import logging
 import os
 import re
+import time
 import uuid
 from typing import Any, Callable, Dict, Optional
 
@@ -93,7 +93,7 @@ def health_snapshot() -> Dict[str, Any]:
 
 
 def try_solve_blocked_page(page: Any, *, engine: str, route: str = "", query: str = "",
-                           purpose: str = "",
+                           purpose: str = "", deadline: float | None = None,
                            count_results: Optional[Callable[[], int]] = None,
                            model_provider: Any = None,
                            health_probe: Optional[Callable[..., tuple]] = None) -> Dict[str, Any]:
@@ -110,6 +110,9 @@ def try_solve_blocked_page(page: Any, *, engine: str, route: str = "", query: st
     try:
         settings = SolverSettings.from_env()
         if not settings.enabled or not engine_allowed(engine):
+            return summary
+        # 키트가 응답 처리에 남기는 3초조차 없으면 페이지나 모델에 접근하지 않는다.
+        if settings.budget_s <= 0 or (deadline is not None and deadline - time.monotonic() <= 3.0):
             return summary
         missing = missing_surface(page)
         if missing:
@@ -131,7 +134,7 @@ def try_solve_blocked_page(page: Any, *, engine: str, route: str = "", query: st
             ledger=ledger,
             aid=aid,
             health_probe=health_probe,
-            deadline=None,  # 요청 단위 데드라인 계약 없음 — 키트 예산(SOLVERKIT_SOLVER_BUDGET_S)만 적용
+            deadline=deadline,
         )
         normalization = apply_normalization({"engine": engine,
                                              "block_type": outcome.category,
@@ -144,9 +147,8 @@ def try_solve_blocked_page(page: Any, *, engine: str, route: str = "", query: st
                        block_path=normalization["block_path"],
                        solver=outcome.solver,
                        gate=outcome.gate)
-        LOG.info("solver attempt route=%s engine=%s aid=%s cleared=%s category=%s gate=%s query=%s",
-                 route, engine, aid, summary["cleared"], summary["category"], summary["gate"],
-                 (query or "")[:80])
+        LOG.info("solver attempt route=%s engine=%s aid=%s cleared=%s category=%s gate=%s",
+                 route, engine, aid, summary["cleared"], summary["category"], summary["gate"])
     except Exception as exc:  # noqa: BLE001 — 솔버 실패가 검색 응답을 깨뜨리지 않는다
         summary.update(attempted=True, error="%s: %s" % (type(exc).__name__, exc))
         LOG.warning("solver failed route=%s engine=%s: %s", route, engine, exc, exc_info=True)

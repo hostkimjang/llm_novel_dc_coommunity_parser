@@ -16,7 +16,7 @@ import re
 import threading
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 # ---------------------------------------------------------------------------
 # 설정 상수
@@ -196,7 +196,7 @@ def _bm25_retrieve(
 
     N = len(chunks)
 
-    # IDF
+    # 역문서 빈도(IDF)
     idf: Dict[str, float] = {}
     for token in set(query_tokens):
         df = sum(1 for dt in doc_tokens_list if token in dt)

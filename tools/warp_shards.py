@@ -14,6 +14,23 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+_SEARCH_CORE_COMPOSE = Path("docker") / "search-core" / "compose.yml"
+_SEARCH_CORE_PIN_RE = re.compile(r"^[ \t]*image:[ \t]*(searxng/searxng\S*@sha256:[0-9a-f]{64})[ \t]*$", re.M)
+
+
+def _search_core_image() -> str:
+    """검색 코어 compose에 고정한 SearXNG 이미지(태그@digest)를 shard에도 쓴다.
+
+    shard가 latest 태그를 쓰면 로컬에 남은 예전 이미지로 뜨거나 검증하지 않은 새 버전으로 바뀐다.
+    tools/search_core.py upgrade가 비교·승격한 버전 하나를 운영 코어와 shard가 함께 쓴다.
+    """
+    path = _repo_root() / _SEARCH_CORE_COMPOSE
+    match = _SEARCH_CORE_PIN_RE.search(path.read_text(encoding="utf-8"))
+    if not match:
+        raise ValueError(f"{path}에서 searxng/searxng 태그@digest 고정값을 찾지 못했습니다.")
+    return match.group(1)
+
+
 def _compose_path() -> Path:
     return _repo_root() / "docker-compose.warp-shards.generated.yml"
 
@@ -183,7 +200,23 @@ def _validate_port_ranges(count: int, mcp_base_port: int, search_ui_base_port: i
         raise ValueError(f"mcp/search-ui port ranges overlap: {mcp_start}-{mcp_end} vs {ui_start}-{ui_end}")
 
 
-def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str:
+def _render_service_block(index: int, mcp_port: int, search_ui_port: int, searxng_image: str | None = None) -> str:
+    """shard 하나(warp·searchxng·crawl4ai·browser-search·mcp-bridge)의 compose 블록을 만든다.
+
+    - searchxng는 운영 검색 코어(docker/search-core)와 같은 이미지·설정·naver 엔진 패치를 쓴다.
+    - mcp-bridge는 이미지에 빌드 시점에 복사된 코드 대신 저장소의 src/llm_batch를 읽기 전용으로 올려
+      현재 코드로 실행한다.
+    - browser-search도 현재 모듈을 읽고 두 서비스가 src/solverkit을 공유한다.
+      게이트 상태와 시도 기록은 out/solver 아래 서비스별 디렉터리로 분리한다.
+    - mcp-bridge는 WARP network namespace 밖에 있다. bridge가 직접 네이버·Bing HTML을 받는 폴백은
+      호스트 IP로 나가므로 기본값을 끈다(MCP_DIRECT_SEARCH_FALLBACK=0).
+    - MCP_SEARCH_OPTIONAL_ENGINES에 넣은 엔진(예: google cse)은 보조 엔진이다. 그 엔진의 정지·오류는
+      검색 실패로 치지 않는다. 기본값은 빈 값이다.
+    - 보조 엔진은 shard별 예산(토큰 버킷)과 실패 뒤 쿨다운으로 아껴 쓴다(MCP_SEARCH_OPTIONAL_BUCKET 등).
+    - browser-search는 init으로 브라우저 자식 프로세스를 거두고, 차단·0건·오류 판정 근거(JSON·HTML·화면)를
+      저장소 out/browser_search_evidence/<서비스 이름>에 남긴다. 컨테이너를 다시 만들어도 근거가 남는다.
+    """
+    searxng_image = searxng_image or _search_core_image()
     warp_name = f"warp-{index}"
     search_name = f"searchxng-{index}"
     crawl_name = f"crawl4ai-{index}"
@@ -214,16 +247,18 @@ def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str
       - ./docker/warp/state/{warp_name}/etc:/etc/warp
 
   {search_name}:
-    image: searxng/searxng:latest
+    image: {searxng_image}
     restart: unless-stopped
     network_mode: "service:{warp_name}"
     depends_on:
       - {warp_name}
     volumes:
-      - ./docker/searchxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./docker/search-core/searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./docker/search-core/searxng/engines/naver.py:/usr/local/searxng/searx/engines/naver.py:ro
     environment:
       - SEARXNG_BASE_URL={searchxng_base_url}
       - SEARXNG_SECRET=${{SEARXNG_SECRET:-change-me-please-change}}
+      - PYTHONPYCACHEPREFIX=/tmp/searxng-pycache
 
   {crawl_name}:
     image: unclecode/crawl4ai:latest
@@ -241,11 +276,18 @@ def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str
       context: .
       dockerfile: docker/browser-search/Dockerfile
     restart: unless-stopped
+    init: true
     network_mode: "service:{warp_name}"
     shm_size: "2g"
     depends_on:
       - {warp_name}
+    volumes:
+      - ./out/browser_search_evidence/{browser_name}:/var/lib/browser-search-evidence
+      - ./src/llm_batch/browser_search:/app/src/llm_batch/browser_search:ro
+      - ./src/solverkit:/app/src/solverkit:ro
+      - ./out/solver/{browser_name}:/app/out/solver
     environment:
+      - PYTHONDONTWRITEBYTECODE=1
       - BROWSER_SEARCH_PROVIDER_ORDER=${{BROWSER_SEARCH_PROVIDER_ORDER:-cloak,naver}}
       - BROWSER_SEARCH_HEADLESS=${{BROWSER_SEARCH_HEADLESS:-1}}
       - BROWSER_SEARCH_HUMANIZE=${{BROWSER_SEARCH_HUMANIZE:-1}}
@@ -255,6 +297,17 @@ def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str
       - BROWSER_SEARCH_GOOGLE_JITTER_SEC=${{BROWSER_SEARCH_GOOGLE_JITTER_SEC:-15}}
       - BROWSER_SEARCH_BLOCK_COOLDOWN_SEC=${{BROWSER_SEARCH_BLOCK_COOLDOWN_SEC:-7200}}
       - CLOAKBROWSER_AUTO_UPDATE=${{CLOAKBROWSER_AUTO_UPDATE:-false}}
+      - BROWSER_SEARCH_EVIDENCE_DIR=/var/lib/browser-search-evidence
+      - BROWSER_SEARCH_SOLVER_ENGINES=${{BROWSER_SEARCH_SOLVER_ENGINES:-google,naver}}
+      - BROWSER_SEARCH_SOLVER_CAPTCHA_SELECTOR=${{BROWSER_SEARCH_SOLVER_CAPTCHA_SELECTOR:-}}
+      - SOLVERKIT_SOLVER_ENABLED=${{SOLVERKIT_SOLVER_ENABLED:-0}}
+      - SOLVERKIT_LLM_BASE_URL=${{SOLVERKIT_LLM_BASE_URL:-}}
+      - SOLVERKIT_LLM_MODEL=${{SOLVERKIT_LLM_MODEL:-}}
+      - SOLVERKIT_LLM_API_KEY=${{SOLVERKIT_LLM_API_KEY:-}}
+      - SOLVERKIT_VISION=${{SOLVERKIT_VISION:-1}}
+      - SOLVERKIT_SOLVER_BUDGET_S=${{SOLVERKIT_SOLVER_BUDGET_S:-20}}
+      - SOLVERKIT_ACTIONS=${{SOLVERKIT_ACTIONS:-}}
+      - SOLVERKIT_LEDGER_DIR=${{SOLVERKIT_LEDGER_DIR:-}}
 
   {mcp_name}:
     build:
@@ -268,7 +321,12 @@ def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str
       - {search_name}
       - {crawl_name}
       - {browser_name}
+    volumes:
+      - ./src/llm_batch:/app/src/llm_batch:ro
+      - ./src/solverkit:/app/src/solverkit:ro
+      - ./out/solver/{mcp_name}:/app/out/solver
     environment:
+      - PYTHONDONTWRITEBYTECODE=1
       - SEARCHXNG_URL=http://{warp_name}:8080
       - SEARCHXNG_URLS=http://{warp_name}:8080
       - CRAWL4AI_URL=http://{warp_name}:11235
@@ -283,21 +341,48 @@ def _render_service_block(index: int, mcp_port: int, search_ui_port: int) -> str
       - LLM_ENDPOINT=${{LLM_ENDPOINT:-http://host.docker.internal:11434}}
       - MCP_SEARCH_ENGINES=${{MCP_SEARCH_ENGINES:-google,bing,webcrawler,naver}}
       - MCP_SEARCH_FALLBACK_ENGINES=${{MCP_SEARCH_FALLBACK_ENGINES:-webcrawler,google,bing,naver}}
+      - MCP_OPENSERP_GOOGLE_URL=${{MCP_OPENSERP_GOOGLE_URL:-}}
+      - MCP_OPENSERP_GOOGLE_TIMEOUT_SEC=${{MCP_OPENSERP_GOOGLE_TIMEOUT_SEC:-5}}
       - MCP_SEARCH_LANGUAGE=${{MCP_SEARCH_LANGUAGE:-ko-KR}}
       - MCP_SEARCH_MAX_RETRIES=${{MCP_SEARCH_MAX_RETRIES:-1}}
       - MCP_SEARCH_MAX_PAGES=${{MCP_SEARCH_MAX_PAGES:-2}}
       - MCP_SEARCH_RETRY_BACKOFF_MS=${{MCP_SEARCH_RETRY_BACKOFF_MS:-400}}
       - MCP_SEARCH_RETRY_ON_EMPTY=${{MCP_SEARCH_RETRY_ON_EMPTY:-1}}
       - MCP_SEARCH_SOFT_FAIL=${{MCP_SEARCH_SOFT_FAIL:-1}}
+      - MCP_SEARCH_TIMEOUT_SEC=${{MCP_SEARCH_TIMEOUT_SEC:-20}}
+      - MCP_DIRECT_SEARCH_FALLBACK=${{MCP_DIRECT_SEARCH_FALLBACK:-0}}
+      - MCP_SEARCH_OPTIONAL_ENGINES=${{MCP_SEARCH_OPTIONAL_ENGINES:-}}
+      - MCP_SEARCH_OPTIONAL_BUCKET=${{MCP_SEARCH_OPTIONAL_BUCKET:-8}}
+      - MCP_SEARCH_OPTIONAL_REFILL_SEC=${{MCP_SEARCH_OPTIONAL_REFILL_SEC:-240}}
+      - MCP_SEARCH_CSE_PRIORITY_RESERVE=${{MCP_SEARCH_CSE_PRIORITY_RESERVE:-0}}
+      - MCP_SEARCH_CSE_MIN_INTERVAL_SEC=${{MCP_SEARCH_CSE_MIN_INTERVAL_SEC:-0}}
+      - MCP_SEARCH_OPTIONAL_COOLDOWN_SEC=${{MCP_SEARCH_OPTIONAL_COOLDOWN_SEC:-900}}
+      - MCP_SEARCH_OPTIONAL_COOLDOWN_MAX_SEC=${{MCP_SEARCH_OPTIONAL_COOLDOWN_MAX_SEC:-7200}}
+      - SOLVERKIT_SOLVER_ENABLED=${{SOLVERKIT_SOLVER_ENABLED:-0}}
+      - SOLVERKIT_LLM_BASE_URL=${{SOLVERKIT_LLM_BASE_URL:-}}
+      - SOLVERKIT_LLM_MODEL=${{SOLVERKIT_LLM_MODEL:-}}
+      - SOLVERKIT_LLM_API_KEY=${{SOLVERKIT_LLM_API_KEY:-}}
+      - SOLVERKIT_VISION=${{SOLVERKIT_VISION:-1}}
+      - SOLVERKIT_SOLVER_BUDGET_S=${{SOLVERKIT_SOLVER_BUDGET_S:-20}}
+      - SOLVERKIT_ACTIONS=${{SOLVERKIT_ACTIONS:-}}
+      - MCP_SOLVER_GATE_STATE=${{MCP_SOLVER_GATE_STATE:-}}
+      - MCP_SOLVER_GATE_FLUSH_SEC=${{MCP_SOLVER_GATE_FLUSH_SEC:-5}}
+      - MCP_SOLVER_LEDGER_DIR=${{MCP_SOLVER_LEDGER_DIR:-}}
+      - MCP_SOLVER_BLOCK_SIGNALS=${{MCP_SOLVER_BLOCK_SIGNALS:-}}
+      - MCP_SOLVER_COOLDOWN_SEC=${{MCP_SOLVER_COOLDOWN_SEC:-900}}
+      - MCP_SOLVER_COOLDOWN_MAX_SEC=${{MCP_SOLVER_COOLDOWN_MAX_SEC:-7200}}
+      - MCP_SOLVER_STRIKE_THRESHOLD=${{MCP_SOLVER_STRIKE_THRESHOLD:-2}}
+      - MCP_SOLVER_CIRCUIT_FAILS=${{MCP_SOLVER_CIRCUIT_FAILS:-3}}
 """
 
 
 def render_compose(count: int, mcp_base_port: int, search_ui_base_port: int) -> str:
     _validate_port_ranges(count, mcp_base_port, search_ui_base_port)
+    searxng_image = _search_core_image()
     services = ["services:"]
     for idx in range(1, count + 1):
         search_ui_port = search_ui_base_port + idx - 1 if search_ui_base_port > 0 else 0
-        services.append(_render_service_block(idx, mcp_base_port + idx - 1, search_ui_port).rstrip())
+        services.append(_render_service_block(idx, mcp_base_port + idx - 1, search_ui_port, searxng_image).rstrip())
     return "\n".join(services) + "\n"
 
 

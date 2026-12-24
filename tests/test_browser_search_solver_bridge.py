@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from fastapi.testclient import TestClient
+
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
@@ -17,7 +19,7 @@ from solverkit.classify import OpenAICompatProvider, ProviderConfig
 from solverkit.host import StubPage
 from solverkit.policy import FAILED, PENDING, SOLVED
 
-from llm_batch.browser_search import solver_bridge
+from llm_batch.browser_search import server, solver_bridge
 
 _SERVER_PY = Path(__file__).resolve().parents[1] / "src" / "llm_batch" / "browser_search" / "server.py"
 
@@ -254,7 +256,7 @@ class SolverBridgeLedgerTest(unittest.TestCase):
 
 
 class ServerWiringTest(unittest.TestCase):
-    """서버 배선은 소스 검사로 고정한다 — 브라우저 서비스라 단위 프로세스에서 띄우지 않는다."""
+    """실제 /search 진입점에 모의 페이지를 연결해 제공자별 응답을 확인한다."""
 
     @classmethod
     def setUpClass(cls):
@@ -271,9 +273,83 @@ class ServerWiringTest(unittest.TestCase):
         self.assertIn("from llm_batch.browser_search import solver_bridge", self.source)
 
     def test_playwright_backed_branches_call_bridge(self):
-        for name in ("_perform_search_cloak", "_perform_search_playwright", "_perform_search_naver"):
-            with self.subTest(function=name):
-                self.assertIn("solver_bridge.try_solve_blocked_page(", self._function_source(name))
+        for route in ("cloak", "playwright", "naver"):
+            with self.subTest(route=route):
+                payload, solve = self._request(route, cleared=True)
+                self.assertFalse(payload["blocked"])
+                self.assertTrue(payload["solver"]["cleared"])
+                self.assertTrue(payload["diagnostics"][0]["solver_cleared"])
+                self.assertEqual(payload["diagnostics"][0]["outcome"], "blocked")
+                self.assertEqual(payload["results"][0]["engine"],
+                                 "headless_naver" if route == "naver" else "headless_google_" + route)
+                solve.assert_called_once()
+                self.assertEqual(solve.call_args.kwargs["route"], route)
+                self.assertEqual(solve.call_args.kwargs["engine"], "naver" if route == "naver" else "google")
+
+    def _request(self, route, *, cleared=False, budget_sec=10, status=200, url=None, html=None):
+        browser = mock.MagicMock()
+        page = browser.new_context.return_value.new_page.return_value
+        page.goto.return_value.status = status
+        page.url = url or ("https://search.naver.com/search.naver" if route == "naver" else "https://www.google.com/sorry/")
+        page.content.return_value = html if html is not None else "<p>자동입력 방지</p>"
+        cloak = SimpleNamespace(launch=mock.Mock(return_value=browser))
+        playwright = mock.MagicMock()
+        playwright.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value = browser
+        row = {"title": "작품", "url": "https://novelpia.com/novel/233173", "engine": "headless_naver"}
+
+        def solve_page(current, **kwargs):
+            self.assertIs(current, page)
+            if cleared:
+                self.assertEqual(kwargs["count_results"](), 1)
+            return {"attempted": True, "cleared": cleared}
+
+        with (
+            _solver_env(**_ENABLED, BROWSER_SEARCH_EVIDENCE_DIR="off"),
+            mock.patch.dict(sys.modules, {"cloakbrowser": cloak, "playwright.sync_api": playwright}),
+            mock.patch.object(server, "PROVIDER_ORDER", (route,)),
+            mock.patch.object(server, "_PROVIDER_BLOCKED_UNTIL", {}),
+            mock.patch.object(server, "_CACHE", {}),
+            mock.patch.object(server, "_wait_for_google_direct_slot"),
+            mock.patch.object(server, "_parse_playwright_results", return_value=[row]),
+            mock.patch.object(server, "_parse_naver_results", return_value=[row]),
+            mock.patch.object(solver_bridge, "try_solve_blocked_page", side_effect=solve_page) as solve,
+            TestClient(server.app) as client,
+        ):
+            response = client.post("/search", json={
+                "query": "작품", "purpose": "official_title_verify", "budget_sec": budget_sec,
+            })
+            self.assertEqual(response.status_code, 200)
+            payload = response.json()
+            self.assertEqual(server._provider_blocked(route), payload["blocked"])
+            browser.close.assert_called_once()
+        return payload, solve
+
+    def test_failed_attempt_keeps_provider_and_original_diagnostic(self):
+        payload, solve = self._request("naver")
+        solve.assert_called_once()
+        self.assertTrue(payload["blocked"])
+        self.assertEqual(payload["blocked_providers"], ["naver"])
+        self.assertFalse(payload["solver"]["cleared"])
+        self.assertIn("block_text", payload["diagnostics"][0]["signals"])
+        self.assertTrue(payload["diagnostics"][0]["evidence_id"])
+
+    def test_rate_limit_login_and_consent_do_not_start_solver(self):
+        for route, options, blocked in (
+            ("playwright", {"status": 429}, True),
+            ("naver", {"url": "https://nid.naver.com/login"}, True),
+            ("cloak", {"url": "https://consent.google.com/", "html": "Before you continue"}, False),
+        ):
+            with self.subTest(route=route):
+                payload, solve = self._request(route, **options)
+                solve.assert_not_called()
+                self.assertEqual(payload["blocked"], blocked)
+                self.assertNotIn("solver", payload)
+
+    def test_exhausted_budget_does_not_touch_page_or_model(self):
+        with _solver_env(**_ENABLED), mock.patch.object(solver_bridge, "missing_surface") as surface:
+            summary = solver_bridge.try_solve_blocked_page(object(), engine="naver", deadline=0.0)
+        self.assertFalse(summary["attempted"])
+        surface.assert_not_called()
 
     def test_ucd_selenium_branch_stays_unwired(self):
         # 결정 기록: ucd(셀레니움) 경로는 PageHost 표가 달라 이번 접목에서 제외한다(문서 참조).
@@ -284,11 +360,38 @@ class ServerWiringTest(unittest.TestCase):
         self.assertIn('if solver.get("attempted"):', helper)
 
     def test_purpose_threaded_to_perform_search(self):
-        self.assertIn('_perform_search(query, n, purpose=str(request.purpose or ""))', self.source)
-        self.assertIn("result = _perform_search_naver(query, num_results, purpose)", self.source)
+        with mock.patch.object(server, "time", mock.Mock(wraps=server.time, monotonic=lambda: 25.0)):
+            _, solve = self._request("naver", budget_sec=8.5)
+        self.assertEqual(solve.call_args.kwargs["purpose"], "official_title_verify")
+        self.assertEqual(solve.call_args.kwargs["deadline"], 33.5)
 
     def test_healthz_exposes_solver_snapshot(self):
-        self.assertIn('"solver": solver_bridge.health_snapshot()', self.source)
+        with (
+            _solver_env(**_ENABLED),
+            mock.patch.object(server, "_cleanup_driver") as cleanup,
+            TestClient(server.app) as client,
+        ):
+            health = client.get("/healthz").json()
+            self.assertTrue(health["solver"]["enabled"])
+            self.assertTrue(health["solver"]["provider_configured"])
+            cleanup.assert_not_called()
+        cleanup.assert_called_once_with()
+
+    def test_cache_hit_does_not_replay_a_previous_solver_attempt(self):
+        result = {"results": [{"title": "작품"}], "blocked": False, "provider": "naver",
+                  "solver": {"attempted": True, "cleared": True}, "cached": False}
+        with (
+            mock.patch.object(server, "_CACHE", {}),
+            mock.patch.object(server, "_perform_search", return_value=result) as perform,
+            TestClient(server.app) as client,
+        ):
+            first = client.post("/search", json={"query": "작품"}).json()
+            second = client.post("/search", json={"query": "작품"}).json()
+            perform.assert_called_once()
+            self.assertTrue(first["solver"]["cleared"])
+            self.assertTrue(second["cached"])
+            self.assertNotIn("solver", second)
+            self.assertEqual(first["results"], second["results"])
 
 
 if __name__ == "__main__":

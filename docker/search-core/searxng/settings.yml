@@ -1,0 +1,39 @@
+# 검색 코어 SearXNG 설정입니다. 업스트림 기본 설정 위에 필요한 값만 덮어씁니다.
+# server.secret_key는 compose가 docker/search-core/.env의 SEARXNG_SECRET으로 넣습니다.
+use_default_settings: true
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: GET
+
+search:
+  default_lang: ko-KR
+  formats:
+    - html
+    - json
+
+outgoing:
+  request_timeout: 8.0
+  max_request_timeout: 10.0
+
+engines:
+  # google은 이 PC의 IP에서 첫 요청부터 CAPTCHA를 받고 정지됩니다(2026-11-17, 2026.11.17 이미지 비교).
+  # 2026.4.22 이미지에서는 오류 없이 0건이었습니다. 파이프라인은 요청한 엔진 중 하나라도 오류를 내면
+  # 그 검색을 실패로 닫습니다(agentic_pipeline.py의 structured_failure). 그래서 운영에서는 google을 불러오지 않습니다.
+  # bridge가 engines=google,bing,naver를 보내도 SearXNG가 google을 건너뜁니다.
+  # tools/search_core.py upgrade는 시험 컨테이너에서만 google을 켜서 회복 여부를 관찰합니다.
+  - name: google
+    inactive: true
+  # bridge는 engines 파라미터로 엔진을 직접 고르므로 아래 두 값의 영향을 받지 않습니다.
+  # 브라우저에서 SearXNG를 직접 쓸 때도 파이프라인과 같은 엔진이 결과를 내도록 기본 검색에 넣습니다.
+  - name: bing
+    disabled: false
+  - name: naver
+    disabled: false
+  # duckduckgo는 WARP shard IP에서 질의마다 CAPTCHA를 받아 결과를 내지 못합니다(2026-11-18 카나리아 0/20).
+  # 브라우저 기본 검색에서만 빼서 UI에 매번 오류가 뜨지 않게 합니다. 엔진은 그대로 불러오므로 !ddg로는 쓸 수 있고,
+  # bridge는 engines 파라미터로 엔진을 직접 고르므로 영향이 없습니다.
+  - name: duckduckgo
+    disabled: true

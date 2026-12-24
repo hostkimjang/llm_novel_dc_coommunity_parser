@@ -29,8 +29,8 @@ import sqlite3
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -221,10 +221,15 @@ class GateStore:
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(str(self.path), timeout=5.0)
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=NORMAL")
-        connection.execute("CREATE TABLE IF NOT EXISTS gate_state"
-                         "(route TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("CREATE TABLE IF NOT EXISTS gate_state"
+                             "(route TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at REAL NOT NULL)")
+        except BaseException:
+            # 초기화 중 실패하면 호출자의 finally까지 연결이 전달되지 않는다.
+            connection.close()
+            raise
         return connection
 
     def save(self, export: dict) -> None:
@@ -361,7 +366,7 @@ class SessionLedger:
         if state not in SESSION_STATES:
             raise ValueError("unknown solver session state: %r" % (state,))
         moment = now if now is not None else time.time()
-        stamp = datetime.fromtimestamp(moment, UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.fromtimestamp(moment, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         row = {"session_id": "ss_%s_%s" % (stamp, secrets.token_hex(4)),
                "lane": lane, "profile": profile, "exit_id": exit_id, "state": state,
                "attempts": int(attempts), "first_seen": moment, "last_used": moment,
@@ -404,7 +409,7 @@ def save_passed_session(context: Any, *, lane: str, ledger: SessionLedger, attem
     directory = ledger.directory
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        name = "state_%s_%s.json" % (datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"), secrets.token_hex(3))
+        name = "state_%s_%s.json" % (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"), secrets.token_hex(3))
         snapshot = directory / name
         context.storage_state(path=str(snapshot))
         cookies = context.cookies() if hasattr(context, "cookies") else []

@@ -1,21 +1,36 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import time
 import hashlib
 import json
+import marshal
+import subprocess
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from html.parser import HTMLParser
+from itertools import zip_longest
+from math import isfinite
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import random
 import base64
+import threading
+import uuid
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import sys
+
+from .openserp import ENGINE_LABEL as _OPENSERP_GOOGLE_ENGINE
+from .openserp import OpenSerpError, search_google as search_openserp_google
+from ..search.client import fetch_trace_id
+from ..search.character_age import CHARACTER_AGE_QUERY, character_age_protagonist_pattern
 
 # ── UA 로테이션: 업스트림 차단 회피를 위해 실제 브라우저 UA를 순환 사용 ──
 _BROWSER_USER_AGENTS = [
@@ -84,6 +99,7 @@ class SearchRequest(BaseModel):
     query: str
     num_results: int = 10  # 기본값: 10개 결과
     purpose: str = ""
+    cse_only: bool = False
     run_id: Optional[str] = None
     post_id: Optional[str] = None
     source_receipt: Optional[Dict[str, Any]] = None
@@ -91,6 +107,9 @@ class SearchRequest(BaseModel):
 
 class FetchRequest(BaseModel):
     url: str
+    request_id: Optional[str] = None
+    run_id: Optional[str] = None
+    post_id: Optional[str] = None
     max_length: int = 0  # 0 = 무제한 (제한 없음)
 
 
@@ -99,11 +118,37 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return val in {"1", "true", "yes", "on"}
 
 
-app = FastAPI(title="SearchXNG MCP Bridge")
+def _load_solver_gate():
+    # 기존 shard는 llm_batch만 마운트한다. 꺼진 상태에서는 별도 키트가 없어도 기동해야 한다.
+    flag = os.getenv("SOLVERKIT_SOLVER_ENABLED", "").strip() or os.getenv("BROWSER_SOLVER_ENABLED", "")
+    if flag.strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    from .solver_gate import SolverGate
+
+    return SolverGate.from_env()
+
+
+_SOLVER_GATE = _load_solver_gate()
+# 기본 구성에서는 browser-search가 페이지를 소유한다. 브리지에는 페이지를 전달하지 않는다.
+SOLVER_PAGE_FACTORY: Callable[[], Any] | None = None
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        if _SOLVER_GATE and _SOLVER_GATE.enabled:
+            _SOLVER_GATE.final_flush()
+
+
+app = FastAPI(title="SearchXNG MCP Bridge", lifespan=_lifespan)
 SEARCHXNG_URL = os.getenv("SEARCHXNG_URL", "http://searchxng:8080")
 CRAWL4AI_URL = os.getenv("CRAWL4AI_URL", "http://crawl4ai:11235")
 DEFAULT_NUM_RESULTS = int(os.getenv("MCP_DEFAULT_NUM_RESULTS", "10"))
 HEADLESS_SEARCH_ENABLED = _env_bool("HEADLESS_SEARCH_ENABLED", True)
+MCP_BRIDGE_TOTAL_SEARCH_BUDGET_SEC = 17.5
+MIN_BROWSER_BUDGET_SEC = 1.5
 HEADLESS_SEARCH_URL = os.getenv("HEADLESS_SEARCH_URL", "http://browser-search:8765/search").strip()
 HEADLESS_COOLDOWN_SEC = 900
 _HEADLESS_BACKOFF_UNTIL = 0.0
@@ -201,8 +246,8 @@ _QUERY_GENERIC_HANGUL_TOKENS = {
     "무슨", "어디", "나오는", "나오냐", "나오는지", "어디서", "정보",
 }
 
-def _get_searchxng_urls() -> List[str]:
-    """
+def _get_searchxng_urls(*, deadline: Optional[float] = None) -> List[str]:
+    """쉼표로 구분한 SEARCHXNG_URLS를 우선하고 값이 없으면 SEARCHXNG_URL을 쓴다.
     SEARCHXNG_URLS(콤마구분)가 있으면 우선 사용, 없으면 SEARCHXNG_URL 단일값 사용.
     예: SEARCHXNG_URLS=http://searchxng:8080,https://searx.space
     """
@@ -229,7 +274,7 @@ def _get_searchxng_urls() -> List[str]:
 
     # 공개 인스턴스 자동 발견 (옵션): searx.space instances.json 메타 기반 선별
     if _env_bool("MCP_DISCOVER_PUBLIC_INSTANCES", False):
-        for u in _discover_public_instances():
+        for u in _discover_public_instances(deadline=deadline):
             if u not in urls:
                 urls.append(u)
 
@@ -238,7 +283,7 @@ def _get_searchxng_urls() -> List[str]:
     return urls
 
 
-def _discover_public_instances() -> List[str]:
+def _discover_public_instances(*, deadline: Optional[float] = None) -> List[str]:
     """searx.space 인스턴스 메타를 기반으로 공개 인스턴스 후보를 선별한다.
 
     주의:
@@ -258,7 +303,10 @@ def _discover_public_instances() -> List[str]:
 
     discovered: List[str] = []
     try:
-        resp = httpx.get(source_url, timeout=8.0)
+        timeout = 8.0 if deadline is None else min(8.0, deadline - time.monotonic())
+        if timeout <= 0:
+            return []
+        resp = httpx.get(source_url, timeout=timeout)
         resp.raise_for_status()
         payload = resp.json()
         instances = payload.get("instances") or {}
@@ -332,21 +380,501 @@ def _mark_endpoint_backoff(endpoint: str, status_code: Optional[int] = None, exc
     _ENDPOINT_BACKOFF_UNTIL[endpoint] = time.time() + ttl
 
 
-def _active_searchxng_urls() -> List[str]:
-    base = _get_searchxng_urls()
+def _active_searchxng_urls(*, deadline: Optional[float] = None) -> List[str]:
+    base = _get_searchxng_urls(deadline=deadline)
     now = time.time()
     active = [u for u in base if _ENDPOINT_BACKOFF_UNTIL.get(u, 0.0) <= now]
     return active or base
 
 
 def _sanitize_engines(raw: str, default_csv: str) -> str:
-    """Remove blocked engines and normalize comma-separated engine list."""
+    """쉼표로 구분한 엔진 목록에서 차단된 엔진을 빼고 표기를 통일한다."""
     parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
     parts = [p for p in parts if p not in _BLOCKED_ENGINES]
     if not parts:
         parts = [p.strip() for p in default_csv.split(",") if p.strip()]
         parts = [p for p in parts if p not in _BLOCKED_ENGINES]
     return ",".join(parts)
+
+
+def _optional_engine_names() -> set:
+    """예산 관리 대상 엔진을 반환한다. CSE 우선 전용 설정도 CSE를 포함한다."""
+    engines = {p.strip() for p in os.getenv("MCP_SEARCH_OPTIONAL_ENGINES", "").split(",") if p.strip()}
+    if _env_bool("MCP_SEARCH_CSE_PRIORITY_ONLY"):
+        engines.add("google cse")
+    return engines
+
+
+# 보조 엔진 예산. bridge는 shard마다 하나의 프로세스로 돌므로 이 상태가 shard별 예산이 된다.
+# google cse는 같은 IPv6 /64로 요청이 쌓이면 429로 막히고, 막힘이 수십 분 이어진다(2026-11-18 시험).
+_OPTIONAL_ENGINE_LOCK = threading.Lock()
+_OPTIONAL_ENGINE_STATE: Dict[str, Dict[str, float]] = {}
+_OPTIONAL_BOOTSTRAP_STARTED_AT = time.time()
+_OPENSERP_GOOGLE_LOCK = threading.Lock()
+_SEARXNG_GOOGLE_ENGINES = {"google", "google cse"}
+_CSE_PRIORITY_PURPOSES = frozenset({
+    "abbreviation_verification",
+    "candidate_alias_relation_source_probe",
+    "character_age_probe",
+    "official_title_verify",
+    "source_bound_exact_official_detail",
+    "title_anchor_exact_probe",
+    "title_anchor_official_probe",
+})
+_CSE_NOVELPIA_SINGLE_TERM_PROBE = re.compile(
+    r'(?:site:novelpia\.com/novel/?\s+"[^"\s]+"|"[^"\s]+"\s+site:novelpia\.com/novel/?)',
+    re.IGNORECASE,
+)
+
+
+def _optional_now() -> float:
+    return time.monotonic()
+
+
+def _optional_env_float(name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except Exception:
+        value = default
+    return max(low, min(high, value)) if isfinite(value) else default
+
+
+def _optional_engine_budget_config() -> Dict[str, float]:
+    """보조 엔진 예산 설정. MCP_SEARCH_OPTIONAL_BUCKET이 0이면 예산 제한을 끄고 쿨다운만 쓴다."""
+    return {
+        "capacity": _optional_env_float("MCP_SEARCH_OPTIONAL_BUCKET", 8, 0, 1000),
+        "refill_sec": _optional_env_float("MCP_SEARCH_OPTIONAL_REFILL_SEC", 240, 1, 86400),
+        "cse_priority_reserve": _optional_env_float("MCP_SEARCH_CSE_PRIORITY_RESERVE", 0, 0, 1000),
+        "cse_min_interval_sec": _optional_env_float("MCP_SEARCH_CSE_MIN_INTERVAL_SEC", 0, 0, 86400),
+        "cooldown_sec": _optional_env_float("MCP_SEARCH_OPTIONAL_COOLDOWN_SEC", 900, 0, 86400),
+        "cooldown_max_sec": _optional_env_float("MCP_SEARCH_OPTIONAL_COOLDOWN_MAX_SEC", 7200, 0, 86400),
+    }
+
+
+def _optional_state_for(engine: str, capacity: float, now: float) -> Dict[str, float]:
+    state = _OPTIONAL_ENGINE_STATE.get(engine)
+    if state is not None:
+        return state
+    state = {"tokens": capacity, "updated": now, "cooldown_until": 0.0, "failures": 0, "in_flight": False}
+    try:
+        # 처음 조회할 때 이미 만료됐더라도 서버 시작 시점에 유효했던 대기 시간만 복원한다.
+        bootstrapped = json.loads(os.getenv("MCP_SEARCH_OPTIONAL_BOOTSTRAP_STATE", "{}"))[engine]
+        expires_at = float(bootstrapped["cooldown_until_unix"])
+        if 0 < expires_at - _OPTIONAL_BOOTSTRAP_STARTED_AT < float("inf"):
+            state["failures"] = min(32, max(1, int(bootstrapped["failures"])))
+            remaining = expires_at - time.time()
+            if remaining > 0:
+                state["cooldown_until"] = now + remaining
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    _OPTIONAL_ENGINE_STATE[engine] = state
+    return state
+
+
+def _reserve_optional_engines(
+    engines: set, *, cse_priority: bool = False, health_check: bool = False,
+) -> tuple:
+    """이번 검색에 쓸 보조 엔진과 건너뛸 보조 엔진(사유 포함)을 정한다.
+
+    쿨다운 중이거나 토큰이 없으면 그 엔진을 이번 검색에서 뺀다. 빠진 검색은 나머지 엔진으로 진행한다.
+    """
+    if not engines:
+        return set(), []
+    cfg = _optional_engine_budget_config()
+    priority_reserve = min(cfg["capacity"], cfg["cse_priority_reserve"])
+    cse_priority_only = _env_bool("MCP_SEARCH_CSE_PRIORITY_ONLY")
+    cse_min_interval = cfg["cse_min_interval_sec"]
+    now = _optional_now()
+    allowed: set = set()
+    skipped: List[Dict[str, Any]] = []
+    with _OPTIONAL_ENGINE_LOCK:
+        for engine in sorted(engines):
+            state = _optional_state_for(engine, cfg["capacity"], now)
+            if cfg["capacity"] > 0:
+                state["tokens"] = min(cfg["capacity"], state["tokens"] + (now - state["updated"]) / cfg["refill_sec"])
+            state["updated"] = now
+            if state["cooldown_until"] > now:
+                skipped.append({"engine": engine, "reason": "cooldown", "retry_after_sec": round(state["cooldown_until"] - now, 1)})
+                continue
+            if state.get("in_flight"):
+                skipped.append({"engine": engine, "reason": "in_flight"})
+                continue
+            if engine == "google cse":
+                if health_check and (cse_min_interval or cse_priority_only):
+                    skipped.append({"engine": engine, "reason": "health_check"})
+                    continue
+                if cse_priority_only and not cse_priority:
+                    skipped.append({"engine": engine, "reason": "priority_only"})
+                    continue
+                last_completed = state.get("last_completed")
+                if cse_min_interval and last_completed is not None:
+                    remaining = cse_min_interval - (now - last_completed)
+                    if remaining > 0:
+                        skipped.append({"engine": engine, "reason": "min_interval", "retry_after_sec": round(remaining, 1)})
+                        continue
+            if cfg["capacity"] > 0 and state["tokens"] < 1:
+                skipped.append({"engine": engine, "reason": "budget", "retry_after_sec": round((1 - state["tokens"]) * cfg["refill_sec"], 1)})
+                continue
+            if engine == "google cse" and not cse_priority and priority_reserve and state["tokens"] - 1 < priority_reserve:
+                skipped.append({"engine": engine, "reason": "priority_reserve"})
+                continue
+            if cfg["capacity"] > 0:
+                # 대기가 끝나면 요청이 몰리지 않도록 한 건만 먼저 허용한다.
+                state["tokens"] = 0.0 if state["failures"] else state["tokens"] - 1
+            state["in_flight"] = True
+            allowed.add(engine)
+    return allowed, skipped
+
+
+def _release_optional_engines(used: set) -> None:
+    if used:
+        with _OPTIONAL_ENGINE_LOCK:
+            for engine in used:
+                state = _OPTIONAL_ENGINE_STATE[engine]
+                state["in_flight"] = False
+                if engine == "google cse":
+                    state["last_completed"] = _optional_now()
+
+
+def _record_optional_engine_outcome(
+    used: set, failed_entries: Any, *, retry_after_sec: Optional[float] = None,
+) -> None:
+    """보조 엔진 결과를 기록한다. 실패하면 쿨다운을 시작하고 연속 실패마다 두 배로 늘린다. 성공하면 초기화한다."""
+    if not used:
+        return
+    cfg = _optional_engine_budget_config()
+    now = _optional_now()
+    failed = set()
+    for entry in failed_entries or []:
+        name = entry[0] if isinstance(entry, (list, tuple)) and entry else entry
+        failed.add(str(name).strip())
+    with _OPTIONAL_ENGINE_LOCK:
+        for engine in used:
+            state = _optional_state_for(engine, cfg["capacity"], now)
+            if engine not in failed:
+                state["failures"] = 0
+                continue
+            if state["cooldown_until"] > now:
+                if retry_after_sec is not None:
+                    state["cooldown_until"] = max(state["cooldown_until"], now + retry_after_sec)
+                # 동시에 나간 요청들이 함께 실패한 경우다. 같은 막힘으로 보고 다시 늘리지 않는다.
+                continue
+            state["failures"] = min(32, int(state["failures"]) + 1)
+            wait = min(cfg["cooldown_max_sec"], cfg["cooldown_sec"] * (2 ** (int(state["failures"]) - 1)))
+            if retry_after_sec is not None:
+                wait = max(wait, retry_after_sec)
+            state["cooldown_until"] = now + wait
+            try:
+                print(
+                    f"[mcp-bridge] optional engine cooldown: engine={engine} wait={int(wait)}s failures={int(state['failures'])}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception:
+                pass
+
+
+def _log_optional_engine_usage(
+    used: set, skipped: List[Dict[str, Any]], failed_entries: Any, attempt: int, *, page: int = 1,
+) -> None:
+    """검색마다 보조 엔진을 썼는지, 실패했는지, 왜 뺐는지를 JSON 한 줄로 남긴다.
+
+    예산(budget)으로 뺀 검색은 쿨다운과 달리 따로 로그가 없어서, 런이 끝난 뒤 사용·건너뜀 비율을 세려면 이 줄이 필요하다.
+    """
+    if not used and not skipped:
+        return
+    failed: List[List[str]] = []
+    for entry in failed_entries or []:
+        if isinstance(entry, (list, tuple)) and entry:
+            name = str(entry[0]).strip()
+            detail = str(entry[1])[:80] if len(entry) > 1 else ""
+        else:
+            name, detail = str(entry).strip(), ""
+        if name in used:
+            failed.append([name, detail])
+    record = {
+        "used": sorted(used),
+        "failed": failed,
+        "skipped": [{"engine": item.get("engine"), "reason": item.get("reason")} for item in skipped],
+        "attempt": int(attempt),
+        "page": page,
+    }
+    try:
+        print(f"[mcp-bridge] optional engines: {json.dumps(record, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _drop_engines(csv: str, drop: set) -> str:
+    return ",".join(name for part in csv.split(",") if (name := part.strip()) and name not in drop)
+
+
+def _split_optional_unresponsive(data: Any, optional_engines: set) -> Any:
+    """보조 엔진의 정지·오류를 unresponsive_engines에서 분리한다.
+
+    파이프라인은 unresponsive_engines가 하나라도 있으면 그 검색을 실패로 닫고 결과를 버릴 수 있다.
+    MCP_SEARCH_OPTIONAL_ENGINES에 든 엔진(예: 요청이 몰리면 429로 180초 정지되는 google cse)은
+    결과가 있을 때만 보태는 보조 엔진이므로, 그 엔진만 멈춘 검색은 나머지 엔진 기준으로 판단한다.
+    분리한 항목은 optional_unresponsive_engines에 남긴다.
+    """
+    if not optional_engines or not isinstance(data, dict) or not isinstance(data.get("unresponsive_engines"), list):
+        return data
+    core: List[Any] = []
+    optional: List[Any] = []
+    for entry in data.get("unresponsive_engines") or []:
+        name = entry[0] if isinstance(entry, (list, tuple)) and entry else entry
+        (optional if str(name).strip() in optional_engines else core).append(entry)
+    if not optional:
+        return data
+    out = dict(data)
+    out["unresponsive_engines"] = core
+    out["optional_unresponsive_engines"] = list(out.get("optional_unresponsive_engines") or []) + optional
+    return out
+
+
+_SEARCH_DIAGNOSTIC_LOCK = threading.Lock()
+_DIAGNOSTIC_DISPATCH_KEYS = (
+    "provider", "endpoint", "attempt", "page", "status", "http_status", "error", "error_detail",
+    "sent_engines", "unresponsive_engines", "optional_unresponsive_engines", "optional_skipped", "solver_dropped",
+    "character_age_refinement_query", "engine_errors",
+    "raw_result_count", "content_type", "response_head", "elapsed_ms",
+)
+
+
+def _response_head(response: Any, limit: int = 300) -> str:
+    """오류 응답 본문의 앞부분을 공백을 줄여 돌려준다. 실패 원인 기록용이다."""
+    try:
+        return " ".join(str(response.text or "").split())[:limit]
+    except Exception:
+        return ""
+
+
+def _search_diagnostic_reasons(payload: Dict[str, Any]) -> List[str]:
+    reasons: List[str] = []
+    if payload.get("partial_timeout_reason"):
+        reasons.append(payload["partial_timeout_reason"])
+    if payload.get("degraded"):
+        reasons.append("degraded")
+    if not payload.get("results"):
+        reasons.append("empty")
+    if any(
+        isinstance(dispatch, dict) and dispatch.get("status") in {"http_error", "request_error"}
+        for dispatch in payload.get("search_dispatches") or []
+    ):
+        reasons.append("dispatch_error")
+    if payload.get("headless_used") and (payload.get("headless_error") or payload.get("headless_blocked")):
+        reasons.append("headless_failure")
+    if payload.get("direct_search_errors"):
+        reasons.append("direct_failure")
+    return reasons
+
+
+def _log_search_diagnostic(payload: Dict[str, Any], request: "SearchRequest", started: float) -> None:
+    """비었거나 저하되거나 실패한 검색의 원인을 JSON 한 줄로 남긴다.
+
+    stderr에는 항상 남기고, MCP_SEARCH_DIAGNOSTIC_LOG에 파일 경로가 있으면 같은 줄을 덧붙인다.
+    search_request_id로 검색 응답과 이 기록을 잇는다.
+    """
+    reasons = _search_diagnostic_reasons(payload)
+    if not reasons:
+        return
+    record: Dict[str, Any] = {
+        "search_request_id": payload.get("search_request_id"),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reasons": reasons,
+        "query": request.query,
+        "purpose": request.purpose,
+        "results": len(payload.get("results") or []),
+        "raw_total": payload.get("raw_total"),
+        "degraded": payload.get("degraded"),
+        "possible_throttle": payload.get("possible_throttle"),
+        "unresponsive_engines": payload.get("unresponsive_engines") or [],
+        "optional_unresponsive_engines": payload.get("optional_unresponsive_engines") or [],
+        "engine_errors": list(payload.get("engine_errors") or [])[:5],
+        "retry_errors": payload.get("retry_errors") or [],
+        "partial_timeout_reason": payload.get("partial_timeout_reason"),
+        "remaining_budget_ms": payload.get("remaining_budget_ms"),
+        "browser_budget_exhausted": payload.get("browser_budget_exhausted"),
+        "lang_filter_reasons": payload.get("lang_filter_reasons") or {},
+        "filtered_preview": [
+            {key: item.get(key) for key in ("title", "url", "filter_reason")}
+            for item in (payload.get("filtered_preview") or [])[:3]
+            if isinstance(item, dict)
+        ],
+        "dispatches": [
+            {key: dispatch.get(key) for key in _DIAGNOSTIC_DISPATCH_KEYS if dispatch.get(key) not in (None, "", [])}
+            for dispatch in payload.get("search_dispatches") or []
+            if isinstance(dispatch, dict)
+        ],
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+    if payload.get("headless_used"):
+        record["headless"] = {
+            "reason": payload.get("headless_reason"),
+            "count": payload.get("headless_count"),
+            "raw_total": payload.get("headless_raw_total"),
+            "blocked": payload.get("headless_blocked"),
+            "error": str(payload.get("headless_error") or "")[:300],
+            "errors": payload.get("headless_errors") or [],
+            "timeout_count": payload.get("headless_timeout_count"),
+            "diagnostics": payload.get("headless_diagnostics") or [],
+        }
+    if payload.get("direct_search_used"):
+        record["direct"] = {
+            "reason": payload.get("direct_search_reason"),
+            "count": payload.get("direct_search_count"),
+            "errors": list(payload.get("direct_search_errors") or [])[:5],
+        }
+    try:
+        line = json.dumps(record, ensure_ascii=False, default=str)
+    except Exception:
+        return
+    try:
+        print(f"[mcp-bridge] search_diagnostic {line}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    path = os.getenv("MCP_SEARCH_DIAGNOSTIC_LOG", "").strip()
+    if not path:
+        return
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with _SEARCH_DIAGNOSTIC_LOCK, open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception as exc:
+        try:
+            print(f"[mcp-bridge] search_diagnostic write failed: {exc!r}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+
+def _dispatch_searxng_page(
+    endpoint: str, params: Dict[str, str], headers: Dict[str, str], timeout_sec: float,
+    optional_engines: set, attempt: int, dispatches: List[Dict[str, Any]], *,
+    refinement: bool = False, cse_priority: bool = False, health_check: bool = False,
+    dropped_endpoints: list[dict[str, Any]] | None = None,
+) -> Optional[Dict[str, Any]]:
+    params = dict(params)
+    engines = params.get("engines")
+    requested = engines.split(",") if engines else []
+    gate = _SOLVER_GATE
+    solver_dropped = []
+    if gate and gate.enabled and requested:
+        # 보조 엔진은 자체 예산과 쿨다운을 유지한다. 핵심 엔진을 모두 빼게 되면 원래 목록을 쓴다.
+        core = ",".join(name for name in requested if name not in optional_engines)
+        _, solver_dropped = gate.gated_engines(core)
+        if solver_dropped:
+            engines = _drop_engines(engines, {entry["engine"] for entry in solver_dropped})
+    page = int(params["pageno"])
+    cse_priority = cse_priority and attempt == 1 and page == 1
+    used, skipped = _reserve_optional_engines(
+        set(requested) & optional_engines, cse_priority=cse_priority, health_check=health_check,
+    )
+    if engines is not None:
+        params["engines"] = _drop_engines(engines, {entry["engine"] for entry in skipped})
+    sent = [name for name in params.get("engines", "").split(",") if name] if engines is not None else None
+    record = {
+        "provider": "searxng", "endpoint": endpoint, "attempt": attempt, "page": page,
+        "requested_engines": requested, "sent_engines": sent, "optional_used": sorted(used),
+        "optional_skipped": skipped,
+    }
+    if solver_dropped or dropped_endpoints:
+        record["solver_dropped"] = [*solver_dropped, *(dropped_endpoints or [])]
+    if "google cse" in requested:
+        record["cse_priority"] = cse_priority
+    if refinement:
+        record["character_age_refinement_query"] = params["q"]
+    dispatches.append(record)
+    optional_failed = []
+    started = time.monotonic()
+    try:
+        if sent == []:
+            record["status"] = "skipped"
+            return None
+        response = httpx.get(f"{endpoint.rstrip('/')}/search", params=params, headers=headers, timeout=timeout_sec)
+        response.raise_for_status()
+        try:
+            data = response.json() if response.content else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            record.update(content_type=response.headers.get("content-type", ""), response_head=_response_head(response))
+            raise httpx.RemoteProtocolError("SearXNG response did not contain a results list")
+        data = _split_optional_unresponsive(data, optional_engines)
+        optional_failed = data.get("optional_unresponsive_engines") or []
+        _record_optional_engine_outcome(used, optional_failed)
+        counts: Dict[str, int] = {}
+        for item in data["results"]:
+            if isinstance(item, dict):
+                engines = item.get("engines")
+                names = engines if isinstance(engines, list) and engines else [item.get("engine")]
+                for name in {name for name in names if isinstance(name, str) and name}:
+                    counts[name] = counts.get(name, 0) + 1
+        record.update(
+            status="response", http_status=response.status_code,
+            engine_errors=data.get("errors") or [],
+            unresponsive_engines=data.get("unresponsive_engines") or [],
+            optional_unresponsive_engines=optional_failed, raw_result_count=len(data["results"]),
+            engine_result_counts=counts,
+        )
+        if gate and gate.enabled:
+            from .solver_gate import observe_searxng_response
+
+            observe_searxng_response(gate, data, record)
+            if data["results"]:
+                gate.observe_success(endpoint)
+        return data
+    except httpx.HTTPStatusError as exc:
+        if gate and gate.enabled:
+            gate.observe_http_status(endpoint, exc.response.status_code)
+        record.update(
+            status="http_error", http_status=exc.response.status_code, response_head=_response_head(exc.response),
+        )
+        raise
+    except httpx.HTTPError as exc:
+        record.update(status="request_error", error=type(exc).__name__, error_detail=str(exc)[:200])
+        raise
+    finally:
+        _release_optional_engines(used)
+        record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        _log_optional_engine_usage(used, skipped, optional_failed, attempt, page=page)
+
+
+def _dispatch_openserp_google(
+    base_url: str, query: str, limit: int, timeout_sec: float, dispatches: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    engine = _OPENSERP_GOOGLE_ENGINE
+    record = {"provider": "openserp", "attempt": 1, "page": 1, "requested_engines": [engine], "sent_engines": []}
+    dispatches.append(record)
+    if timeout_sec < 0.1:
+        record.update(status="skipped", optional_skipped=[{"engine": engine, "reason": "deadline"}])
+        return []
+    if not _OPENSERP_GOOGLE_LOCK.acquire(blocking=False):
+        record.update(status="skipped", optional_skipped=[{"engine": engine, "reason": "busy"}])
+        return []
+    started = time.monotonic()
+    used = set()
+    try:
+        used, skipped = _reserve_optional_engines({engine})
+        if not used:
+            record.update(status="skipped", optional_skipped=skipped)
+            return []
+        record.update(sent_engines=[engine], optional_used=[engine])
+        try:
+            rows = search_openserp_google(base_url, query, limit, timeout_sec=timeout_sec)
+        except OpenSerpError as exc:
+            failure = [[engine, exc.code]]
+            _record_optional_engine_outcome(used, failure, retry_after_sec=exc.retry_after_sec)
+            record.update(status="error", optional_unresponsive_engines=failure)
+            return []
+        _record_optional_engine_outcome(used, [])
+        record.update(status="response", raw_result_count=len(rows), engine_result_counts={engine: len(rows)})
+        return rows
+    finally:
+        _release_optional_engines(used)
+        record["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        _OPENSERP_GOOGLE_LOCK.release()
 
 
 def _contains_hangul(text: str) -> bool:
@@ -533,10 +1061,9 @@ def _has_novel_cues(text: str) -> bool:
 def _source_bound_compound_wiki_character_role(
     query: str, item: Dict[str, Any], purpose: str,
 ) -> bool:
-    """Keep an exact work wiki row when a compound query names its character.
+    """복합 질의에 등장인물 이름이 있으면 작품명이 정확히 일치하는 위키 검색 결과를 남긴다.
 
-    This is search-row retention only. It does not decide the work identity or
-    bypass the later relation and publication gates.
+    작품 식별과 인물 관계 검증, 공개 여부 판단은 이후에 진행한다.
     """
     if _purpose_key(purpose) != "title_anchor_exact_probe":
         return False
@@ -851,7 +1378,7 @@ def _clean_direct_search_url(url: str) -> str:
 
 
 def _is_naver_original_product_id_url(url: str) -> bool:
-    """Search-form Series identifiers need normal fetch/redirect before detail use."""
+    """시리즈 검색 URL의 식별자는 페이지를 요청해 이동 경로를 확인한 뒤에만 상세 조회에 쓴다."""
     try:
         parsed = urlparse(str(url or ""))
         query = parse_qs(parsed.query, keep_blank_values=True)
@@ -1007,7 +1534,7 @@ def _run_exact_title_direct_fallback_reason(
     raw_items: List[Dict[str, Any]],
     filtered_out_items: List[Dict[str, Any]],
 ) -> str:
-    """Fail-closed direct-search gate for a scoped exact-title research bridge."""
+    """정확한 제목으로 직접 검색할 때는 연구 범위가 확인된 요청만 허용한다."""
     if not _env_bool("MCP_DIRECT_SEARCH_FALLBACK", False):
         return ""
     if _purpose_key(request.purpose) != "official_title_verify":
@@ -1027,8 +1554,8 @@ def _run_exact_title_direct_fallback_reason(
         url = str(raw.get("url") or "").strip()
         if not url or "filter_reason" in raw:
             return ""
-        # _filter_korean_noise copies the exact raw item and adds one reason.
-        # A matching URL alone does not bind a rejection to its source row.
+        # _filter_korean_noise는 원본 행에 제외 사유 하나만 덧붙인다.
+        # URL이 같아도 나머지 필드가 다르면 같은 행으로 볼 수 없다.
         if {key: value for key, value in rejected.items() if key != "filter_reason"} != raw:
             return ""
         reason = str(rejected.get("filter_reason") or "")
@@ -1040,7 +1567,7 @@ def _run_exact_title_direct_fallback_reason(
 
 
 def _run_direct_source_binding_digest(request: SearchRequest) -> str:
-    """Validate one pinned run/row and return its runtime source receipt digest."""
+    """지정한 실행과 행을 검증하고 실행 시점의 출처 확인 기록에서 해시를 반환한다."""
     run_id = str(request.run_id or "").strip()
     post_id = str(request.post_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
@@ -1111,7 +1638,7 @@ def _direct_search_fallback_readyz_ok() -> bool:
     return bool(providers)
 
 
-def _call_direct_search_fallback(query: str, num_results: int, purpose: str) -> Dict[str, Any]:
+def _call_direct_search_fallback(query: str, num_results: int, purpose: str, *, deadline: float) -> Dict[str, Any]:
     providers_raw = os.getenv("MCP_DIRECT_SEARCH_PROVIDERS", "naver,bing")
     providers = list(dict.fromkeys(
         p.strip().lower()
@@ -1133,10 +1660,14 @@ def _call_direct_search_fallback(query: str, num_results: int, purpose: str) -> 
     used_providers: List[str] = []
     attempted_providers: List[str] = []
     for provider in providers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            errors.append(f"{provider}:search_budget_exhausted")
+            break
         attempted_providers.append(provider)
         search_url = _direct_search_url(provider, query)
         try:
-            resp = httpx.get(search_url, headers=headers, timeout=timeout_sec, follow_redirects=True)
+            resp = httpx.get(search_url, headers=headers, timeout=min(timeout_sec, remaining), follow_redirects=True)
             resp.raise_for_status()
             found = _normalize_direct_search_items(
                 html=resp.text,
@@ -1298,30 +1829,98 @@ def _headless_fallback_reason(
     return None
 
 
-def _call_headless_search(query: str, num_results: int, purpose: str) -> Dict[str, Any]:
+async def _post_headless_search(body: dict, timeout: float) -> httpx.Response:
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        return await client.post(HEADLESS_SEARCH_URL, json=body)
+
+
+_AUDIT_INSTANCE = str(uuid.uuid4())
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_SEQ = 0
+_AUDIT_STARTED = 0
+_AUDIT_FINISHED = 0
+
+
+def _audit_snapshot():
+    with _AUDIT_LOCK:
+        return dict(instance_id=_AUDIT_INSTANCE, seq=_AUDIT_SEQ, started=_AUDIT_STARTED,
+                    finished=_AUDIT_FINISHED, in_flight=_AUDIT_STARTED - _AUDIT_FINISHED)
+
+
+def _audit_event(context, event, **fields):
+    global _AUDIT_SEQ, _AUDIT_STARTED, _AUDIT_FINISHED
+    with _AUDIT_LOCK:
+        _AUDIT_SEQ += 1
+        if event in ("dispatch", "start"):
+            _AUDIT_STARTED += 1
+        elif event == "terminal":
+            _AUDIT_FINISHED += 1
+        row = dict(context, schema="v2", service="bridge", event=event,
+                   instance_id=_AUDIT_INSTANCE, seq=_AUDIT_SEQ,
+                   utc_ns=time.time_ns(), mono_ns=time.monotonic_ns(), **fields)
+        line = json.dumps(row, separators=(",", ":"))
+        # -u 모드에서는 다른 스레드가 본문만 쓰고 아직 줄을 바꾸지 않았을 수 있다.
+        if sys.stderr is sys.__stderr__ and sys.stderr.write_through:
+            line = "\n" + line
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+def _headless_shard():
+    host = urlparse(HEADLESS_SEARCH_URL).hostname or "local"
+    return host.removeprefix("warp-")
+
+
+def _call_headless_search(query: str, num_results: int, purpose: str, *, timeout: float,
+                          budget_limited: bool = False, search_request_id=None, run_id=None,
+                          origin="bridge", canary_bypass_cache=False) -> Dict[str, Any]:
     global _HEADLESS_BACKOFF_UNTIL
+    started = time.monotonic_ns()
+    deadline = time.time_ns() + int(timeout * 1_000_000_000)
+    ids = dict(attempt_id=uuid.uuid4().hex, search_request_id=search_request_id or uuid.uuid4().hex,
+               run_id=run_id, shard=_headless_shard(), origin=origin)
+    audit = dict(ids, deadline_unix_ns=deadline, budget_ms=round(timeout * 1000))
+    body = dict(ids, query=query, num_results=max(1, min(int(num_results or 10), 10)),
+                purpose=purpose or "", budget_sec=timeout, bridge_deadline_unix_ns=deadline)
+    if canary_bypass_cache:
+        body["canary_bypass_cache"] = True
+    outcome, status, abort_ns = "error", None, None
+    _audit_event(audit, "dispatch")
     try:
-        response = httpx.post(
-            HEADLESS_SEARCH_URL,
-            json={
-                "query": query,
-                "num_results": max(1, min(int(num_results or 10), 10)),
-                "purpose": purpose or "",
-            },
-            timeout=45.0,
-        )
+        response = asyncio.run(asyncio.wait_for(_post_headless_search(body, timeout), timeout))
+        status = response.status_code
         response.raise_for_status()
         payload = response.json() if response.content else {}
-        if bool(payload.get("blocked")):
+        if not isinstance(payload, dict):
+            raise ValueError("invalid browser response")
+        if any(key in payload and payload[key] != ids[key] for key in ("attempt_id", "search_request_id", "run_id")):
+            raise ValueError("browser attempt identity mismatch")
+        if payload.get("blocked"):
             _HEADLESS_BACKOFF_UNTIL = time.time() + HEADLESS_COOLDOWN_SEC
-        return payload if isinstance(payload, dict) else {"results": [], "blocked": False, "raw_total": 0}
+        outcome = "reply"
+        return {**payload, **ids, "http_status": status}
+    except asyncio.CancelledError:
+        outcome, abort_ns = "cancel", time.time_ns()
+        raise
     except Exception as exc:
-        _HEADLESS_BACKOFF_UNTIL = time.time() + min(HEADLESS_COOLDOWN_SEC, 120)
-        try:
-            print(f"[mcp-bridge] headless fallback failed: {exc!r}", file=sys.stderr, flush=True)
-        except Exception:
-            pass
-        return {"results": [], "blocked": False, "raw_total": 0, "error": str(exc)}
+        abort_ns = time.time_ns()
+        transport_timeout = isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError))
+        outcome = "timeout" if transport_timeout else "error"
+        if not (budget_limited and transport_timeout):
+            _HEADLESS_BACKOFF_UNTIL = time.time() + min(HEADLESS_COOLDOWN_SEC, 120)
+        print(f"[mcp-bridge] headless fallback failed: {exc!r}", file=sys.stderr, flush=True)
+        return {**ids, "http_status": status, "results": [], "blocked": False, "raw_total": 0,
+                "error": str(exc) or type(exc).__name__, "degraded": True,
+                "transport_timeout": transport_timeout}
+    finally:
+        _audit_event(audit, "terminal", outcome=outcome, status=status, abort_ns=abort_ns,
+                     elapsed_ms=(time.monotonic_ns() - started) / 1e6)
+
+
+def _headless_degraded(payload):
+    return (payload.get("degraded") is not False or payload.get("cleanup_ok") is False
+            or any(payload.get(k) for k in ("blocked", "error", "errors", "skipped", "deadline_exceeded",
+                                            "timeout", "transport_timeout")))
 
 
 def _normalize_headless_items(payload: Dict[str, Any], query: str, purpose: str) -> List[Dict[str, Any]]:
@@ -1371,7 +1970,7 @@ def _build_search_preview_items(items: List[Dict[str, Any]], *, limit: int = 5) 
 @app.get("/readyz")
 @app.get("/healthz/deep")
 def readyz():
-    """깊은 준비 상태 확인 — SearXNG/headless 연결까지 확인한다."""
+    """SearXNG와 헤드리스 브라우저 연결을 포함해 서비스 준비 상태를 확인한다."""
     urls = _get_searchxng_urls()
     checks: List[Dict[str, Any]] = []
     any_ok = False
@@ -1399,7 +1998,7 @@ def readyz():
             )
     headless_ok = _headless_health_ok()
     direct_fallback_ready = _direct_search_fallback_readyz_ok()
-    return {
+    payload = {
         "status": "ok" if (any_ok or headless_ok or direct_fallback_ready) else "degraded",
         "searxng": any_ok,
         "headless_search": headless_ok,
@@ -1407,6 +2006,9 @@ def readyz():
         "direct_search_degraded_provider": bool(direct_fallback_ready and not any_ok and not headless_ok),
         "checks": checks,
     }
+    if _SOLVER_GATE and _SOLVER_GATE.enabled:
+        payload["solver"] = _SOLVER_GATE.status()
+    return payload
 
 
 def _headless_health_ok() -> bool:
@@ -1415,16 +2017,110 @@ def _headless_health_ok() -> bool:
     try:
         url = HEADLESS_SEARCH_URL.rsplit("/", 1)[0].rstrip("/") + "/healthz"
         response = httpx.get(url, timeout=2.0)
-        return response.status_code == 200
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        return isinstance(payload, dict) and payload.get("status") == "ok"
     except Exception:
         return False
 
 
+def _character_age_naver_refinement(request: SearchRequest, dispatches: List[Dict[str, Any]]) -> tuple:
+    """CSE를 쓸 수 없으면 같은 검색 인스턴스에서 등장인물 단서를 다시 찾는다."""
+    match = CHARACTER_AGE_QUERY.fullmatch(request.query)
+    if request.purpose != "character_age_probe" or not match:
+        return "", None
+    cse_missing = any(
+        any(
+            entry.get("engine") == "google cse" and entry.get("reason") not in {"priority_reserve", "min_interval"}
+            for entry in dispatch.get("optional_skipped") or []
+        )
+        or any(
+            (entry[0] if isinstance(entry, (tuple, list)) and entry else entry) == "google cse"
+            for entry in dispatch.get("optional_unresponsive_engines") or []
+        )
+        for dispatch in dispatches
+    )
+    if not cse_missing:
+        return "", None
+    character, age = match.groups()
+    return f"{character} {age}세 본작 웹소설", character_age_protagonist_pattern(character, age)
+
+
+def _loopback(peer: Request | None) -> bool:
+    return bool(peer and peer.client and peer.client.host in {"127.0.0.1", "::1"})
+
+
+def _canary_payload(body):
+    return (isinstance(body, dict) and set(body) == {"query", "num_results", "purpose", "run_id"}
+            and body["query"] == "전지적 독자 시점" and type(body["num_results"]) is int
+            and body["num_results"] == 5 and body["purpose"] == "official_title_verify"
+            and isinstance(body["run_id"], str) and re.fullmatch(r"w50-canary-[A-Za-z0-9_-]+", body["run_id"]) is not None)
+
+
+@app.post("/internal/naver-canary")
+async def naver_canary(request: Request):
+    if not _loopback(request):
+        raise HTTPException(403, "loopback only")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "invalid canary") from None
+    if not _canary_payload(body):
+        raise HTTPException(400, "invalid canary")
+    started = time.monotonic_ns()
+    request_id = uuid.uuid4().hex
+    result = await asyncio.to_thread(
+        _call_headless_search, **body, timeout=8.0, budget_limited=True, origin="canary",
+        canary_bypass_cache=True, search_request_id=request_id)
+    items = _normalize_headless_items(result, body["query"], body["purpose"])
+    elapsed = (time.monotonic_ns() - started) / 1e6
+    fields = {k: result.get(k) for k in ("http_status", "nav_http_status", "cached", "provider",
+                                        "engine", "raw_total", "attempt_id", "error", "diagnostics")}
+    return dict(fields, normalized_count=len(items), elapsed_ms=elapsed, search_request_id=request_id,
+                run_id=body["run_id"], shard=_headless_shard(),
+                degraded=(_headless_degraded(result) or not items or elapsed >= 8000),
+                deadline_exceeded=bool(result.get("deadline_exceeded")))
+
+
+async def _canary_peer(peer: Request):
+    # Pydantic이 자료형을 바꾸거나 추가 필드를 제거하기 전에 원래 자료형과 키를 확인한다.
+    if not _loopback(peer):
+        return False
+    try:
+        return _canary_payload(await peer.json())
+    except ValueError:
+        return False
+
+
 @app.post("/mcp/search")
-def mcp_search(request: SearchRequest) -> Dict[str, Any]:
+def mcp_search(request: SearchRequest, bypass: bool = Depends(_canary_peer)) -> Dict[str, Any]:
+    try:
+        return _mcp_search(request, canary_bypass_cache=bypass is True)
+    finally:
+        # HTTP 502로 종료한 전송에서도 관측된 제한을 보존한다.
+        if _SOLVER_GATE and _SOLVER_GATE.enabled:
+            _SOLVER_GATE.flush_if_due()
+
+
+def _mcp_search(request: SearchRequest, *, canary_bypass_cache=False) -> dict[str, Any]:
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="query is required")
 
+    started = time.monotonic()
+    budget = _optional_env_float("MCP_BRIDGE_TOTAL_SEARCH_BUDGET_SEC", MCP_BRIDGE_TOTAL_SEARCH_BUDGET_SEC, 0.1, 300)
+    deadline = started + budget
+    partial_timeout_reason = ""
+
+    def retry_after(delay: float) -> bool:
+        nonlocal partial_timeout_reason
+        if deadline - time.monotonic() <= delay:
+            partial_timeout_reason = "searxng_retry_budget_exhausted"
+            return False
+        time.sleep(delay)
+        return True
+
+    search_request_id = uuid.uuid4().hex[:12]
     num_results = request.num_results or DEFAULT_NUM_RESULTS
     params = {"q": request.query, "format": "json", "safesearch": "0", "pageno": "1"}
     default_language = os.getenv("MCP_SEARCH_LANGUAGE", "ko-KR").strip()
@@ -1445,7 +2141,15 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
     retry_on_empty = _env_bool("MCP_SEARCH_RETRY_ON_EMPTY", True)
     soft_fail = _env_bool("MCP_SEARCH_SOFT_FAIL", True)
     timeout_sec = float(os.getenv("MCP_SEARCH_TIMEOUT_SEC", "20"))
-    endpoint_candidates = _active_searchxng_urls()
+    all_candidates = (
+        [(os.getenv("SEARCHXNG_URL") or SEARCHXNG_URL).strip().rstrip("/")]
+        if request.cse_only else _active_searchxng_urls(deadline=deadline)
+    )
+    gate = _SOLVER_GATE
+    endpoint_candidates = all_candidates
+    dropped_endpoints = []
+    if gate and gate.enabled and not request.cse_only:
+        endpoint_candidates, dropped_endpoints = gate.gated_endpoints(all_candidates)
     # 기본 엔진을 명시해 인스턴스 기본값(yahoo/wikidata 등) 유입을 방지한다.
     # presearch는 access denied가 반복되어 모든 검색을 degraded로 만들 수 있어 기본값에서 제외한다.
     # CAPTCHA가 잦은 startpage/duckduckgo/brave는 기본값에서 제외한다.
@@ -1460,6 +2164,32 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         os.getenv("MCP_SEARCH_FALLBACK_ENGINES", _default_fallback).strip(),
         _default_fallback,
     )
+    optional_engines = _optional_engine_names()
+    openserp_google_url = os.getenv("MCP_OPENSERP_GOOGLE_URL", "").strip()
+    if openserp_google_url:
+        primary_engines = _drop_engines(primary_engines, _SEARXNG_GOOGLE_ENGINES)
+        fallback_engines = _drop_engines(fallback_engines, _SEARXNG_GOOGLE_ENGINES)
+    if request.cse_only:
+        if "google cse" not in primary_engines.split(","):
+            raise HTTPException(status_code=503, detail="Google CSE is not enabled on the primary search instance")
+        if request.source_receipt is not None:
+            raise HTTPException(status_code=422, detail="CSE-only search does not accept a direct-search receipt")
+        max_retries = 0
+        max_pages = 1
+        primary_engines = "google cse"
+        optional_engines = {"google cse"}
+    dispatches: List[Dict[str, Any]] = []
+    purpose_key = _purpose_key(request.purpose)
+    cse_priority = request.cse_only or purpose_key in _CSE_PRIORITY_PURPOSES
+    if (
+        not request.cse_only
+        and purpose_key == "title_anchor_official_probe"
+        and _env_bool("MCP_SEARCH_CSE_PRIORITY_ONLY")
+        and _CSE_NOVELPIA_SINGLE_TERM_PROBE.fullmatch(request.query.strip())
+    ):
+        # 범위가 좁은 조회는 기본 엔진 결과를 유지하고 호출 간격에 제한이 있는 CSE는 아껴 둔다.
+        cse_priority = False
+    health_check = not request.cse_only and purpose_key == "health_check"
 
     # SearXNG botdetection은 X-Forwarded-For / X-Real-IP 헤더가 없으면 에러/차단을 유발할 수 있음.
     # 실제 브라우저 UA 로테이션으로 업스트림 검색엔진 차단 회피
@@ -1473,6 +2203,7 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
     data: Dict[str, Any] = {}
     attempts = 0
     possible_throttle = False
+    throttled_endpoints = set()
     retry_errors: List[str] = []
     used_endpoint = endpoint_candidates[0] if endpoint_candidates else SEARCHXNG_URL.rstrip("/")
     local_endpoint = used_endpoint
@@ -1480,15 +2211,26 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
 
     _local_degraded = False  # 로컬 인스턴스에서 연속 저하 감지
     pages_fetched = 0
+    raw_items: List[Dict[str, Any]] = []
+    filtered_items: List[Dict[str, Any]] = []
     filtered_out_items: List[Dict[str, Any]] = []
     filter_reason_counts: Dict[str, int] = {}
 
     for attempt in range(max_retries + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            partial_timeout_reason = "searxng_budget_exhausted"
+            break
         attempts = attempt + 1
+        raw_items = []
+        filtered_items = []
+        filtered_out_items = []
+        filter_reason_counts = {}
+        pages_fetched = 0
         # 재시도 전략:
-        # 1) local + primary engines
-        # 2) local + fallback engines (단, 로컬 저하면 즉시 remote로 전환)
-        # 3+) remote endpoints 라운드로빈 (엔진 미지정 — 원격 인스턴스 기본 엔진 사용)
+        # 1) 로컬 인스턴스의 기본 엔진을 사용한다.
+        # 2) 로컬 보조 엔진을 시도한다. 로컬 검색 품질이 떨어졌으면 바로 원격으로 전환한다.
+        # 원격 기본 엔진은 bridge가 엔진 목록을 제어할 필요가 없는 경우에만 사용한다.
         if attempt == 0:
             used_endpoint = local_endpoint
         elif attempt == 1 and not _local_degraded:
@@ -1500,12 +2242,14 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
                 used_endpoint = remote_candidates[ridx]
             else:
                 used_endpoint = local_endpoint
+        if attempt and gate and gate.enabled:
+            # 직전 시도에서 새로 403·429가 발생한 경우에도 쓸 수 있는 후보를 먼저 고른다.
+            eligible, dropped_endpoints = gate.gated_endpoints(all_candidates)
+            if eligible and used_endpoint not in eligible:
+                used_endpoint = eligible[0]
         req_params = dict(params)
-        if used_endpoint == local_endpoint:
-            if attempt == 0 and primary_engines:
-                req_params["engines"] = primary_engines
-            elif attempt > 0 and fallback_engines:
-                req_params["engines"] = fallback_engines
+        if used_endpoint == local_endpoint or optional_engines or openserp_google_url:
+            req_params["engines"] = primary_engines if attempt == 0 else fallback_engines
         # 원격 인스턴스에서는 site: 접두어를 제거한 단순 쿼리 사용
         # (공개 인스턴스는 site: 연산자 지원이 불안정할 수 있음)
         if used_endpoint != local_endpoint and "site:" in req_params.get("q", ""):
@@ -1514,23 +2258,14 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
             if _clean_q:
                 req_params["q"] = _clean_q
         try:
-            response = httpx.get(
-                f"{used_endpoint.rstrip('/')}/search",
-                params=req_params,
-                headers=headers,
-                timeout=timeout_sec,
+            response_data = _dispatch_searxng_page(
+                used_endpoint, req_params, headers, min(timeout_sec, remaining), optional_engines, attempts, dispatches,
+                cse_priority=cse_priority, health_check=health_check, dropped_endpoints=dropped_endpoints,
             )
-            status = int(response.status_code)
-            if status in _RETRYABLE_SEARCH_STATUS:
-                possible_throttle = True
-                _mark_endpoint_backoff(used_endpoint, status_code=status)
-                if attempt < max_retries:
-                    retry_errors.append(f"http:{status}")
-                    sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
-                    time.sleep(sleep_sec)
-                    continue
-            response.raise_for_status()
-            data = response.json() if response.content else {}
+            if response_data is None:
+                data = {"errors": ["no_eligible_searxng_engines"]}
+                break
+            data = response_data
         except httpx.HTTPError as exc:
             # 원인을 파악할 수 있게 stderr에 세부 내용을 남긴다.
             try:
@@ -1541,7 +2276,9 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
                 )
             except Exception:
                 pass
-            retry_errors.append(str(exc))
+            retry_errors.append(str(exc) or type(exc).__name__)
+            if isinstance(exc, httpx.TimeoutException) and time.monotonic() >= deadline:
+                partial_timeout_reason = "searxng_budget_exhausted"
             status_code = None
             if isinstance(exc, httpx.HTTPStatusError):
                 status_code = int(exc.response.status_code)
@@ -1551,19 +2288,21 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
                 _mark_endpoint_backoff(used_endpoint, status_code=status_code)
                 retry_errors.append("http:404(search_api_unsupported)")
                 sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
-                time.sleep(sleep_sec)
-                continue
-            if status_code in _RETRYABLE_SEARCH_STATUS and attempt < max_retries:
+                if retry_after(sleep_sec):
+                    continue
+            if status_code in _RETRYABLE_SEARCH_STATUS:
                 possible_throttle = True
+                throttled_endpoints.add(used_endpoint)
                 _mark_endpoint_backoff(used_endpoint, status_code=status_code)
-                sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
-                time.sleep(sleep_sec)
-                continue
+                if attempt < max_retries:
+                    sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
+                    if retry_after(sleep_sec):
+                        continue
             if attempt < max_retries and isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
                 _mark_endpoint_backoff(used_endpoint, status_code=status_code, exc=exc)
                 sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
-                time.sleep(sleep_sec)
-                continue
+                if retry_after(sleep_sec):
+                    continue
             if soft_fail:
                 data = {
                     "results": [],
@@ -1571,11 +2310,24 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
                     "unresponsive_engines": [],
                 }
                 break
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            _log_search_diagnostic(
+                {
+                    "search_request_id": search_request_id,
+                    "results": [],
+                    "degraded": True,
+                    "engine_errors": retry_errors[-5:],
+                    "search_dispatches": dispatches,
+                },
+                request,
+                started,
+            )
+            raise HTTPException(
+                status_code=502, detail=str(exc), headers={"X-Search-Request-Id": search_request_id},
+            ) from exc
 
-        # 1페이지가 비한국어/브릿지 필터로 비거나, accepted 결과가 부족해도
-        # 짧은 추가 페이지를 훑어 관련 결과를 보충한다. 과도한 page/retry는
-        # direct/headless fallback 진입을 늦춰 큰 런의 flush를 막을 수 있다.
+        # 첫 페이지에서 언어나 브리지 필터로 결과가 부족해지면 몇 페이지만 더 확인한다.
+        # 페이지나 재시도가 많아지면 직접 검색과 브라우저 검색이 늦어져 대규모 실행에서
+        # 결과 저장이 밀릴 수 있다.
         raw_items = list(data.get("results", []) or [])
         if _query_has_hangul:
             filtered_items, _removed_items, _removed_counts = _filter_korean_noise(
@@ -1592,29 +2344,36 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
 
         if max_pages > 1 and (len(filtered_items) < num_results or all_filtered_first_page):
             for page_no in range(2, max_pages + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    partial_timeout_reason = "searxng_page_budget_exhausted"
+                    break
                 page_params = dict(req_params)
                 page_params["pageno"] = str(page_no)
                 try:
-                    page_response = httpx.get(
-                        f"{used_endpoint.rstrip('/')}/search",
-                        params=page_params,
-                        headers=headers,
-                        timeout=timeout_sec,
+                    page_data = _dispatch_searxng_page(
+                        used_endpoint, page_params, headers, min(timeout_sec, remaining), optional_engines, attempts, dispatches,
+                        health_check=health_check,
                     )
-                    if int(page_response.status_code) in _RETRYABLE_SEARCH_STATUS:
+                except httpx.HTTPError as exc:
+                    if isinstance(exc, httpx.TimeoutException) and time.monotonic() >= deadline:
+                        partial_timeout_reason = "searxng_page_budget_exhausted"
+                    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    if status in _RETRYABLE_SEARCH_STATUS:
                         possible_throttle = True
-                        retry_errors.append(f"page{page_no}:http:{int(page_response.status_code)}")
-                        # 1페이지 raw가 전부 필터된 경우에는 다음 페이지를 더 훑어본다.
-                        if all_filtered_first_page and page_no < max_pages:
-                            continue
-                        break
-                    page_response.raise_for_status()
-                    page_data = page_response.json() if page_response.content else {}
-                except Exception as exc:
-                    retry_errors.append(f"page{page_no}:{exc}")
-                    if all_filtered_first_page and page_no < max_pages:
+                        _mark_endpoint_backoff(used_endpoint, status_code=status)
+                    reason = f"http:{status}" if status is not None else type(exc).__name__
+                    data["errors"] = [*(data.get("errors") or []), f"page{page_no}:{reason}"]
+                    if all_filtered_first_page and page_no < max_pages and status not in {403, 429}:
                         continue
                     break
+                if page_data is None:
+                    break
+                for key in ("unresponsive_engines", "optional_unresponsive_engines", "errors"):
+                    if page_data.get(key):
+                        merged = list(data.get(key) or [])
+                        merged.extend(entry for entry in page_data[key] if entry not in merged)
+                        data[key] = merged
 
                 page_raw_items = list(page_data.get("results", []) or [])
                 if not page_raw_items:
@@ -1642,7 +2401,6 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         data = dict(data or {})
         data["results"] = filtered_items
 
-        raw_results = raw_items
         unresponsive_engines = data.get("unresponsive_engines") or []
         engine_errors = data.get("errors") or []
         degraded = bool(unresponsive_engines) or bool(engine_errors)
@@ -1651,8 +2409,11 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         # 로컬 인스턴스에서 저하/빈결과 감지 시 → 다음 시도부터 원격으로 전환
         if used_endpoint == local_endpoint and (degraded or (empty_result and possible_throttle)):
             _local_degraded = True
+        # 다른 주소의 실패나 필터로 인한 0건을 이 주소의 제한으로 기록하지 않는다.
+        if gate and gate.enabled and not raw_items and used_endpoint in throttled_endpoints:
+            gate.observe_soft_throttle(used_endpoint)
 
-        # 한국어 질의에서 naver 단독 무결과일 때는 1회 fallback 엔진으로 재시도한다.
+        # 한국어 질의에 네이버만 사용해 결과가 없으면 보조 엔진으로 한 번 더 검색한다.
         if (
             empty_result
             and _query_has_hangul
@@ -1662,29 +2423,87 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
             and max_retries > 0
         ):
             sleep_sec = max(0.05, backoff_ms / 1000.0)
-            time.sleep(sleep_sec)
-            continue
+            if retry_after(sleep_sec):
+                continue
+            break
         if empty_result and retry_on_empty and attempt < max_retries:
             # 200 + 빈 결과가 연속될 때, 엔진 지연/차단 가능성을 고려해 짧게 재시도
             if degraded:
                 possible_throttle = True
+                throttled_endpoints.add(used_endpoint)
             if degraded or possible_throttle:
                 sleep_sec = (backoff_ms / 1000.0) * (attempt + 1)
-                time.sleep(sleep_sec)
-                continue
+                if retry_after(sleep_sec):
+                    continue
         break
-
-    raw_items = raw_items if 'raw_items' in locals() else list(data.get("results", []) or [])
-    filtered_items = filtered_items if 'filtered_items' in locals() else list(data.get("results", []) or [])
 
     _unresponsive = data.get("unresponsive_engines") or []
     _engine_errors = data.get("errors") or []
     degraded = bool(_unresponsive) or bool(_engine_errors)
+    optional_unresponsive = list(data.get("optional_unresponsive_engines") or [])
+    searxng_skipped = not dispatches or (dispatches[-1]["status"] == "skipped" and pages_fetched == 0)
+    refinement_query, character_evidence = _character_age_naver_refinement(request, dispatches)
+    same_shard_character_age_recovered = False
+    if not request.cse_only and refinement_query and "naver" in primary_engines.split(","):
+        def supports_character_age(row):
+            return bool(character_evidence.search(str(row.get("content") or "")))
+
+        remaining = min(deadline, started + timeout_sec) - time.monotonic()
+        if remaining >= 0.1 and not any(supports_character_age(row) for row in filtered_items):
+            try:
+                refinement_data = _dispatch_searxng_page(
+                    local_endpoint, {**params, "q": refinement_query, "engines": "naver"}, headers,
+                    remaining, set(), attempts, dispatches, refinement=True,
+                )
+            except httpx.HTTPError:
+                refinement_data = None
+            refinement_raw = list((refinement_data or {}).get("results") or [])
+            refinement_rows, refinement_removed, refinement_reasons = _filter_korean_noise(
+                request.query, refinement_raw, request.purpose,
+            )
+            supported = [row for row in refinement_rows if supports_character_age(row)]
+            raw_items = _dedupe_search_items(raw_items + refinement_raw)
+            filtered_out_items.extend(refinement_removed)
+            _merge_count_map(filter_reason_counts, refinement_reasons)
+            if supported:
+                filtered_items = _dedupe_by_url(supported + filtered_items)
+                same_shard_character_age_recovered = True
+    if openserp_google_url:
+        configured_timeout = _optional_env_float("MCP_OPENSERP_GOOGLE_TIMEOUT_SEC", 5, 0.1, 30)
+        openserp_timeout = min(configured_timeout, min(deadline, started + timeout_sec) - time.monotonic())
+        openserp_items = _dispatch_openserp_google(
+            openserp_google_url, request.query, num_results, openserp_timeout, dispatches,
+        )
+        if deadline - time.monotonic() < 0.1 and any(
+            skip["reason"] == "deadline" for skip in dispatches[-1].get("optional_skipped", [])
+        ):
+            partial_timeout_reason = "openserp_budget_exhausted"
+        optional_unresponsive.extend(dispatches[-1].get("optional_unresponsive_engines", []))
+        if openserp_items:
+            openserp_filtered = openserp_items
+            if _query_has_hangul:
+                openserp_filtered, removed, reasons = _filter_korean_noise(
+                    request.query, openserp_items, request.purpose,
+                )
+                filtered_out_items.extend(removed)
+                _merge_count_map(filter_reason_counts, reasons)
+            raw_items = _dedupe_search_items(raw_items + openserp_items)
+            filtered_items = _dedupe_search_items([
+                item for pair in zip_longest(filtered_items, openserp_filtered)
+                for item in pair if item is not None
+            ])
     headless_used = False
     headless_reason = ""
     headless_count = 0
+    headless_raw_total = None
     headless_blocked = False
     headless_error = ""
+    headless_errors: List[str] = []
+    headless_timeout_count = 0
+    browser_budget_exhausted = False
+    browser_timeout = 0.0
+    headless_payload = {}
+    headless_diagnostics: List[Dict[str, Any]] = []
     direct_search_used = False
     direct_search_reason = ""
     direct_search_count = 0
@@ -1693,7 +2512,7 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
     direct_search_attempted_providers: List[str] = []
     direct_search_errors: List[str] = []
 
-    fallback_reason = _headless_fallback_reason(
+    fallback_reason = "" if request.cse_only or openserp_google_url or searxng_skipped else _headless_fallback_reason(
         request=request,
         filtered_items=filtered_items,
         raw_items=raw_items,
@@ -1705,9 +2524,46 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
     )
     if fallback_reason:
         headless_reason = fallback_reason
-        headless_payload = _call_headless_search(request.query, num_results, request.purpose)
+        remaining = deadline - time.monotonic()
+        browser_budget_exhausted = remaining <= MIN_BROWSER_BUDGET_SEC
+        if browser_budget_exhausted:
+            partial_timeout_reason = "browser_budget_exhausted"
+    if fallback_reason and not browser_budget_exhausted:
+        configured_timeout = _optional_env_float("MCP_BRIDGE_BROWSER_TIMEOUT_SEC", 45.0, 0.1, 300)
+        browser_timeout = min(configured_timeout, remaining)
+        headless_payload = _call_headless_search(
+            request.query, num_results, request.purpose, timeout=browser_timeout, budget_limited=remaining < configured_timeout,
+            search_request_id=search_request_id, run_id=request.run_id,
+            origin="mcp_search", canary_bypass_cache=canary_bypass_cache,
+        )
         headless_blocked = bool(headless_payload.get("blocked"))
+        if gate and gate.enabled:
+            from .solver_gate import observe_browser_response
+
+            observe_browser_response(gate, headless_payload)
         headless_error = str(headless_payload.get("error") or "")
+        headless_errors = list(headless_payload.get("errors") or [])
+        if headless_payload.get("deadline_exceeded"):
+            browser_budget_exhausted = True
+            headless_timeout_count = 1
+            headless_raw_total = headless_payload.get("raw_total")
+            partial_timeout_reason = "browser_deadline_exceeded"
+            headless_error = headless_error or "deadline_exceeded"
+        elif headless_payload.get("transport_timeout"):
+            headless_timeout_count = 1
+            browser_budget_exhausted = time.monotonic() >= deadline
+            partial_timeout_reason = "browser_transport_timeout"
+        else:
+            headless_raw_total = headless_payload.get("raw_total")
+            headless_timeout_count = sum(bool(re.search(r"timeout|timed out", str(error), re.I))
+                                         for error in (headless_errors or [headless_error]))
+            if headless_timeout_count:
+                partial_timeout_reason = "browser_provider_timeout"
+        if not headless_error and headless_errors:
+            headless_error = "; ".join(map(str, headless_errors))[:500]
+        diagnostics = headless_payload.get("diagnostics")
+        if isinstance(diagnostics, list):
+            headless_diagnostics = [item for item in diagnostics if isinstance(item, dict)]
         headless_items = _normalize_headless_items(headless_payload, request.query, request.purpose)
         headless_count = len(headless_items)
         headless_used = True
@@ -1728,7 +2584,9 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
     direct_search_pre_raw_total = len(raw_items)
     direct_search_pre_accepted_total = len(filtered_items)
     direct_search_source_receipt_sha256 = ""
-    if _env_bool("MCP_DIRECT_SEARCH_EXACT_TITLE_ONLY", False):
+    if request.cse_only:
+        direct_reason = ""
+    elif _env_bool("MCP_DIRECT_SEARCH_EXACT_TITLE_ONLY", False):
         if _purpose_key(request.purpose) == "official_title_verify":
             direct_search_source_receipt_sha256 = _run_direct_source_binding_digest(request)
         direct_reason = _run_exact_title_direct_fallback_reason(
@@ -1747,9 +2605,11 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
             possible_throttle=possible_throttle,
             num_results=num_results,
         )
-    if direct_reason:
+    if direct_reason and time.monotonic() >= deadline and not partial_timeout_reason:
+        partial_timeout_reason = "direct_search_budget_exhausted"
+    if direct_reason and not searxng_skipped and not partial_timeout_reason:
         direct_search_reason = direct_reason
-        direct_payload = _call_direct_search_fallback(request.query, num_results, request.purpose)
+        direct_payload = _call_direct_search_fallback(request.query, num_results, request.purpose, deadline=deadline)
         direct_items = []
         for item in (direct_payload.get("results") or []):
             if not isinstance(item, dict):
@@ -1784,6 +2644,14 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         except Exception:
             pass
 
+    if gate and gate.enabled and SOLVER_PAGE_FACTORY is not None:
+        from .solver_gate import run_solver_for_route
+
+        for route, _ in gate.blocked_routes():
+            if time.monotonic() >= deadline:
+                break
+            run_solver_for_route(gate, route, deadline=deadline, page_factory=SOLVER_PAGE_FACTORY)
+
     results: List[Dict[str, Any]] = []
     # 요청한 개수만큼만 반환 (SearXNG가 더 많이 반환할 수 있음)
     for item in filtered_items[:num_results]:
@@ -1800,9 +2668,26 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
                 "official_detail_verification_state": "hold_pending_normal_fetch_redirect",
             })
         results.append(result_item)
-    fallback_recovered = bool((headless_used and headless_count > 0) or (direct_search_used and direct_search_count > 0))
+    fallback_recovered = bool(
+        same_shard_character_age_recovered or (headless_used and headless_count > 0)
+        or (direct_search_used and direct_search_count > 0)
+    )
     degraded_recovered = bool((degraded or possible_throttle) and fallback_recovered and results)
-    return {
+    optional_used = {name for dispatch in dispatches for name in dispatch.get("optional_used", [])}
+    optional_skipped = [
+        {**entry, "attempt": dispatch["attempt"], "page": dispatch["page"]}
+        for dispatch in dispatches for entry in dispatch.get("optional_skipped", [])
+    ]
+    final_first_page = next((
+        dispatch for dispatch in reversed(dispatches)
+        if dispatch["provider"] == "searxng" and dispatch["page"] == 1
+        and "character_age_refinement_query" not in dispatch
+    ), {})
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 and direct_search_errors and not partial_timeout_reason:
+        partial_timeout_reason = "direct_search_budget_exhausted"
+    payload = {
+        "search_request_id": search_request_id,
         "query": request.query,
         "results": results,
         "total": len(filtered_items),
@@ -1813,22 +2698,43 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         "lang_filter_reasons": filter_reason_counts,
         "attempts": attempts,
         "retry_count": max(0, attempts - 1),
+        "retry_errors": retry_errors,
         "pages_fetched": pages_fetched,
         "possible_throttle": possible_throttle,
-        "degraded": degraded,
-        "engines": (fallback_engines if attempts > 1 else primary_engines),
+        "degraded": (degraded or bool(partial_timeout_reason)
+                     or (headless_used and _headless_degraded(headless_payload))
+                     or (canary_bypass_cache and not results)),
+        "partial": bool(partial_timeout_reason) or (degraded and bool(results)),
+        "total_search_budget_ms": round(budget * 1000),
+        "remaining_budget_ms": max(0, round(remaining * 1000)),
+        "partial_timeout_reason": partial_timeout_reason,
+        "browser_budget_exhausted": browser_budget_exhausted,
+        "browser_timeout_ms": round(browser_timeout * 1000),
+        "attempt_id": headless_payload.get("attempt_id"),
+        "run_id": request.run_id,
+        "deadline_exceeded": bool(headless_payload.get("deadline_exceeded")),
+        "engines": ",".join(final_first_page.get("sent_engines") or []),
         "requested_language": default_language,
         "request_accept_language": headers.get("Accept-Language", ""),
         "provider_url": used_endpoint,
         "provider_candidates": endpoint_candidates,
         "unresponsive_engines": _unresponsive if isinstance(_unresponsive, list) else [],
+        "optional_unresponsive_engines": optional_unresponsive,
+        "optional_engines_used": sorted(optional_used),
+        "optional_engines_skipped": optional_skipped,
+        "search_dispatches": dispatches,
         "engine_errors": _engine_errors if isinstance(_engine_errors, list) else retry_errors[-5:],
         "headless_used": headless_used,
         "headless_reason": headless_reason,
         "headless_count": headless_count,
+        "headless_raw_total": headless_raw_total,
         "headless_blocked": headless_blocked,
         "headless_error": headless_error,
+        "headless_errors": headless_errors,
+        "headless_timeout_count": headless_timeout_count,
+        "headless_diagnostics": headless_diagnostics,
         "fallback_recovered": fallback_recovered,
+        "same_shard_character_age_recovered": same_shard_character_age_recovered,
         "degraded_recovered": degraded_recovered,
         "direct_search_used": direct_search_used,
         "direct_search_binding_verified": bool(direct_search_source_receipt_sha256),
@@ -1844,6 +2750,10 @@ def mcp_search(request: SearchRequest) -> Dict[str, Any]:
         "direct_search_attempted_providers": direct_search_attempted_providers,
         "direct_search_errors": direct_search_errors,
     }
+    if request.cse_only:
+        payload["cse_only"] = True
+    _log_search_diagnostic(payload, request, started)
+    return payload
 
 
 def _extract_domain(url: str) -> str:
@@ -1858,7 +2768,7 @@ def _extract_domain(url: str) -> str:
 
 def _html_to_text(html: str, max_length: int = 0) -> str:
     """HTML → 순수 텍스트 추출 (경량, 외부 의존성 없음)
-    
+
     max_length=0 이면 길이 제한 없음 (전문 반환).
     """
     # script, style 태그 제거
@@ -1946,7 +2856,7 @@ _MAX_FANART_RAW_HTML_BYTES = 2 * 1024 * 1024
 
 
 def _is_munpia_official_detail_shell(url: str, info: Dict[str, Any]) -> bool:
-    """Identify the generic JS shell returned for an exact Munpia detail page."""
+    """문피아 작품 상세 페이지에서 본문 없이 자바스크립트 실행용 틀만 왔는지 확인한다."""
     return bool(
         _MUNPIA_OFFICIAL_DETAIL_URL.fullmatch(url)
         and str(info.get("title") or "").strip().casefold() == "novel - munpia"
@@ -1956,7 +2866,7 @@ def _is_munpia_official_detail_shell(url: str, info: Dict[str, Any]) -> bool:
 
 
 def _has_munpia_official_detail_content(info: Dict[str, Any]) -> bool:
-    """Require a parsed work identity before accepting a shell retry."""
+    """다시 받은 페이지에서 작품 식별 정보를 읽을 수 있을 때만 결과를 채택한다."""
     return bool(
         info.get("page_type") == "novel_page"
         and info.get("content_status") == "active"
@@ -1969,7 +2879,7 @@ def _has_munpia_official_detail_content(info: Dict[str, Any]) -> bool:
 def _fetch_transport_provenance(
     requested_url: str, final_url: Any, method: str, status_code: Any,
 ) -> Dict[str, Any]:
-    """Expose the observed destination of one successful page fetch."""
+    """페이지 요청에 성공했을 때 확인한 최종 도착 주소를 반환한다."""
     if not isinstance(final_url, str) or not final_url.strip():
         return {}
     if method not in {"crawl4ai", "httpx"}:
@@ -1996,7 +2906,7 @@ def _fetch_transport_provenance(
 def _munpia_official_detail_transport_receipt(
     requested_url: str, final_url: Any, method: str, status_code: Any,
 ) -> Dict[str, Any]:
-    """Expose only transport provenance for one exact Munpia novel detail."""
+    """지정한 문피아 작품 상세 페이지 한 건의 전송 경로만 반환한다."""
     if not _MUNPIA_OFFICIAL_DETAIL_URL.fullmatch(requested_url):
         return {}
     if not isinstance(final_url, str) or final_url != requested_url:
@@ -2044,24 +2954,35 @@ def _fanart_raw_html_receipt(
     }
 
 
-def _crawl4ai_fetch(url: str, max_length: int = 0) -> Optional[Dict[str, Any]]:
-    """Crawl4AI Docker 서비스를 호출하여 페이지 마크다운을 획득한다.
+def _fetch_log_text(message: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", " ".join(message.splitlines()))
 
-    max_length=0 이면 길이 제한 없음 (전문 반환).
 
-    Returns:
-        성공 시 markdown·기존 추출용 html과 원본 HTML·최종 URL·상태 metadata dict,
-        실패 시 None.
+def _fetch_log(trace_tag: str, message: str) -> None:
+    try:
+        print(_fetch_log_text(f"{trace_tag} {message}"), file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _crawl4ai_fetch(url: str, max_length: int = 0, *, trace_tag: str = "",
+                    trace: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Crawl4AI 컨테이너에서 페이지 마크다운을 가져온다.
+
+    max_length가 0이면 전문을 반환한다.
+
+    성공하면 마크다운, 추출용 HTML, 원본 HTML, 최종 URL과 상태 정보를 사전으로 반환한다. 실패하면 None을 반환한다.
     """
+    if trace is None:
+        trace = {}
     crawl4ai_url = CRAWL4AI_URL.rstrip("/")
 
-    # ── JS 헤비 사이트 감지: text_mode=False로 전환 + 추가 대기 ──
+    # 자바스크립트 의존도가 높은 사이트는 텍스트 전용 모드를 끄고 더 기다린다.
     _JS_HEAVY_DOMAINS = ("novelpia.com", "kakaopage.com", "page.kakao.com", "series.naver.com", "munpia.com")
     _is_js_heavy = any(d in url for d in _JS_HEAVY_DOMAINS)
 
-    # ── wait_until 전략 ──
-    # 현대 웹사이트 대부분은 광고/트래킹/웹소켓 등으로 networkidle에 도달 불가.
-    # 기본값을 domcontentloaded로 하고, delay_before_return_html로 JS 렌더링 대기.
+    # 광고나 웹소켓 때문에 networkidle 상태가 되지 않는 경우가 많다.
+    # domcontentloaded 이후 delay_before_return_html만큼 렌더링을 기다린다.
     _delay = 5 if _is_js_heavy else 3  # JS 헤비 사이트는 5초, 일반 3초
 
     # ── 1) /crawl 엔드포인트 호출 ──
@@ -2094,81 +3015,67 @@ def _crawl4ai_fetch(url: str, max_length: int = 0) -> Optional[Dict[str, Any]]:
             json=payload,
             timeout=90.0 if _is_js_heavy else 60.0,
         )
+        trace["crawl4ai_http_status"] = getattr(resp, "status_code", None)
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
-        try:
-            print(
-                f"[mcp-bridge][crawl4ai] /crawl request failed: {url} → {exc!r}",
-                file=sys.stderr, flush=True,
-            )
-        except Exception:
-            pass
+        trace["crawl4ai_error"] = _fetch_log_text(type(exc).__name__)
+        _fetch_log(trace_tag, f"[mcp-bridge][crawl4ai] /crawl request failed: {url} → {exc!r}")
         return None
 
     # ── 2) 응답 파싱 ──
     # Crawl4AI /crawl 은 결과를 results[] 배열로 반환한다.
-    results = data if isinstance(data, list) else data.get("results", data.get("result", []))
+    results = data.get("results", data.get("result", [])) if isinstance(data, dict) else data
     if isinstance(results, dict):
         results = [results]
-    if not results:
+    if isinstance(results, list) and not results:
+        trace["crawl4ai_error"] = "empty_results"
+        _fetch_log(trace_tag, f"[mcp-bridge][crawl4ai] crawl unsuccessful: {url} → empty_results")
         return None
 
-    first = results[0] if isinstance(results, list) else results
-    if not first.get("success", False):
-        err_msg = first.get("error_message", "unknown")
-        try:
-            print(
-                f"[mcp-bridge][crawl4ai] crawl unsuccessful: {url} → {err_msg}",
-                file=sys.stderr, flush=True,
-            )
-        except Exception:
-            pass
-        return None
+    def unsuccessful(reason: str) -> None:
+        trace["crawl4ai_error"] = reason
+        _fetch_log(trace_tag, f"[mcp-bridge][crawl4ai] crawl unsuccessful: {url} → {reason}")
+
+    first = results[0] if isinstance(results, list) else None
+    if not isinstance(first, dict) or not isinstance(first.get("success"), bool):
+        return unsuccessful("malformed_crawl_result")
+    if first["success"] is not True:
+        error = first.get("error_message")
+        return unsuccessful((_fetch_log_text(error)[:256] if isinstance(error, str) else "") or "unknown")
 
     # 마크다운 추출 — Crawl4AI 0.5.x+ 에서는 markdown이 dict일 수 있음
     md_field = first.get("markdown")
-    markdown = ""
     if isinstance(md_field, dict):
-        # fit_markdown > raw_markdown > markdown_with_citations 순으로 선호
-        markdown = (
-            md_field.get("fit_markdown")
-            or md_field.get("raw_markdown")
-            or md_field.get("markdown_with_citations")
-            or ""
-        )
-    elif isinstance(md_field, str):
-        markdown = md_field
-
-    # 최상위 fit_markdown 필드도 확인 (구버전 호환)
+        candidates = [md_field.get(k) for k in ("fit_markdown", "raw_markdown", "markdown_with_citations")]
+    else:
+        candidates = [md_field]
+    candidates.append(first.get("fit_markdown"))
+    # 우선순위가 낮은 필드도 추출기나 응답에 전달하기 전에 검사한다.
+    html, cleaned = first.get("html"), first.get("cleaned_html")
+    if any(v is not None and not isinstance(v, str) for v in (*candidates, html, cleaned)):
+        return unsuccessful("malformed_crawl_result")
+    markdown = next((v for v in candidates if v), None)
     if not markdown:
-        markdown = first.get("fit_markdown") or ""
-
-    if not markdown:
-        return None
+        return unsuccessful("empty_markdown")
 
     # 길이 제한 (max_length > 0 일 때만)
     if max_length > 0 and len(markdown) > max_length:
         markdown = markdown[:max_length]
 
-    raw_html = first.get("html") or first.get("cleaned_html") or None
+    redirected = first.get("redirected_url")
+    status = first.get("status_code")
 
-    try:
-        print(
-            f"[mcp-bridge][crawl4ai] success: {url}  md_len={len(markdown)}",
-            file=sys.stderr, flush=True,
-        )
-    except Exception:
-        pass
+    _fetch_log(trace_tag, f"[mcp-bridge][crawl4ai] success: {url}  md_len={len(markdown)}")
 
     return {
         "markdown": markdown,
-        "html": raw_html,
-        "original_html": first.get("html"),
-        # CrawlResult.url is the requested URL; only redirected_url describes
-        # the actual response destination. Missing destination fails closed.
-        "final_url": first.get("redirected_url"),
-        "status_code": first.get("status_code"),
+        "html": html or cleaned or None,
+        "original_html": html,
+        # CrawlResult.url은 요청한 주소다. 실제 도착지는 redirected_url에서만 확인하며,
+        # 값이 없으면 최종 주소를 확정하지 않는다.
+        "final_url": redirected if isinstance(redirected, str) else None,
+        "status_code": status if isinstance(status, int) and not isinstance(status, bool) else None,
     }
 
 
@@ -2185,7 +3092,7 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
     """나무위키 페이지에서 작품 정보를 구조적으로 추출 (강화버전)"""
     info: Dict[str, Any] = {}
     info["page_type"] = "wiki"
-    
+
     # 제목 추출 (h1.title 또는 document-title)
     title_match = re.search(r'<title>([^<]+)</title>', html, re.IGNORECASE)
     if title_match:
@@ -2195,9 +3102,9 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
         # 리비전 번호 제거: "(r173 판)" → ""
         raw_title = re.sub(r'\s*\(r\d+\s*판?\)\s*$', '', raw_title).strip()
         info["page_title"] = raw_title
-    
+
     text = _html_to_text(html)  # 전문 추출 (길이 제한 없음)
-    
+
     # ── 약칭 패턴 (5종으로 확대) ──
     _abbreviations: List[str] = []
     _abbrev_patterns = [
@@ -2220,7 +3127,7 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
                     _abbreviations.append(a)
     if _abbreviations:
         info["abbreviations"] = _abbreviations
-    
+
     # ── 작가 패턴 (확대) ──
     _author_patterns = [
         re.compile(r"['\"]?([가-힣A-Za-z0-9_]{2,20})['\"]?\s*작가의"),
@@ -2237,12 +3144,12 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
             ):
                 info["author"] = author_cand
                 break
-    
+
     # ── 장르 패턴 ──
     genre_match = re.search(r'(?:장르|분류)\s*[:\s]\s*([^\n.]{3,40})', text)
     if genre_match:
         info["genre"] = genre_match.group(1).strip()
-    
+
     # ── 연재 상태 ──
     for status_kw, status_val in [
         ("완결", "completed"), ("연재중", "ongoing"), ("연재 중", "ongoing"),
@@ -2251,12 +3158,12 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
         if status_kw in text[:2000]:
             info["serialization_status"] = status_val
             break
-    
+
     # ── 연재 플랫폼 ──
     for platform in ("노벨피아", "문피아", "카카오페이지", "네이버 시리즈", "조아라", "리디북스"):
         if platform in text:
             info.setdefault("platforms", []).append(platform)
-    
+
     # ── 등장인물 추출 (나무위키 '등장인물' 섹션) ──
     _characters: List[str] = []
     # 패턴1: "등장인물" 섹션 이후 이름 패턴
@@ -2277,7 +3184,7 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
                     _characters.append(cn)
     if _characters:
         info["characters"] = _characters[:10]
-    
+
     # ── 화수 정보 ──
     ep_match = re.search(r'(?:총\s*)?([\d,]+)\s*(?:화|회|편|장)', text[:2000])
     if ep_match:
@@ -2285,7 +3192,7 @@ def _extract_namu_wiki_info(html: str) -> Dict[str, Any]:
             info["episode_count"] = int(ep_match.group(1).replace(",", ""))
         except ValueError:
             pass
-    
+
     info["text_preview"] = text  # 전문 반환 (길이 제한 제거)
     return info
 
@@ -2407,8 +3314,8 @@ def _is_munpia_canvas_viewer(url: str, html: str) -> bool:
         or "_scrollCanvas_" not in (html or "")
     ):
         return False
-    # A real HTML body can coexist with layout canvases. Only visible body
-    # candidates outside comments/recommendations should disable the guard.
+    # 본문이 HTML이어도 화면 배치에 캔버스를 쓸 수 있다. 댓글·추천 영역 밖에
+    # 보이는 본문 후보가 있을 때만 캔버스 검사를 해제한다.
     class _HtmlEpisodeBodyProbe(HTMLParser):
         _void_tags = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 
@@ -2513,12 +3420,12 @@ def _is_munpia_canvas_viewer(url: str, html: str) -> bool:
 def _sanitize_munpia_canvas_viewer_text(
     url: str, html: str, text: str, structured_info: Dict[str, Any],
 ) -> tuple[str, Dict[str, Any]]:
-    """Keep a canvas viewer's reader comments out of official episode evidence."""
+    """캔버스 뷰어의 독자 댓글이 공식 회차 근거에 섞이지 않도록 한다."""
     if not _is_munpia_canvas_viewer(url, html):
         return text, structured_info
 
-    # The episode is drawn on canvas. HTML/Markdown can still contain reader
-    # comments, recommendations, and navigation; none is episode body text.
+    # 회차 본문은 캔버스에 그려진다. HTML과 마크다운에 남은 댓글, 추천,
+    # 탐색 메뉴는 본문에서 제외한다.
     safe_info = {
         key: value for key, value in structured_info.items()
         if key in {"title", "page_type", "content_status", "fetch_method"}
@@ -2533,7 +3440,7 @@ def _sanitize_munpia_canvas_viewer_text(
 def _munpia_detail_author_from_page(
     html: str, url: str, title: str, *, return_claims: bool = False,
 ) -> Any:
-    """기존 현대형 HTML 해석을 캐시 proof 재확인과 같은 구현으로 공유한다."""
+    """캐시의 근거를 재검증할 때도 같은 HTML 해석기를 사용한다."""
     from ..grounding.munpia_author_byline import _munpia_detail_author_from_page as read_author
     return read_author(html, url, title, return_claims=return_claims)
 
@@ -2542,7 +3449,7 @@ def _munpia_rendered_header_author(
     url: str, info: Dict[str, Any], rendered_text: str, raw_html: str,
     transport_receipt: Dict[str, Any],
 ) -> Optional[str]:
-    """Read a missing byline only beside the first exact work heading in rendered text."""
+    """저자 정보가 빠진 경우 화면에서 작품명과 처음으로 정확히 일치하는 제목 옆만 확인한다."""
     provenance = transport_receipt.get("official_detail_transport_provenance")
     if not isinstance(provenance, dict) or provenance.get("method") != "crawl4ai":
         return None
@@ -2559,8 +3466,7 @@ def _munpia_rendered_header_author(
     title = str(info.get("title") or "").strip()
     if not title or title.casefold() == "novel - munpia":
         return None
-    # A conflicting title-bound HTML field is an ambiguity, not permission to
-    # replace it with the rendered byline.
+    # 제목에 연결된 HTML 필드가 서로 충돌하면 화면의 저자명으로 덮어쓰지 않는다.
     if raw_html and _munpia_detail_author_from_page(
         raw_html, url, title, return_claims=True,
     ):
@@ -2585,21 +3491,443 @@ def _munpia_rendered_header_author(
     return author
 
 
-def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
+def _first_published_fields(html: str, url: str, info: Dict[str, Any], text: Optional[str] = None) -> Dict[str, Any]:
+    """Wave 39A: 공식 상품 상세 페이지가 밝힌 최초 연재일(작품 등록일·연재 시작일·1화 공개일).
+
+    페이지에 내장된 JSON-LD·`__NEXT_DATA__`와 화면의 명시 라벨·1화 행에서만 읽는다. 최근 연재일·수정일·
+    최신 회차 날짜는 최초 연재일로 쓰지 않는다. 읽지 못하면 빈 dict를 돌려주고 fetch 결과는 그대로다."""
+    try:
+        from ..hybrid_m3.catalog import canonical_official_url
+        from ..hybrid_m3.metadata_gate import PUBLICATION_PARSER_VERSION, page_publication_fields
+
+        product_url = canonical_official_url(url)
+        if not product_url or not html or info.get("first_published_html_parser") == PUBLICATION_PARSER_VERSION:
+            return {}
+        fields = {}
+        if product_url.startswith("https://page.kakao.com/content/"):
+            from ..hybrid_m3.metadata_gate import kakao_detail_title
+            title = kakao_detail_title(html, product_url)
+            if title == "":
+                fields.update(kakao_head_conflict=True, title="")
+            elif title:
+                fields["title"] = title
+        if not fields.get("kakao_head_conflict"):
+            fields.update(page_publication_fields(product_url, html_text=html))
+        # 지정한 HTML 영역을 모두 읽었으면 이전 추출기가 제공한 날짜보다 우선한다.
+        for key in ("first_published_at", "first_published_source", "first_episode_published_at", "first_episode_published_source"):
+            if key in info and key not in fields:
+                fields[key] = ""
+        return {**fields, "first_published_html_parser": PUBLICATION_PARSER_VERSION}
+    except Exception:
+        return {}
+
+
+class _NovelpiaEpisodeList(HTMLParser):
+    """화면의 회차 표를 읽는다. data-episode-no는 내부 ID이므로 회차 순번으로 쓰지 않는다."""
+
+    def __init__(self, gate):
+        super().__init__()
+        self.gate = gate
+        self.stack = []
+        self.lists = self.tables = 0
+        self.anchors = set()
+        self.scripts = []
+        self.rows = []
+        self.row = None
+        self.title_depth = None
+        self.hidden_depth = None
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        ident = d.get("id")
+        if len(self.stack) >= 256:
+            raise ValueError("excessive nesting")
+        hidden = ("hidden" in d or d.get("aria-hidden") == "true"
+                  or self.gate._HIDDEN_STYLE.search(d.get("style") or "")
+                  or tag in ("template", "noscript"))
+        if hidden and self.hidden_depth is None and tag not in self.gate._PageDataScripts._VOID:
+            self.hidden_depth = len(self.stack)
+        inside = any(i == "episode_list" for _, i in self.stack)
+        if ident == "episode_list":
+            self.lists += 1
+        if ident == "episode_table":
+            if not inside or tag != "table":
+                raise ValueError("unowned table")
+            self.tables += 1
+        if inside or ident == "episode_list":
+            if len(d) != len(attrs):
+                raise ValueError("duplicate attributes")
+            onclick = d.get("onclick") or ""
+            self.anchors.update(re.findall(r"\bnovel_page_([0-9]+)\b", onclick))
+        if tag == "tr" and any(i == "episode_table" for _, i in self.stack):
+            key = d.get("data-episode-no") or ""
+            if self.row is not None or not re.fullmatch(r"[1-9][0-9]{0,18}", key):
+                raise ValueError("ambiguous episode ID")
+            self.row = dict(key=key, labels=[], dates=[], title=[], bookmark=False)
+        bookmark = self.row is not None and tag == "i" and ident == "bookmark_" + self.row["key"]
+        if bookmark:
+            if self.row["bookmark"] or not any(t == "b" for t, _ in self.stack):
+                raise ValueError("ambiguous episode title")
+            self.row["bookmark"] = True
+            self.title_depth = max(i for i, (t, _) in enumerate(self.stack) if t == "b")
+        if (ident in ("episode_list", "episode_table") or self.row is not None) and not bookmark:
+            if hidden or self.hidden_depth is not None:
+                raise ValueError("hidden evidence")
+        if tag not in self.gate._PageDataScripts._VOID:
+            self.stack.append((tag, ident))
+
+    def handle_endtag(self, tag):
+        if tag in self.gate._PageDataScripts._VOID:
+            return
+        if not self.stack or self.stack[-1][0] != tag:
+            if any(i == "episode_list" for _, i in self.stack):
+                raise ValueError("malformed episode list")
+            return
+        self.stack.pop()
+        if self.hidden_depth == len(self.stack):
+            self.hidden_depth = None
+        if self.title_depth == len(self.stack):
+            self.title_depth = None
+        if tag == "tr" and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+
+    def handle_data(self, data):
+        if not self.stack:
+            return
+        if self.stack[-1][0] == "script" and self.hidden_depth is None:
+            self.scripts.append(data)
+            return
+        if self.row is None or self.hidden_depth is not None or self.stack[-1][0] == "style":
+            return
+        value = data.strip()
+        if self.title_depth is not None:
+            self.row["title"].append(data)
+        elif re.fullmatch(r"EP\.(?:0|[1-9][0-9]{0,8})", value):
+            self.row["labels"].append(int(value[3:]))
+        elif re.match(r"EP\s*\.", value, re.I):
+            raise ValueError("invalid episode label")
+        if re.search(r"비공개|삭제된\s*(?:회차|작품)", value):
+            raise ValueError("unavailable episode")
+        for match in self.gate._ROW_DAY_RE.finditer(value):
+            if not re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{2}", value):
+                raise ValueError("ambiguous episode date")
+            self.row["dates"].append(self.gate._row_day(match))
+
+    def first_episode(self, number):
+        if (self.lists != 1 or self.tables != 1 or self.anchors != {number}
+                or any(i == "episode_list" for _, i in self.stack)):
+            return None
+        functions = [m[1] for script in self.scripts for m in re.finditer(
+            r"(?m)^[ \t]*(?:async\s+)?function\s+episode_list\s*\(\s*\)\s*\{([^}]{0,600})", script)]
+        if len(functions) != 1:
+            return None
+        body = functions[0]
+        owners = re.findall(r"""(?<!\w)["']?novel_no["']?\s*:\s*["']?([0-9]+)["']?\s*(?=,|$)""", body)
+        if owners != [number] or re.search(r"""sort["']?\s*[:=]\s*["']?(?:UP|DESC)\b""", body, re.I):
+            return None
+        first = None
+        previous = None
+        last_day, last_id = "", 0
+        for index, row in enumerate(self.rows):
+            if len(row["dates"]) != 1:
+                return None
+            day, key = row["dates"][0], int(row["key"])
+            if not day or day < last_day or key <= last_id:
+                return None
+            last_day, last_id = day, key
+            # 뒤에 오는 공지는 날짜와 ID 순서만 확인하고 회차 순번은 매기지 않는다.
+            if index >= 2 and not row["labels"]:
+                continue
+            if len(row["labels"]) != 1:
+                return None
+            ordinal = row["labels"][0]
+            if ((previous is None and ordinal not in (0, 1))
+                    or (previous is not None and ordinal != previous + 1)):
+                return None
+            if ordinal == 1:
+                first = ("".join(row["title"]).strip(), day)
+            previous = ordinal
+        return first
+
+
+_EP1_TITLE_LIMIT = 250
+_EP1_SEP = r"(?:[.:]|[-–—](?=\s|$))"
+_EP1_LEAD = re.compile(rf"0{{0,3}}([0-9]{{1,4}})\s*(?:{_EP1_SEP}\s*(?=[가-힣A-Za-z]|$))")
+_EP1_PART = re.compile(r"[(\[（]\s*([0-9]{1,3})\s*[)\]）]\s*$")
+_EP1_LATER_PART = re.compile(r"[(\[（]\s*(?:중|하|후|후편|하편|중편)\s*[)\]）]\s*$|(?<![0-9])(?!0*1\s*$)[0-9]{1,4}\s*$")
+
+
+def _ep1_lead(title):
+    m = _EP1_LEAD.match(title.strip())
+    return (int(m[1]), title.strip()[m.end():].strip()) if m else (None, title.strip())
+
+
+def _ep1_part(title):
+    m = _EP1_PART.search(title)
+    return int(m[1]) if m else None
+
+
+def _ep1_numbered_first_title(rows, gate):
+    """R1. EP.1 제목의 '1.'이 EP 순번과 같은 말일 때만 '1화'로 바꾼다. 앞뒤 회차가 어긋나면 None."""
+    titles = {r["labels"][0]: "".join(r["title"]).strip() for r in rows if len(r["labels"]) == 1}
+    if 1 not in titles or 2 not in titles or any(len(titles.get(i, "")) > _EP1_TITLE_LIMIT for i in (0, 1, 2)):
+        return None
+    number, rest = _ep1_lead(titles[1])
+    if number != 1 or _ep1_part(rest) not in (None, 1) or _EP1_LATER_PART.search(rest):
+        return None
+    if 0 in titles and (_ep1_lead(titles[0])[0] not in (None, 0)
+                        or any(int(n) for n in gate._episode_ordinals(titles[0])) or _ep1_part(titles[0])):
+        return None
+    after, after_rest = _ep1_lead(titles[2])
+    if not (after == 2 or (after == 1 and _ep1_part(rest) == 1 and _ep1_part(after_rest) == 2)):
+        return None
+    return f"1화 {rest}".strip()
+
+
+def _novelpia_first_episode_fields(raw_html, url, final_url):
+    """추가 요청 없이 해당 작품의 표시 행 하나를 정규화하고 제목 제외 조건을 모두 유지한다."""
+    from html import escape
+    from ..hybrid_m3 import metadata_gate as gate
+
+    if (not isinstance(url, str) or url != final_url or not isinstance(raw_html, str)
+            or len(raw_html) > 3_000_000
+            or not (match := re.fullmatch(r"https://novelpia\.com/novel/([0-9]+)", url))):
+        return {}
+    number = match[1]
+    try:
+        parser = _NovelpiaEpisodeList(gate)
+        parser.feed(raw_html)
+        parser.close()
+        first = parser.first_episode(number)
+        if not first or not first[0] or len(first[0]) > _EP1_TITLE_LIMIT:
+            return {}
+        title, day = first
+        for version in ("novelpia_rendered_ep1_v1", "novelpia_rendered_ep1_v2"):
+            if version.endswith("_v2"):
+                title = _ep1_numbered_first_title(parser.rows, gate)
+                if not title:
+                    return {}
+            fragment = (f'<ul class="episode-list" data-novel-no="{number}"><li data-episode-no="1">'
+                        f'EP.1 {escape(title)} <span>{day}</span></li></ul>')
+            fields = gate.page_publication_fields(url, html_text=fragment)
+            if fields.get("first_episode_published_at"):
+                if (fields.get("first_episode_published_source") == "owned_first_episode_row"
+                        and fields["first_episode_published_at"] == day):
+                    return {**fields, "first_episode_evidence": version}
+                return {}
+    except (ValueError, AssertionError, RecursionError):
+        pass
+    return {}
+
+
+def _munpia_first_episode_fields(raw_html, url, final_url, info):
+    """반복 횟수가 하나인 제목은 해당 작품의 등록일에만 다시 확인한다."""
+    from html import escape
+    from ..hybrid_m3 import metadata_gate as gate
+
+    if (not isinstance(url, str) or url != final_url or not isinstance(raw_html, str) or len(raw_html) > 3_000_000
+            or not (match := re.fullmatch(r"https://www\.munpia\.com/novel/detail/([0-9]+)", url))
+            or info.get("first_episode_published_at")
+            or info.get("first_published_source") != "page_label:작품등록일"):
+        return {}
+    try:
+        parser = gate._PageDataScripts(url)
+        parser.feed(raw_html)
+        parser.close()
+        rows = parser.episode_rows[:2]
+        if len(rows) != 2 or any(set(row[2] or ()) != {str(i)} for i, row in enumerate(rows, 1)):
+            return {}
+        line = rows[0][1]
+        date = gate._ROW_DAY_RE.search(line)
+        if not date:
+            return {}
+        title, hits = re.subn(r"(?<![0-9])[0-9]{1,4}\s*회차", "회차", line[:date.start()])
+        line = title + line[date.start():]
+        if hits != 1:
+            return {}
+        fragment = (f'<ul class="episode-list" data-novel-no="{match[1]}">'
+                    f'<li data-episode-no="1">{escape(line)}</li></ul>')
+        fields = gate.page_publication_fields(url, html_text=fragment)
+        if (fields.get("first_episode_published_source") == "owned_first_episode_row"
+                and fields.get("first_episode_published_at") == info.get("first_published_at")):
+            return {**fields, "first_episode_evidence": "munpia_ep1_loop_title_v1"}
+    except (ValueError, AssertionError, RecursionError):
+        pass
+    return {}
+
+
+SERIES_VOLUME_LIST_TIMEOUT_SEC = 3.0
+SERIES_VOLUME_LIST_MAX_BYTES = 256 * 1024
+SERIES_VOLUME_LIST_MAX_IN_FLIGHT = 4
+_SERIES_SLOTS = threading.BoundedSemaphore(SERIES_VOLUME_LIST_MAX_IN_FLIGHT)
+_SERIES_DETAIL_URL = re.compile(r"https://series\.naver\.com/novel/detail\.series\?productNo=(\d+)\Z")
+
+
+# JSON 토큰 하나를 해석하다 멈춰도 종료할 수 있도록 동기 디코더를 분리한다.
+# 내부 파이프 형식은 격리된 인터프리터에서만 만들며 HTTP 응답에서 직접 받지 않는다.
+_SERIES_JSON_DECODER = """
+import json, marshal, sys
+def unique(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError("duplicate key")
+    return obj
+marshal.dump(json.load(sys.stdin.buffer, object_pairs_hook=unique), sys.stdout.buffer)
+"""
+
+
+def _decode_series_body(body, deadline):
+    remaining = deadline - time.monotonic() - 0.18
+    if remaining <= 0:
+        raise TimeoutError
+    # 제한 시간이 지나면 run()이 디코더를 종료하고 회수한다. 프로젝트 모듈, 셸, 파일은 쓰지 않는다.
+    parsed = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", _SERIES_JSON_DECODER],
+        input=bytes(body), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True, timeout=remaining,
+    )
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return marshal.loads(parsed.stdout)
+
+
+async def _read_series_volume(product_url, number, title, deadline, detail_html):
+    from ..hybrid_m3.metadata_gate import page_publication_fields
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Encoding": "identity",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Referer": product_url,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    async with httpx.AsyncClient() as client:
+        async with client.stream(
+            "GET", "https://series.naver.com/novel/volumeList.series",
+            params={"productNo": number, "sortOrder": "ASC"}, headers=headers,
+            timeout=SERIES_VOLUME_LIST_TIMEOUT_SEC, follow_redirects=False,
+        ) as response:
+            if (response.status_code != 200 or "json" not in response.headers.get("content-type", "").lower()
+                    or response.headers.get("content-encoding", "identity").lower() != "identity"
+                    or int(response.headers.get("content-length", 0)) > SERIES_VOLUME_LIST_MAX_BYTES):
+                return {}
+            body = bytearray()
+            async for chunk in response.aiter_raw():
+                if time.monotonic() >= deadline or len(body) + len(chunk) > SERIES_VOLUME_LIST_MAX_BYTES:
+                    return {}
+                body.extend(chunk)
+    if time.monotonic() >= deadline:
+        return {}
+    payload = _decode_series_body(body, deadline)
+    if time.monotonic() >= deadline:
+        return {}
+    fields = page_publication_fields(product_url, volume_list=payload, detail_title=title,
+                                     series_detail_html=detail_html)
+    return fields if time.monotonic() < deadline else {}
+
+
+def _series_first_volume_fields(html: str, url: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    """상세와 같은 상품의 회차 목록만 한 번 조회한다. 실패 시 상세 응답은 그대로 유지한다."""
+    deadline = time.monotonic() + SERIES_VOLUME_LIST_TIMEOUT_SEC
+    try:
+        from ..hybrid_m3.catalog import canonical_official_url
+        from ..hybrid_m3.metadata_gate import series_detail_title
+
+        product_url = canonical_official_url(url)
+        number = _SERIES_DETAIL_URL.fullmatch(product_url or "")
+        if (not number or not html or info.get("first_episode_published_at")
+                or not _env_bool("MCP_BRIDGE_SERIES_VOLUME_LIST", True)):
+            return {}
+        title = series_detail_title(info.get("title"))
+        if not title:
+            return {}
+        # 연결부터 헤더·본문 수신까지 한 번에 취소하고 연결을 닫을 시간을 남긴다.
+        # 동기 호출부는 DNS 종료와 잘못된 JSON 해석 등 CPU 작업 시간도 제한한다.
+        result = {}
+
+        async def read():
+            remaining = deadline - time.monotonic() - 0.06
+            if remaining > 0:
+                return await asyncio.wait_for(
+                    _read_series_volume(product_url, number[1], title, deadline, html), remaining)
+            return {}
+
+        def run():
+            try:
+                result.update(asyncio.run(read()))
+            except Exception:
+                return
+            finally:
+                # 호출 기한이 지나도 작업이 실제로 끝날 때까지 슬롯을 유지한다.
+                _SERIES_SLOTS.release()
+
+        worker = threading.Thread(target=run, name="series-volume-list", daemon=True)
+        if not _SERIES_SLOTS.acquire(blocking=False):
+            return {}
+        try:
+            worker.start()
+        except BaseException:
+            _SERIES_SLOTS.release()
+            raise
+        worker.join(max(0.0, deadline - time.monotonic() - 0.02))
+        if worker.is_alive() or time.monotonic() >= deadline or not result.get("first_episode_published_at"):
+            return {}
+        if info.get("first_published_at") and info["first_published_at"] < result["first_published_at"]:
+            result.pop("first_published_at")
+            result.pop("first_published_source")
+        return result
+    except Exception:
+        return {}
+
+
+class _NovelCreditFields(HTMLParser):
+    """화면 본문의 예문이 섞이지 않도록 저자 속성과 구조화된 스크립트에서만 읽는다."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta_authors = []
+        self.json_scripts = []
+        self.other_scripts = []
+        self.script_data = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta" and any(str(attrs.get(key)).casefold() == "author" for key in ("name", "property")):
+            self.meta_authors.append(attrs.get("content"))
+        elif tag == "script":
+            mime = str(attrs.get("type") or "").lower().split(";")[0].strip()
+            self.script_data = self.json_scripts if mime in ("application/ld+json", "application/json") else self.other_scripts
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.script_data = None
+
+    def handle_data(self, data):
+        if self.script_data is not None:
+            self.script_data.append(data)
+
+
+def _extract_novel_platform_info(html: str, url: str, *, trace_tag: str = "") -> Dict[str, Any]:
     """노벨피아/문피아 등 공식 플랫폼 페이지에서 정보 추출"""
     info: Dict[str, Any] = {}
 
     # ── page_type 분류 (커뮤니티 vs 소설 페이지) ──
     page_type = _classify_platform_page_type(url, html)
     info["page_type"] = page_type
-    
+
     # <title> 태그에서 제목 추출
     title_match = re.search(r'<title>([^<]+)</title>', html, re.IGNORECASE)
     if title_match:
         raw_title = title_match.group(1).strip()
+        if "series.naver.com" in url:
+            from ..hybrid_m3.metadata_gate import series_detail_title
+            raw_title = series_detail_title(raw_title)
         # 플랫폼 접미사 제거
         for suffix in (" - 노벨피아", " - 웹소설로 꿈꾸는 세상!", " - 문피아 웹소설", " - 문피아",
-                        " | 카카오페이지", " - 네이버 시리즈"):
+                        " | 카카오페이지"):
             if raw_title.endswith(suffix):
                 raw_title = raw_title[:-len(suffix)].strip()
         # 플랫폼 접두사 제거 (예: "노벨피아 - 웹소설로 꿈꾸는 세상! - 작품명")
@@ -2613,7 +3941,7 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
         if page_type == "community_post":
             info["page_title"] = raw_title
             info.pop("title", None)
-    
+
     text = _html_to_text(html)  # 전문 추출 (길이 제한 없음)
 
     # ── Phase 34: 삭제/비공개/미존재 작품 감지 ──
@@ -2625,14 +3953,14 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
             r"존재하지\s*않는\s*(?:작품|페이지|소설)",
             r"찾을\s*수\s*없(?:습니다|는)", r"접근할\s*수\s*없",
             r"비공개\s*(?:처리|작품|된)", r"작품을?\s*비공개",
-            r"서비스가?\s*종료", r"연재\s*(?:중단|취소)",
-            r"삭제\s*(?:되었습니다|됐습니다|됨)",
+            r"서비스가?\s*종료",
+            r"(?:작품|소설|페이지|콘텐츠)(?:이|가|은|는)\s*삭제\s*(?:되었습니다|됐습니다|됨)",
             r"해당\s*(?:페이지|콘텐츠)(?:를?|는?)\s*(?:찾을|존재|확인)",
             r"This\s+(?:novel|work|page)\s+(?:has been|is)\s+(?:deleted|removed)",
             r"페이지를?\s*찾을\s*수\s*없",
             r"요청하신\s*페이지",
         ]
-        _check_text = (text or "")[:1500].lower() + " " + html[:3000].lower()
+        _check_text = (text or "")[:1500] + " " + (info.get("title") or "")
         for _dp in _deleted_patterns:
             if re.search(_dp, _check_text, re.IGNORECASE):
                 _content_status = "deleted"
@@ -2644,45 +3972,34 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
                 _content_status = "unavailable"
     info["content_status"] = _content_status
     if _content_status != "active":
-        try:
-            print(
-                f"[mcp-bridge] ⚠️ content_status={_content_status}: {url}",
-                file=sys.stderr, flush=True,
-            )
-        except Exception:
-            pass
+        _fetch_log(trace_tag, f"[mcp-bridge] [경고] content_status={_content_status}: {url}")
 
     # ── 커뮤니티 게시글이면 본문에서 실제 소설 제목 마이닝 ──
     if page_type == "community_post" and text:
         _novel_title_from_community = _mine_novel_title_from_community(text)
         if _novel_title_from_community:
             info["mined_novel_title"] = _novel_title_from_community
-            try:
-                print(
-                    f"[mcp-bridge] 📌 community→novel title mined: "
-                    f"'{_novel_title_from_community}' from {url}",
-                    file=sys.stderr, flush=True,
-                )
-            except Exception:
-                pass
-    
+            _fetch_log(trace_tag, f"[mcp-bridge] community→novel title mined: "
+                                  f"'{_novel_title_from_community}' from {url}")
+
     # 작가명 추출 (플랫폼별 표기 편차 대응)
-    def _clean_author_name(name: str) -> str:
+    def _clean_author_name(name: str, source: str) -> str:
         import html as _html
 
         cleaned = _html.unescape(str(name or "")).strip()
         cleaned = re.sub(r"[\s\u00A0]+", " ", cleaned)
-        cleaned = cleaned.strip(" \"'|[]()")
-        # 구분자 이후 꼬리 제거
-        cleaned = re.split(r"[|,/·•\-]", cleaned)[0].strip()
-        if len(cleaned) < 2 or len(cleaned) > 30:
+        if source in ("text_label", "script_guess"):
+            cleaned = cleaned.strip(" \"'|[]()")
+            cleaned = re.split(r"[|,/·•\-]", cleaned)[0].strip()
+        if len(cleaned) > 30:
             return ""
         if cleaned in {"작가", "작가명", "원작", "글작가", "unknown"}:
             return ""
-        return cleaned
+        # Wave 38A. 레이블 뒤의 탐색 버튼이나 문장 끝부분을 이름으로 읽지 않는다.
+        from ..hybrid_m3.metadata_gate import plausible_author_name
+        return plausible_author_name(cleaned, source)
 
     from ..grounding.munpia_author_byline import is_legacy_munpia_author_detail, is_munpia_author_detail, byline_evidence
-    author_candidates: List[str] = []
     legacy_munpia_author_detail = is_legacy_munpia_author_detail(url)
     if is_munpia_author_detail(url):
         author_proof = byline_evidence(url, str(info.get("title") or ""), html, kind="html")
@@ -2690,55 +4007,48 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
             info["author_byline"] = author_proof
             if author_proof["status"] == "VERIFIED":
                 info["author"] = author_proof["name"]
+                info["author_source"] = "official_card"
     munpia_detail = bool(_MUNPIA_OFFICIAL_DETAIL_URL.fullmatch(url)) or legacy_munpia_author_detail
     if munpia_detail and page_type == "novel_page":
         author = _munpia_detail_author_from_page(html, url, str(info.get("title") or ""))
         if author:
             info["author"] = author
+            info["author_source"] = "official_card"
 
     # 1) 텍스트 기반 패턴
     text_patterns = [
-        r"(?:작가명|작가|글작가|원작)\s*[:：]?\s*[\"']?([가-힣A-Za-z0-9_]{2,30})",
+        r"(?<![가-힣A-Za-z0-9])(?:작가명|작가|글작가|원작)(?:\s*[:：]\s*|\s+)[\"']?([가-힣A-Za-z0-9_]{2,30})",
         r"[\"']?([가-힣A-Za-z0-9_]{2,30})[\"']?\s*(?:작가의|작가님의)",
     ]
-    if not munpia_detail:
-        for pat in text_patterns:
-            for m in re.finditer(pat, text):
-                cand = _clean_author_name(m.group(1))
-                if cand:
-                    author_candidates.append(cand)
-
     # 2) HTML 메타/JSON-LD 기반 패턴
-    html_patterns = [
-        r'<meta[^>]+(?:name|property)=["\']author["\'][^>]+content=["\']([^"\']{2,60})["\']',
-        r'"authorName"\s*:\s*"([^"]{2,60})"',
-        r'"author"\s*:\s*\{[^{}]{0,300}?"name"\s*:\s*"([^"]{2,60})"',
-        r'"writer"\s*:\s*"([^"]{2,60})"',
+    json_patterns = [
+        r'"authorName"\s*:\s*"([^"]{1,60})"',
+        r'"author"\s*:\s*\{[^{}]{0,300}?"name"\s*:\s*"([^"]{1,60})"',
+        r'"writer"\s*:\s*"([^"]{1,60})"',
     ]
     if not munpia_detail:
-        for pat in html_patterns:
-            for m in re.finditer(pat, html, re.IGNORECASE):
-                cand = _clean_author_name(m.group(1))
-                if cand:
-                    author_candidates.append(cand)
+        fields = _NovelCreditFields()
+        try:
+            fields.feed(html)
+            fields.close()
+        except (AssertionError, ValueError):
+            # 마크업이 잘못됐어도 화면에 표시된 저자명은 읽을 수 있다.
+            fields = _NovelCreditFields()
+        from_json = (m[1] for data in fields.json_scripts for pat in json_patterns for m in re.finditer(pat, data))
+        from_script = (m[1] for data in fields.other_scripts for pat in json_patterns for m in re.finditer(pat, data))
+        from_text = (m[1] for pat in text_patterns for m in re.finditer(pat, text))
+        for source, values in (("author_meta", fields.meta_authors), ("author_meta", from_json),
+                               ("text_label", from_text), ("script_guess", from_script)):
+            author = next((name for value in values if (name := _clean_author_name(value, source))), "")
+            if author:
+                info.update(author=author, author_source=source)
+                break
 
-    # 중복 제거 후 첫 후보 채택
-    seen_authors = set()
-    deduped_authors: List[str] = []
-    for cand in author_candidates:
-        key = cand.lower()
-        if key in seen_authors:
-            continue
-        seen_authors.add(key)
-        deduped_authors.append(cand)
-    if deduped_authors:
-        info["author"] = deduped_authors[0]
-    
     # 장르/태그 추출
     tags = re.findall(r'#([가-힣A-Za-z]+)', text)
     if tags:
         info["tags"] = tags[:10]
-    
+
     # ── 장르 메타태그 추출 ──
     genre_meta = re.findall(
         r'(?:장르|분류|카테고리)\s*[:：]?\s*([가-힣A-Za-z/,·\s]{2,40})',
@@ -2746,16 +4056,17 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
     )
     if genre_meta:
         info["genre"] = genre_meta[0].strip()
-    
+
     # ── 연재 상태 추출 ──
     for status_kw, status_val in [
+        ("연재중단", "hiatus"), ("연재 중단", "hiatus"), ("연재취소", "hiatus"), ("연재 취소", "hiatus"),
         ("완결", "completed"), ("연재중", "ongoing"), ("연재 중", "ongoing"),
         ("휴재", "hiatus"),
     ]:
         if status_kw in text[:1500]:
             info["serialization_status"] = status_val
             break
-    
+
     # ── 화수/편수 추출 ──
     ep_match = re.search(r'(?:총\s*)?([\d,]+)\s*(?:화|회|편|장)', text[:1500])
     if ep_match:
@@ -2763,7 +4074,7 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
             info["episode_count"] = int(ep_match.group(1).replace(",", ""))
         except ValueError:
             pass
-    
+
     # ── HTML에서 JSON-LD 장르/태그 추가 추출 ──
     for m in re.finditer(r'"genre"\s*:\s*"([^"]{2,40})"', html[:5000], re.IGNORECASE):
         if "genre" not in info:
@@ -2772,14 +4083,16 @@ def _extract_novel_platform_info(html: str, url: str) -> Dict[str, Any]:
         kw_list = [k.strip() for k in m.group(1).split(",") if k.strip()]
         info.setdefault("tags", []).extend(kw_list[:10])
         break
-    
+
+    info.update(_first_published_fields(html, url, info, text))
+
     info["text_preview"] = text  # 전문 반환 (길이 제한 제거)
     return info
 
 
-def _searxng_site_fallback(url: str, domain: str, max_length: int) -> Optional[Dict[str, Any]]:
+def _searxng_site_fallback(url: str, domain: str, max_length: int, *, trace_tag: str = "") -> Optional[Dict[str, Any]]:
     """직접 fetch 실패 시 SearXNG site: 검색으로 대체 콘텐츠를 획득한다.
-    
+
     검색엔진(Google/Bing 등)이 이미 크롤링한 내용을 SearXNG가 중계하므로,
     사이트가 봇을 차단하더라도 검색엔진 캐시에서 콘텐츠를 가져올 수 있다.
     """
@@ -2843,16 +4156,37 @@ def _searxng_site_fallback(url: str, domain: str, max_length: int) -> Optional[D
             "fallback": True,
         }
     except Exception as exc:
-        try:
-            print(f"[mcp-bridge] searxng fallback also failed: {url} → {exc!r}",
-                  file=sys.stderr, flush=True)
-        except Exception:
-            pass
+        _fetch_log(trace_tag, f"[mcp-bridge] searxng fallback also failed: {url} → {exc!r}")
         return None
 
 
 @app.post("/mcp/fetch")
-def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
+def mcp_fetch(request: FetchRequest, http_request: Request = None) -> Dict[str, Any]:
+    headers = http_request.headers if http_request is not None else {}
+    run_id = fetch_trace_id(request.run_id) or fetch_trace_id(headers.get("X-Trace-Run-Id"))
+    post_id = fetch_trace_id(request.post_id) or fetch_trace_id(headers.get("X-Trace-Post-Id"))
+    request_id = (fetch_trace_id(request.request_id) or fetch_trace_id(headers.get("X-Trace-Request-Id"))
+                  or f"bridge-{uuid.uuid4().hex[:12]}")
+    trace_tag = f"run_id={run_id or '-'} post_id={post_id or '-'} request_id={request_id}"
+    trace = dict(request_id=request_id, run_id=run_id or None, post_id=post_id or None,
+                 crawl4ai_attempted=False, crawl4ai_ok=False, crawl4ai_http_status=None,
+                 crawl4ai_error=None, fallback_used=False, final_fetch_method=None)
+    _fetch_log(trace_tag, f"[mcp-bridge][fetch] start: {request.url}")
+    try:
+        result = _fetch_page(request, trace_tag, trace)
+    except HTTPException as exc:
+        _fetch_log(trace_tag, f"[mcp-bridge][fetch] failed: status={exc.status_code}")
+        if http_request is None:
+            raise
+        return JSONResponse(status_code=exc.status_code, headers=exc.headers,
+                            content={"detail": exc.detail, "fetch_trace": trace})
+    method = result["structured_info"].get("fetch_method") if not result.get("fallback") else "searxng"
+    trace["final_fetch_method"] = method
+    _fetch_log(trace_tag, f"[mcp-bridge][fetch] success: final_fetch_method={method}")
+    return {**result, "fetch_trace": trace}
+
+
+def _fetch_page(request: FetchRequest, trace_tag: str, trace: Dict[str, Any]) -> Dict[str, Any]:
     """URL의 웹 페이지를 가져와서 텍스트를 추출하여 반환한다.
 
     크롤링 우선 순위:
@@ -2875,17 +4209,13 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
         is_allowed = True
     if not is_allowed:
         # 허용 도메인이 아니어도 SearXNG 캐시 기반 fallback은 시도한다.
-        fallback_result = _searxng_site_fallback(url, domain, request.max_length)
+        trace["fallback_used"] = True
+        _fetch_log(trace_tag, "[mcp-bridge][fetch] searxng_fallback: restricted_domain")
+        fallback_result = _searxng_site_fallback(url, domain, request.max_length, trace_tag=trace_tag)
         if fallback_result is not None:
             fallback_result["restricted_domain"] = True
             fallback_result["direct_fetch_error"] = "domain_not_allowed"
-            try:
-                print(
-                    f"[mcp-bridge] restricted domain fallback success: {url}",
-                    file=sys.stderr, flush=True,
-                )
-            except Exception:
-                pass
+            _fetch_log(trace_tag, f"[mcp-bridge] restricted domain fallback success: {url}")
             return fallback_result
         raise HTTPException(
             status_code=403,
@@ -2893,7 +4223,9 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
         )
 
     # ── 1단계: Crawl4AI 심층 크롤링 시도 ──
-    crawl4ai_result = _crawl4ai_fetch(url)  # 길이 제한 없이 전문 크롤링
+    trace["crawl4ai_attempted"] = True
+    crawl4ai_result = _crawl4ai_fetch(url, trace_tag=trace_tag, trace=trace)
+    trace["crawl4ai_ok"] = crawl4ai_result is not None
     crawl4ai_shell_result: Optional[Dict[str, Any]] = None
     if crawl4ai_result is not None:
         markdown_text = crawl4ai_result["markdown"]
@@ -2905,7 +4237,9 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
             if "namu.wiki" in domain:
                 structured_info = _extract_namu_wiki_info(raw_html)
             elif any(p in domain for p in ("novelpia", "munpia", "kakaopage", "series.naver", "joara")):
-                structured_info = _extract_novel_platform_info(raw_html, url)
+                structured_info = _extract_novel_platform_info(raw_html, url, trace_tag=trace_tag)
+            elif domain == "page.kakao.com":
+                structured_info["page_type"] = "unknown"  # 제목은 아래에서 지정한 head 영역만 읽어 결정한다.
             else:
                 title_match = re.search(r'<title>([^<]+)</title>', raw_html, re.IGNORECASE)
                 if title_match:
@@ -2923,6 +4257,19 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
                     structured_info["page_type"] = "blog"
                 else:
                     structured_info["page_type"] = "unknown"
+            # Wave 39A: 위 분기에 들지 않는 공식 상세(카카오페이지·리디)도 최초 연재일만은 같은 규칙으로 읽는다.
+            structured_info.update(_first_published_fields(raw_html, url, structured_info))
+            structured_info.update(_series_first_volume_fields(raw_html, url, structured_info))
+            if domain == "www.munpia.com" and crawl4ai_result.get("status_code") in (None, 200):
+                structured_info.update(_munpia_first_episode_fields(
+                    raw_html, url, crawl4ai_result.get("final_url"), structured_info))
+            if (domain == "novelpia.com" and structured_info.get("content_status") == "active"
+                    and crawl4ai_result.get("status_code") in (None, 200)
+                    and not structured_info.get("first_episode_published_at")):
+                ep1 = _novelpia_first_episode_fields(raw_html, url, crawl4ai_result.get("final_url"))
+                if structured_info.get("first_published_at"):
+                    ep1 = {k: v for k, v in ep1.items() if k.startswith("first_episode_")}
+                structured_info.update(ep1)
         else:
             # HTML 없으면 마크다운 첫 줄에서 제목 추출 시도
             first_line = (markdown_text.split("\n", 1)[0] or "").strip().lstrip("# ").strip()
@@ -2946,6 +4293,7 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
             )
             if rendered_author:
                 structured_info["author"] = rendered_author
+                structured_info["author_source"] = "official_card"
 
         crawl_result = {
             "url": url,
@@ -2969,6 +4317,8 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
             return crawl_result
 
     # ── 2단계: httpx 직접 fetch (기존 경량 경로) ──
+    trace["fallback_used"] = True
+    _fetch_log(trace_tag, f"[mcp-bridge][fetch] direct_httpx_fallback: {url}")
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -2991,19 +4341,14 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
             fetch_error = f"Not HTML content: {content_type}"
     except httpx.HTTPError as exc:
         fetch_error = str(exc)
-        try:
-            print(
-                f"[mcp-bridge] direct fetch failed, trying searxng fallback: {url} → {exc!r}",
-                file=sys.stderr, flush=True,
-            )
-        except Exception:
-            pass
+        _fetch_log(trace_tag, f"[mcp-bridge] direct fetch failed, trying searxng fallback: {url} → {exc!r}")
 
     # ── 3단계: 직접 fetch 실패 → SearXNG site: 검색 fallback ──
     if html is None:
         if crawl4ai_shell_result is not None:
             return crawl4ai_shell_result
-        fallback_result = _searxng_site_fallback(url, domain, request.max_length)
+        _fetch_log(trace_tag, f"[mcp-bridge][fetch] searxng_fallback: {url}")
+        fallback_result = _searxng_site_fallback(url, domain, request.max_length, trace_tag=trace_tag)
         if fallback_result is not None:
             fallback_result["direct_fetch_error"] = fetch_error
             return fallback_result
@@ -3017,15 +4362,17 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
     if "namu.wiki" in domain:
         structured_info_httpx = _extract_namu_wiki_info(html)
     elif any(p in domain for p in ("novelpia", "munpia", "kakaopage", "series.naver", "joara")):
-        structured_info_httpx = _extract_novel_platform_info(html, url)
-    else:
+        structured_info_httpx = _extract_novel_platform_info(html, url, trace_tag=trace_tag)
+    elif domain != "page.kakao.com":
         title_match = re.search(r'<title>([^<]+)</title>', html, re.IGNORECASE)
         if title_match:
             structured_info_httpx["title"] = title_match.group(1).strip()
+    structured_info_httpx.update(_first_published_fields(html, url, structured_info_httpx))
+    structured_info_httpx.update(_series_first_volume_fields(html, url, structured_info_httpx))
 
     if _is_munpia_official_detail_shell(url, structured_info_httpx):
-        # Munpia serves this 200 shell for a spoofed Chrome UA. The default
-        # httpx UA currently receives the work page; retry this exact route once.
+        # 문피아에서 Chrome 사용자 에이전트로 요청하면 HTTP 200이어도 빈 틀이 올 수 있다.
+        # 같은 작품 주소에 httpx 기본 사용자 에이전트로 한 번만 다시 요청한다.
         retry_headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
         try:
             retry_response = httpx.get(
@@ -3038,11 +4385,12 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
                 and 200 <= retry_response.status_code < 300
                 and ("text/html" in retry_content_type or "application/xhtml" in retry_content_type)
             ):
-                retry_info = _extract_novel_platform_info(retry_response.text, url)
+                retry_info = _extract_novel_platform_info(retry_response.text, url, trace_tag=trace_tag)
                 if _has_munpia_official_detail_content(retry_info):
                     html = retry_response.text
                     direct_response = retry_response
                     structured_info_httpx = retry_info
+                    structured_info_httpx.update(_first_published_fields(html, url, structured_info_httpx))
         except httpx.HTTPError:
             pass
 
@@ -3054,6 +4402,9 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
     ):
         return crawl4ai_shell_result
 
+    if domain == "www.munpia.com" and direct_response is not None and direct_response.status_code == 200:
+        structured_info_httpx.update(_munpia_first_episode_fields(
+            html, url, str(direct_response.url), structured_info_httpx))
     structured_info_httpx["fetch_method"] = "httpx"
 
     text = _html_to_text(html)  # 전문 추출 (길이 제한 없음)
@@ -3084,15 +4435,16 @@ def mcp_fetch(request: FetchRequest) -> Dict[str, Any]:
 @app.get("/health")
 @app.get("/healthz")
 def health_check() -> Dict[str, Any]:
-    """빠른 liveness 확인.
+    """서비스가 응답하는지 빠르게 확인한다.
 
-    expert_main startup에서 40개 이상의 shard를 동시에 확인하므로,
-    여기서는 내부 검색/크롤러/backend 호출을 하지 않는다. 깊은 준비 상태는
+    expert_main은 시작할 때 샤드 40개 이상을 동시에 확인한다.
+    여기서는 검색 엔진이나 크롤러를 호출하지 않는다. 연결을 포함한 준비 상태는
     /readyz 또는 /healthz/deep에서 확인한다.
     """
     return {
         "status": "ok",
         "bridge": True,
+        "audit_v2": _audit_snapshot(),
         "searchxng_url": SEARCHXNG_URL,
         "headless_search_enabled": HEADLESS_SEARCH_ENABLED,
     }
@@ -3101,7 +4453,7 @@ def health_check() -> Dict[str, Any]:
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("MCP_PORT", "3333")))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("MCP_PORT", "3333")), proxy_headers=False)
 
 
 if __name__ == "__main__":

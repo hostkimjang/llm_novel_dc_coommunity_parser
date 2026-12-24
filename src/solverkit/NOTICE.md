@@ -1,13 +1,17 @@
 # 외부 코드 고지
 
 이 키트는 vulnforge 검색 브라우저 솔버 스택(`services/search_browser/*`,
-`services/search_bridge/gate_store.py`)과 실험실 자산(`works/2026-12-11/lab-google-solver/`/)에서
+`services/search_bridge/gate_store.py`)과 실험실 자산(`works/2026-12-11/lab-google-solver/`)에서
 로직을 복사-적용해 재구성한 것이다. 원본은 vulnforge 저장소에 있고, 키트와의 차이(의존성 분리·
 하드코딩 제거·비전 저하 경로·큐 모드)는 보고서 `works/2026-12-11/report-solver-kit.md`에 매핑되어 있다.
 
-파생 로직의 원저작(보드 신선도·픽셀 체크박스·벤더 판정 규칙):
+파서에서는 2026-12-13에 `persist.py`의 SQLite 초기화 실패 시 연결을 닫도록 수정하고 Python 3.10에서도 쓸 수 있도록 시간대 표기를 `timezone.utc`로 바꿨다.
 
-- CaptchaKraken — LGPL-3.0-only. 원본 위치: `works/2026-12-11/lab-google-solver/vendor/CaptchaKraken`
+보드 신선도, 픽셀 체크박스와 벤더 판정 규칙의 출처는 다음과 같다.
+
+- [CaptchaKraken](https://github.com/CaptchaKraken/CaptchaKraken) (Copyright © 2026 CaptchaKraken LLC, LGPL-3.0-only)
+  - [LGPL 3.0 전문](LICENSES/LGPL-3.0-only.txt) · [GPL 3.0 전문](LICENSES/GPL-3.0-only.txt)
+  - 원본 위치는 `works/2026-12-11/lab-google-solver/vendor/CaptchaKraken`이다.
   - `keyframes.py` region-diff 게이트, `board_painted.py` 빈 패널 금지, `find_grid.py` 셀 상태
   - `tool_calls/find_checkbox.py` 평탄 각형 체크박스 탐색 임계값(우리는 순수 파이썬 재구현)
   - `verdicts.py` 벤더 판정 매핑(429->blocked, userverify/reload 신호)

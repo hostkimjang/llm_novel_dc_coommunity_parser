@@ -1,0 +1,34 @@
+# 검색 코어(SearXNG) 운영 정의입니다. 구조와 운영 절차는 docs/search_stack.md에 있습니다.
+#
+# bridge(127.0.0.1:3354)와 Crawl4AI(127.0.0.1:21235)는 아직 기존 정의로 실행합니다.
+# bridge는 네트워크 novel-research-233b-20260906_default 안에서 searchxng라는 이름으로 SearXNG를 찾습니다.
+# 그래서 프로젝트 이름, 서비스 이름, 네트워크, 호스트 포트를 기존 값 그대로 씁니다.
+# 운영 컨테이너 이름도 novel-research-233b-20260906-searchxng-1로 유지됩니다.
+#
+# image 줄과 previous-image 줄은 tools/search_core.py의 promote와 rollback이 고칩니다.
+# 직접 고칠 때도 태그와 digest를 함께 적습니다.
+# searxng/engines/naver.py는 업스트림 naver 엔진의 결과 URL 선택을 고친 파일입니다(파일 머리말 참고).
+# 같은 프로젝트에 Crawl4AI와 예전 bridge 컨테이너가 있으므로 --remove-orphans는 쓰지 않습니다.
+name: novel-research-233b-20260906
+
+services:
+  searchxng:
+    # previous-image: searxng/searxng:2026.12.4-e734a72f5@sha256:a20a461d9fc6b6ac3715291d8aa2b180ba0ce479a0663cbe068a5ee95e77f7b9
+    image: searxng/searxng:2026.12.19-d32e8c0b9@sha256:fef6fc765bbf465797b1aa22373b0f034ed2b92943f39ded6d91ab6a7704b84d
+    pull_policy: missing
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      # 읽기 전용으로 올린 엔진 파일의 바이트코드를 이미지 안 대신 /tmp에 씁니다.
+      PYTHONPYCACHEPREFIX: /tmp/searxng-pycache
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./searxng/engines/naver.py:/usr/local/searxng/searx/engines/naver.py:ro
+    ports:
+      - "127.0.0.1:19000:8080"
+
+networks:
+  default:
+    name: novel-research-233b-20260906_default
+    external: true

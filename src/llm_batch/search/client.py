@@ -6,11 +6,39 @@ import sys
 import time
 import random
 import threading
+import re
+import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+
+from .failure_cause import SEARCH_REQUEST_ID_HEADER
+
+
+_FETCH_CONTEXT: ContextVar[tuple[str, str]] = ContextVar("mcp_fetch_trace", default=("", ""))
+
+
+def fetch_trace_id(value: Optional[str]) -> str:
+    """Bound identifiers to a single ASCII token for headers and structured logs."""
+    return re.sub(r"[^A-Za-z0-9_.:@-]", "_", str(value or "").strip()[:128])
+
+
+@contextmanager
+def mcp_fetch_trace_context(*, run_id: Optional[str] = None, post_id: Optional[str] = None):
+    run, post = _FETCH_CONTEXT.get()
+    token = _FETCH_CONTEXT.set((run if run_id is None else fetch_trace_id(run_id),
+                                post if post_id is None else fetch_trace_id(post_id)))
+    try:
+        yield
+    finally:
+        _FETCH_CONTEXT.reset(token)
+
+
+def get_mcp_fetch_trace_context() -> Dict[str, str]:
+    return {k: v for k, v in zip(("run_id", "post_id"), _FETCH_CONTEXT.get()) if v}
 
 
 _ENDPOINT_SELECT_LOCK = threading.Lock()
@@ -19,6 +47,45 @@ _CLIENT_ENDPOINT_BACKOFF_LOCK = threading.Lock()
 _CLIENT_ENDPOINT_BACKOFF_UNTIL: Dict[str, float] = {}
 _SEARCH_ENDPOINT_STATES_LOCK = threading.Lock()
 _SEARCH_ENDPOINT_STATES: Dict[str, "_SearchEndpointState"] = {}
+
+
+def _search_has_optional_engine_gap(response: Dict[str, Any]) -> bool:
+    return bool(response.get("optional_unresponsive_engines")) or any(
+        any(
+            isinstance(entry, dict) and entry.get("reason") not in {"priority_reserve", "min_interval"}
+            for entry in dispatch.get("optional_skipped") or []
+        )
+        for dispatch in response.get("search_dispatches") or []
+        if isinstance(dispatch, dict)
+    )
+
+
+def _finish_character_age_shard_retry(
+    primary: Dict[str, Any], primary_endpoint: str, alternate_endpoint: str,
+    alternate: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    recovered = bool(
+        alternate and isinstance(alternate.get("results"), list) and alternate["results"]
+        and not _search_has_optional_engine_gap(alternate)
+        and not any(alternate.get(key) for key in (
+            "degraded", "possible_throttle", "error", "blocked", "malformed_response",
+            "unresponsive_engines", "engine_errors",
+        ))
+    )
+    selected = dict(alternate if recovered else primary)
+    retry = {
+        "primary_endpoint": primary_endpoint,
+        "primary_request_id": primary.get("search_request_id"),
+        "alternate_endpoint": alternate_endpoint,
+        "alternate_request_id": (alternate or {}).get("search_request_id"),
+        "recovered": recovered,
+    }
+    selected["character_age_shard_retry"] = retry
+    selected["retry_count"] = int(selected.get("retry_count") or 0) + 1
+    if recovered:
+        selected["fallback_recovered"] = True
+    print(f"[mcp_character_age_shard_retry] {json.dumps(retry, ensure_ascii=False)}", file=sys.stderr)
+    return selected
 
 
 class _SearchEndpointState:
@@ -68,6 +135,7 @@ def _shared_search_request_slot(endpoint: str, query: str, purpose: str, attempt
         yield admission
     except BaseException as exc:
         admission["error_type"] = type(exc).__name__
+        admission["error"] = " ".join(str(exc).split())[:200]
         raise
     finally:
         admission["http_elapsed_ms"] = round((time.monotonic() - started_at) * 1000, 3)
@@ -79,6 +147,19 @@ def _shared_search_request_slot(endpoint: str, query: str, purpose: str, attempt
             sys.stderr.flush()
         except Exception:
             pass
+
+
+def _note_search_response(admission: Dict[str, Any], response: Any) -> None:
+    """bridge가 붙인 검색 ID와 오류 응답 본문 앞부분을 요청 기록에 남긴다."""
+    try:
+        request_id = str(response.headers.get(SEARCH_REQUEST_ID_HEADER) or "").strip()
+        if request_id:
+            admission["search_request_id"] = request_id[:64]
+        status = admission.get("http_status")
+        if isinstance(status, int) and status >= 400:
+            admission["response_head"] = " ".join(str(response.text or "").split())[:200]
+    except Exception:
+        pass
 
 
 def _parse_endpoints(raw: str) -> List[str]:
@@ -270,21 +351,33 @@ class MCPClient:
 
         endpoint_limit = 1 if source_binding is not None else self.max_endpoints_per_search
         max_retries = 0 if source_binding is not None else self.search_max_retries
-        for endpoint in self._candidate_endpoints()[: endpoint_limit]:
+        endpoints = self._candidate_endpoints()[:endpoint_limit]
+        partial_response: Optional[Dict[str, Any]] = None
+        partial_endpoint = ""
+        for index, endpoint in enumerate(endpoints):
             url = f"{endpoint.rstrip('/')}/mcp/search"
             endpoint_degraded_empty = False
             endpoint_error = False
-            for attempt in range(max_retries + 1):
+            # HTTP와 핵심 엔진이 정상이어도 선택 엔진이 중단되면 검색 결과가 누락될 수 있다.
+            # 다음 샤드를 한 번만 점검하고 이후 요청에는 원래 샤드를 쓴다.
+            retry_limit = 0 if partial_response is not None else max_retries
+            for attempt in range(retry_limit + 1):
                 try:
                     with _shared_search_request_slot(endpoint, query, purpose or "", attempt) as admission:
                         response = httpx.post(url, json=payload, timeout=self.search_timeout_sec)
                         status_code = getattr(response, "status_code", None)
                         admission["http_status"] = status_code if type(status_code) is int else None
-                    response.raise_for_status()
-                    data = response.json()
+                        # HTTP 오류와 JSON 오류도 이 요청 기록 한 줄에 남도록 기록 범위 안에서 확인한다.
+                        _note_search_response(admission, response)
+                        response.raise_for_status()
+                        data = response.json()
+                        if isinstance(data, dict) and data.get("search_request_id"):
+                            admission["search_request_id"] = str(data["search_request_id"])[:64]
                     if not isinstance(data, dict):
                         if source_receipt_digest:
                             raise ValueError("source-bound direct-search non-object response")
+                        if partial_response is not None:
+                            break
                         return {
                             "query": query,
                             "results": [],
@@ -302,6 +395,16 @@ class MCPClient:
 
                     results = data.get("results", [])
                     degraded = bool(data.get("degraded") or data.get("possible_throttle"))
+                    if partial_response is not None:
+                        return _finish_character_age_shard_retry(partial_response, partial_endpoint, endpoint, data)
+                    if (
+                        purpose == "character_age_probe" and index + 1 < len(endpoints)
+                        and not degraded and _search_has_optional_engine_gap(data)
+                        and data.get("same_shard_character_age_recovered") is not True
+                    ):
+                        self.endpoint = endpoint
+                        partial_response, partial_endpoint = data, endpoint
+                        break
                     if (
                         self.search_retry_on_degraded_empty
                         and isinstance(results, list)
@@ -310,7 +413,7 @@ class MCPClient:
                     ):
                         last_data = data
                         endpoint_degraded_empty = True
-                        if attempt < max_retries:
+                        if attempt < retry_limit:
                             sleep_sec = (self.search_retry_backoff_ms / 1000.0) * (attempt + 1)
                             time.sleep(sleep_sec)
                             continue
@@ -321,18 +424,20 @@ class MCPClient:
                 except httpx.HTTPError as exc:
                     last_error = exc
                     endpoint_error = True
-                    if attempt >= max_retries:
+                    if attempt >= retry_limit:
                         break
                     sleep_sec = (self.search_retry_backoff_ms / 1000.0) * (attempt + 1)
                     time.sleep(sleep_sec)
                 except Exception as exc:  # JSON parse 등 비HTTP 에러도 1회 재시도 허용
                     last_error = exc
                     endpoint_error = True
-                    if attempt >= max_retries:
+                    if attempt >= retry_limit:
                         break
                     sleep_sec = (self.search_retry_backoff_ms / 1000.0) * (attempt + 1)
                     time.sleep(sleep_sec)
 
+            if partial_response is not None and endpoint != partial_endpoint:
+                return _finish_character_age_shard_retry(partial_response, partial_endpoint, endpoint)
             if self.endpoint_failover and (endpoint_error or endpoint_degraded_empty):
                 _mark_client_endpoint_backoff(endpoint)
                 continue
@@ -507,7 +612,8 @@ class MCPClient:
             latency = (_time.perf_counter() - t0) * 1000
             return {"ok": False, "latency_ms": round(latency, 1), "error": str(e)}
 
-    def fetch(self, url: str, max_length: int = 0) -> Optional[Dict[str, Any]]:
+    def fetch(self, url: str, max_length: int = 0, *, run_id: Optional[str] = None,
+              post_id: Optional[str] = None, request_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """URL의 웹 페이지를 가져와서 텍스트와 구조적 정보를 반환한다.
 
         max_length=0 이면 길이 제한 없이 전문 반환.
@@ -517,11 +623,24 @@ class MCPClient:
         Returns:
             {url, domain, text, structured_info} 또는 실패 시 None
         """
-        payload = {"url": url, "max_length": max_length}
+        trace = get_mcp_fetch_trace_context()
+        for key, value in (("run_id", run_id), ("post_id", post_id)):
+            if value is not None:
+                trace[key] = fetch_trace_id(value)
+        trace["request_id"] = fetch_trace_id(request_id) or f"fetch-{uuid.uuid4().hex[:12]}"
+        trace = {k: v for k, v in trace.items() if v}
+        headers = {"X-Trace-" + k.replace("_", "-").title(): v for k, v in trace.items()}
+        payload = {"url": url, "max_length": max_length, **trace}
         for endpoint in self._candidate_endpoints():
             fetch_url = f"{endpoint.rstrip('/')}/mcp/fetch"
             try:
-                response = httpx.post(fetch_url, json=payload, timeout=50.0)
+                try:
+                    response = httpx.post(fetch_url, json=payload, headers=headers, timeout=50.0)
+                except TypeError as exc:
+                    # 이전 전송 어댑터는 json과 timeout만 받는다.
+                    if "unexpected keyword argument 'headers'" not in str(exc):
+                        raise
+                    response = httpx.post(fetch_url, json=payload, timeout=50.0)
                 response.raise_for_status()
                 self.endpoint = endpoint
                 return response.json()
