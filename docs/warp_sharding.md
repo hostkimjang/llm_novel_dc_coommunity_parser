@@ -4,6 +4,8 @@
 
 운영 품질 게이트와 검증 결과는 `docs/devs/OPERATION_QUALITY_CHECKLIST.md`, `docs/devs/VERIFICATION_RESULTS.md`에 기록한다.
 
+질의와 상세 조회가 어느 서비스를 거치는지는 [검색 엔진 코어 아키텍처](search_engine_architecture.md)에 있다. 검색 코어(SearXNG)의 고정 버전·설정·네이버 패치, 엔진 상태, 업그레이드 절차와 단일 PC 구성은 [검색 스택 구조와 운영](search_stack.md)을 참고한다. shard의 SearXNG도 같은 고정 이미지와 설정을 쓴다(아래 [검색 코어와 맞추기](#검색-코어와-맞추기)).
+
 ## 검증 실행 예시
 
 테스트런·검증런은 대시보드를 켠 상태(`--no-dashboard` 없음)에서 요청 병렬도 12로 실행한다. 기존 shard만 쓰고 Docker 기동·재생성을 하지 않으려면 `--reuse-shards-only`를 붙인다.
@@ -11,6 +13,21 @@
 ```bash
 python expert_main.py tests/inputs/sample.jsonl --parallel 12 --reuse-shards-only
 ```
+
+### 배치를 WARP shard로 보내기
+
+2026-11-27부터 배치 런은 단일 PC bridge(3354) 대신 WARP shard로 보낸다(사용자 결정). shard endpoint를 환경 변수로 직접 주고 Docker 기동·재생성을 막는다.
+
+```powershell
+$env:MCP_ENDPOINT = "http://127.0.0.1:3333"
+$env:MCP_ENDPOINTS = (3333..3344 | ForEach-Object { "http://127.0.0.1:$_" }) -join ","
+$env:MCP_ENDPOINTS_AUTOGEN = "0"
+python expert_main.py --input <입력.jsonl> --output <결과.json> --parallel 12 --reuse-shards-only --no-auto-up-shards --no-auto-recreate-shards
+```
+
+시작 로그에 `MCP shards: http://127.0.0.1:3333..http://127.0.0.1:3344 (count=12)`와 shard마다 `OK shard#N` 줄이 나와야 한다. 예전 실행 기록의 `environment_overrides`(예: `novelpia_viewer_20261122/full/PROCESS_run.json`)에는 `MCP_ENDPOINT`·`MCP_ENDPOINTS`가 3354로 들어 있으므로 그대로 가져다 쓰지 말고 덮어쓴다. 실행 전에 `warp-N` 컨테이너에서 `https://www.cloudflare.com/cdn-cgi/trace`가 `warp=on`인지 확인한다.
+
+11-27 검증 배치(글 8건, 실행 `20261127_020734_932671`)에서 검색 100회가 모두 shard로 나갔다. 결과가 빈 검색 26건의 작업자 로그 줄에 `id=`와 `cause=`가 모두 찍혔고, 26건 모두 shard bridge의 `search_diagnostic` 기록과 ID·필터 사유가 일치했다. [검증 기록](../out/search_diag_shard_batch_20261127/VERIFY.json)
 
 ## 병렬도와 endpoint 구성
 
@@ -55,6 +72,8 @@ shard N 하나는 다음 서비스로 이루어진다.
 
 호스트의 `expert_main.py`는 `MCP_ENDPOINTS=http://localhost:3333,http://localhost:3334,...`의 endpoint 중에서 shard를 고른다. `MCPClient`는 클라이언트를 만들 때 shard 하나를 정해 쓰므로, 한 worker 안의 `search()`·`fetch()`는 같은 `mcp-bridge`를 거쳐 같은 WARP 번들로 나간다. 기본 shard가 실패하면 `MCP_CLIENT_ENDPOINT_FAILOVER`에 따라 pool의 다른 endpoint로 우회할 수 있다.
 
+원문의 인물명·나이 조합을 조회하는 `character_age_probe`는 Google CSE 누락이 기록되고 해당 인물과 나이가 같은 주인공 항목으로 연결된 결과가 없을 때, 브리지가 같은 SearXNG의 Naver에 검색어를 보강해 한 번 조회한다. 보강 조회에서 이름·주인공 역할·나이가 이어진 결과를 우선 반환하고 요청의 원래 검색어와 CSE 상태를 보존한다. 응답의 `same_shard_character_age_recovered`와 `search_dispatches[].character_age_refinement_query`에서 이 경로를 확인할 수 있다. 동일 샤드에서 회수하지 못한 경우에는 클라이언트의 설정에 따라 다음 샤드에서 한 번 더 조회할 수 있다. 해당 경로는 `[mcp_character_age_shard_retry]`에 두 요청 ID를 남긴다.
+
 ## Compose 파일 만들기
 
 실제 shard 구성은 `tools/warp_shards.py`가 만든다. `render`는 `docker-compose.warp-shards.generated.yml`을 쓰고, `up`은 같은 구성으로 컨테이너를 띄운다.
@@ -85,16 +104,18 @@ services:
       - ./docker/warp/state/warp-1/etc:/etc/warp
 
   searchxng-1:
-    image: searxng/searxng:latest
+    image: searxng/searxng:2026.11.17-cf3c20177@sha256:47f9f764a453752574d117f6d77d40a1168fe3c95cb9e117cbc6aa6b295831c3  # render할 때 docker/search-core/compose.yml에서 읽는다
     restart: unless-stopped
     network_mode: "service:warp-1"
     depends_on:
       - warp-1
     volumes:
-      - ./docker/searchxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./docker/search-core/searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - ./docker/search-core/searxng/engines/naver.py:/usr/local/searxng/searx/engines/naver.py:ro
     environment:
       - SEARXNG_BASE_URL=http://localhost:19001/
       - SEARXNG_SECRET=${SEARXNG_SECRET:-change-me-please-change}
+      - PYTHONPYCACHEPREFIX=/tmp/searxng-pycache
 
   crawl4ai-1:
     image: unclecode/crawl4ai:latest
@@ -112,15 +133,25 @@ services:
       context: .
       dockerfile: docker/browser-search/Dockerfile
     restart: unless-stopped
+    init: true
     network_mode: "service:warp-1"
     shm_size: "2g"
     depends_on:
       - warp-1
+    volumes:
+      - ./out/browser_search_evidence/browser-search-1:/var/lib/browser-search-evidence
+      - ./src/llm_batch/browser_search:/app/src/llm_batch/browser_search:ro
+      - ./src/solverkit:/app/src/solverkit:ro
+      - ./out/solver/browser-search-1:/app/out/solver
     environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - SOLVERKIT_SOLVER_ENABLED=${SOLVERKIT_SOLVER_ENABLED:-0}
+      - SOLVERKIT_LEDGER_DIR=${SOLVERKIT_LEDGER_DIR:-}
       - BROWSER_SEARCH_PROVIDER_ORDER=${BROWSER_SEARCH_PROVIDER_ORDER:-cloak,naver}
       - BROWSER_SEARCH_GOOGLE_MIN_INTERVAL_SEC=${BROWSER_SEARCH_GOOGLE_MIN_INTERVAL_SEC:-45}
       - BROWSER_SEARCH_GOOGLE_JITTER_SEC=${BROWSER_SEARCH_GOOGLE_JITTER_SEC:-15}
       - BROWSER_SEARCH_BLOCK_COOLDOWN_SEC=${BROWSER_SEARCH_BLOCK_COOLDOWN_SEC:-7200}
+      - BROWSER_SEARCH_EVIDENCE_DIR=/var/lib/browser-search-evidence
 
   mcp-bridge-1:
     build:
@@ -134,14 +165,70 @@ services:
       - searchxng-1
       - crawl4ai-1
       - browser-search-1
+    volumes:
+      - ./src/llm_batch:/app/src/llm_batch:ro  # 이미지에 복사된 코드 대신 저장소의 현재 코드로 실행한다
+      - ./src/solverkit:/app/src/solverkit:ro
+      - ./out/solver/mcp-bridge-1:/app/out/solver
     environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - SOLVERKIT_SOLVER_ENABLED=${SOLVERKIT_SOLVER_ENABLED:-0}
+      - MCP_SOLVER_GATE_STATE=${MCP_SOLVER_GATE_STATE:-}
+      - MCP_SOLVER_LEDGER_DIR=${MCP_SOLVER_LEDGER_DIR:-}
       - SEARCHXNG_URL=http://warp-1:8080
       - SEARCHXNG_URLS=http://warp-1:8080
       - CRAWL4AI_URL=http://warp-1:11235
       - HEADLESS_SEARCH_URL=http://warp-1:8765/search
       - HEADLESS_SEARCH_ENABLED=${HEADLESS_SEARCH_ENABLED:-1}
+      - MCP_SEARCH_ENGINES=${MCP_SEARCH_ENGINES:-google,bing,webcrawler,naver}
+      - MCP_DIRECT_SEARCH_FALLBACK=${MCP_DIRECT_SEARCH_FALLBACK:-0}
+      - MCP_SEARCH_OPTIONAL_ENGINES=${MCP_SEARCH_OPTIONAL_ENGINES:-}  # 보조 엔진. 이 엔진의 정지·오류는 검색 실패로 치지 않는다
       - MCP_PORT=3333
 ```
+
+### 검색 코어와 맞추기
+
+2026-11-18 전까지 shard SearXNG는 `searxng/searxng:latest`와 예전 `docker/searchxng/settings.yml`을 썼다. 로컬의 latest 태그는 2026.4.22 이미지를 가리켰고, 이 이미지의 naver 파서는 지금 네이버 화면에서 0건을 냈다. 그래서 shard 검색 결과는 무관한 bing 결과와 bridge가 호스트 IP로 직접 받은 네이버 결과뿐이었다. 지금은 다음처럼 맞춘다.
+
+- **SearXNG:** `render`가 [docker/search-core/compose.yml](../docker/search-core/compose.yml)의 태그@digest 고정값을 읽어 `searchxng-N` 이미지로 쓰고, 검색 코어의 설정과 naver 패치를 마운트한다. 검색 코어 버전을 바꾸면 `python tools/search_core.py sync-shards`가 실행 중인 `searchxng-N`만 같은 shard 수·포트로 다시 만들고, 이미지 digest·`/healthz`·첫째와 마지막 shard의 카나리아 3개를 확인한다. `upgrade`가 승격한 뒤와 `rollback` 뒤에는 이 동기화가 자동으로 돈다.
+- **검색 서비스 코드**는 읽기 전용으로 마운트한다. `mcp-bridge-N`은 `src/llm_batch`를, `browser-search-N`은 `src/llm_batch/browser_search`를 사용하고 두 서비스 모두 `src/solverkit`을 공유한다. 이전 구성에서 전환할 때는 기존 풀 크기와 포트로 정의를 다시 생성해 두 서비스의 마운트와 환경 변수를 반영한다. 의존성이 바뀌면 이미지를 다시 빌드한다.
+- **나가는 IP:** `searchxng-N`, `crawl4ai-N`, `browser-search-N`은 `warp-N`의 네트워크를 함께 쓰므로 WARP IP로 나간다. `mcp-bridge-N`은 그 namespace 밖에 있어서, bridge가 직접 보내는 요청(네이버·Bing HTML 직접 검색 폴백, `/mcp/fetch`의 httpx 폴백)은 호스트 IP로 나간다. 그래서 직접 검색 폴백(`MCP_DIRECT_SEARCH_FALLBACK`)의 기본값은 0이다. 2026-11-18 확인으로 IPv4 출구는 16개 shard 모두 같은 `104.28.211.29`였다. shard마다 다른 것은 IPv6 출구뿐이고(shard 2·6은 같은 /64), 네이버·노벨피아·문피아처럼 IPv4만 있는 사이트에는 shard 분리 효과가 없다. IPv6도 공용 풀에서 나와, 11-18 18:00에는 shard 5·9가 같은 주소, shard 7·10·11·15가 같은 /64였다. WARP를 다시 연결하면 주소가 바뀐다. 11-28 shard 1에서 `warp-cli disconnect` 후 `connect`로 IPv6 출구가 바뀌는 것을 다시 확인했다. IPv4와 터널 안쪽 주소는 그대로였다. 끊긴 몇 초 동안은 이 namespace의 요청이 호스트 회선으로 나갈 수 있으므로, shard에 요청이 없을 때 실행한다.
+
+템플릿 기본값은 bridge 코드 기본값과 같다(엔진 `google,bing,webcrawler,naver`, 재시도 1, 2페이지, soft fail, 헤드리스 폴백). 2026.11.17 이미지에는 `webcrawler` 엔진이 없어 SearXNG가 이 이름을 무시한다. 검증 실행용 bridge는 단일 PC bridge(3354)의 값에 google cse 보조 엔진(2026-11-18 A/B 뒤 채택)을 더해 만든다. compose 변수는 `up` 할 때 셸 환경에서 읽히므로, 아래 값을 넣고 bridge만 다시 만든다.
+
+```powershell
+$env:MCP_SEARCH_ENGINES = 'google,bing,naver,google cse'; $env:MCP_SEARCH_FALLBACK_ENGINES = 'google,bing,naver,google cse'
+$env:MCP_SEARCH_OPTIONAL_ENGINES = 'google cse'
+$env:MCP_SEARCH_MAX_RETRIES = '0'; $env:MCP_SEARCH_MAX_PAGES = '1'; $env:MCP_SEARCH_RETRY_ON_EMPTY = '0'
+$env:MCP_SEARCH_SOFT_FAIL = '0'; $env:MCP_SEARCH_TIMEOUT_SEC = '15'
+$env:HEADLESS_SEARCH_ENABLED = '0'; $env:MCP_DIRECT_SEARCH_FALLBACK = '0'
+python tools/warp_shards.py render --count 16
+docker compose -p warp-shards -f docker-compose.warp-shards.generated.yml up -d --no-deps --no-build --force-recreate (1..16 | ForEach-Object { "mcp-bridge-$_" })
+```
+
+이 값 없이 `warp_shards.py up`이나 `recreate`를 실행하면 bridge가 템플릿 기본값으로 돌아간다. 다시 만든 뒤에는 `docker inspect`로 bridge 환경 변수를 확인한다.
+
+보조 엔진 예산은 템플릿 기본값(`MCP_SEARCH_OPTIONAL_BUCKET=8`, `MCP_SEARCH_OPTIONAL_REFILL_SEC=240`, `MCP_SEARCH_OPTIONAL_COOLDOWN_SEC=900`, `MCP_SEARCH_OPTIONAL_COOLDOWN_MAX_SEC=7200`)으로 들어간다. 바꾸려면 위 명령 전에 같은 이름의 환경 변수를 넣는다. 뜻은 [검색 스택 구조와 운영](search_stack.md) 3.4절에 있다.
+
+WARP 3333의 브리지에는 별도 Compose 오버라이드로 `MCP_SEARCH_CSE_PRIORITY_RESERVE=4`를 적용했다. 한도 8회 안에서 작품 식별·공식 링크 확인의 첫 요청에 4회분을 남긴다. 전체 예산과 쿨다운은 기존 설정을 적용한다. 나머지 샤드의 템플릿 기본값은 0이다. [3333 배포 기록](../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/PRIORITY_DEPLOYMENT.json)
+
+3333에 `MCP_SEARCH_CSE_MIN_INTERVAL_SEC=245`도 적용했다. Google CSE가 포함된 요청이 끝날 때부터 간격을 계산하므로, 단일 워커가 초 단위로 보내는 연속 검색에도 적용된다. 90초 설정에서 약 99초 떨어진 두 번째 호출이 다시 429를 받아, 단독 검색에서 확인했던 245초 간격으로 늘렸다. 재배포 설정에는 당시 쿨다운 만료 시각과 실패 횟수를 담았다. 첫 검색이 만료 뒤에 들어오면서 두 값이 실제 브리지 상태에 반영되지 않았고, 이를 프로세스 시작 시점 기준의 유효성 검사로 수정했다. [245초 설정 배포 기록](../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/PACED_245_DEPLOYMENT.json) · [실패 횟수 보존 수정 적용](../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/BOOTSTRAP_DEPLOYMENT.json)
+
+3333의 `mcp-bridge-1`에만 `MCP_SEARCH_CSE_PRIORITY_ONLY=1`을 적용했다. 245초가 지난 뒤의 첫 슬롯을 작품 단서·공식 근거 확인용으로 남긴다. 원문 한 단어만 노벨피아 상세 사이트에 넣는 탐침은 일반 검색으로 처리한다. 같은 WARP와 SearXNG 컨테이너에 연결되며 일반 검색은 CSE가 빠진 사유를 기록한다. [3333 적용 설정과 확인](../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/EXACT_TITLE_PRIORITY_DEPLOYMENT.json)
+
+`warp-N`을 재시작하거나 다시 만들면 같은 network namespace를 쓰던 `searchxng-N`, `crawl4ai-N`, `browser-search-N`이 예전 namespace에 남는다. 그러면 bridge `/readyz`가 `degraded`(Connection refused)가 된다. 11-18 17:25에 warp-9 재시작 뒤 실제로 이렇게 됐다. 이때는 세 서비스를 다시 만든다.
+
+```powershell
+docker compose -p warp-shards -f docker-compose.warp-shards.generated.yml up -d --no-deps --no-build --force-recreate searchxng-9 crawl4ai-9 browser-search-9
+```
+
+browser-search 이미지를 다시 만들 때는 `src`와 Dockerfile만 빌드 문맥으로 넘긴다. 저장소에 `.dockerignore`가 없어서 compose의 `context: .`로 빌드하면 `out/`까지 보낸다. 이미지는 cloakbrowser 0.4.8에 들어 있는 Chromium을 `/opt/cloakbrowser/chrome`으로 쓴다. Debian `/usr/bin/chromium`은 이 호스트에서 실행 직후 SIGTRAP으로 종료된다. 새 이미지는 shard 하나에서 확인한 뒤 나머지에 반영한다.
+
+```powershell
+cmd /c "tar -cf - --exclude=__pycache__ src docker/browser-search/Dockerfile | docker build -t llm-batch-browser-search:latest -f docker/browser-search/Dockerfile -"
+docker compose -p warp-shards -f docker-compose.warp-shards.generated.yml up -d --no-deps --no-build --force-recreate browser-search-15
+```
+
+2026-11-27에 이 방법으로 16개를 다시 만들었고, 이전 이미지는 `llm-batch-browser-search:rollback-20260708`로 남겼다. 되돌리려면 이 태그를 `llm-batch-browser-search:latest`에 다시 붙이고 같은 compose 명령으로 browser-search만 다시 만든다. [반영 기록](../out/search_diagnostics_rollout_20261127/ROLLOUT.json)
 
 ## 호스트에서 실행하기
 
@@ -193,9 +280,13 @@ python expert_main.py tests/inputs/sample.jsonl --parallel 12
 | --- | --- | --- |
 | `BROWSER_SEARCH_PROVIDER_ORDER` | `cloak,naver` | 헤드리스 브라우저 검색 제공자 순서. 기본은 CloakBrowser를 먼저 쓰고 다음에 Naver 검색을 쓴다. `playwright`, `ucd` 같은 Google 직접 제공자를 여러 개 이어 붙이면 CAPTCHA가 날 때 연쇄 재시도가 늘 수 있으므로 기본값을 권장한다. |
 | `BROWSER_SEARCH_GOOGLE_MIN_INTERVAL_SEC` / `BROWSER_SEARCH_GOOGLE_JITTER_SEC` | `45` / `15` | shard별 Google 직접 브라우저 검색의 최소 간격과 무작위 추가 지연(초) |
-| `BROWSER_SEARCH_BLOCK_COOLDOWN_SEC` | `7200` | CAPTCHA나 차단 징후가 보이면 그 shard에서 Google 직접 브라우저 검색을 멈추는 시간(초) |
-| `BROWSER_SEARCH_SOLVER_ENGINES` | `google,naver` | 차단 화면에서 솔버 키트가 개입할 엔진. 마스터 스위치는 `SOLVERKIT_SOLVER_ENABLED`(기본 off)다 — [차단 화면 솔버](devs/BROWSER_SEARCH_SOLVER_KO.md) 참고. |
-| `SOLVERKIT_*`(솔버 키트) | 전부 기본값=off | 차단 화면 챌린지 솔버 설정(프로바이더 엔드포인트·모델·예산·행동기·장부). 기본값에서는 기존 차단 동작과 `/search` 응답 모양이 그대로다. |
+| `BROWSER_SEARCH_BLOCK_COOLDOWN_SEC` | `7200` | 차단 화면으로 판정하면 그 shard에서 Google 직접 브라우저 검색을 멈추는 시간(초). 판정은 최종 URL(`/sorry`), 상태 429, CAPTCHA 폼·reCAPTCHA 요소, 결과 링크가 없는 화면의 비정상 트래픽 문구로 한다. |
+| `BROWSER_SEARCH_EVIDENCE_DIR` | `/tmp/browser-search-evidence` | 차단·동의·JS 요구·0건·예외 판정의 근거(JSON, HTML gzip, 화면)를 남길 디렉터리. `off`면 파일 없이 stderr 한 줄만 남긴다. WARP shard compose는 `/var/lib/browser-search-evidence`로 지정하고 저장소 `out/browser_search_evidence/browser-search-N`을 붙여, 컨테이너를 다시 만들어도 근거가 남는다. |
+| `BROWSER_SEARCH_EVIDENCE_MAX_ITEMS` / `BROWSER_SEARCH_EVIDENCE_HTML_MAX_BYTES` | `200` / `3000000` | 보관할 근거 건수와 HTML 저장 상한(바이트). 오래된 근거부터 지운다. |
+| `SOLVERKIT_SOLVER_ENABLED` | `0` | 브리지의 엔진·주소별 대기와 브라우저의 차단 처리를 켠다. [검색 경로 선택과 브라우저 차단 처리](devs/BROWSER_SEARCH_SOLVER_KO.md)에서 예산과 진단 항목을 확인한다. |
+| `BROWSER_SEARCH_SOLVER_ENGINES` | `google,naver` | 브라우저에서 처리할 엔진 목록 |
+| `MCP_SOLVER_GATE_STATE` | 비어 있음 | 브리지의 SQLite 파일 경로. `/app/out/solver/gate.sqlite`로 지정하면 호스트의 `out/solver/mcp-bridge-N`에 저장한다. |
+| `MCP_SOLVER_LEDGER_DIR` / `SOLVERKIT_LEDGER_DIR` | 비어 있음 | 브리지와 브라우저의 JSONL 기록 경로. 컨테이너마다 `/app/out/solver`가 서로 다른 `out/solver/<서비스 이름>`에 연결된다. 화면 근거와 별도로 관리한다. |
 
 ## 운영 명령
 
@@ -210,6 +301,8 @@ python expert_main.py tests/inputs/sample.jsonl --parallel 12 --no-auto-up-shard
 | WARP 연결 상태와 egress IP | `python tools/warp_shards.py status` | shard별 `warp-cli --accept-tos status`와 `curl https://www.cloudflare.com/cdn-cgi/trace` 출력. `trace`의 `ip=`, `warp=` 값으로 실제 WARP 경유 여부를 본다. |
 | 특정 shard만 다시 만들기 | `python tools/warp_shards.py recreate --shards 33,35-38` | 지정한 shard 번들만 재생성한다. |
 | shard 준비 상태 감사 | `python tools/audit_search_shards.py --count 36` | MCP `/healthz`·`/readyz`, SearchXNG UI 포트, Docker 상태를 `out/search_shard_audit_*.json`에 저장한다. |
+| shard SearXNG를 검색 코어 버전으로 맞추기 | `python tools/search_core.py sync-shards` | 실행 중인 `searchxng-N`만 다시 만들고 digest·`/healthz`·카나리아를 확인한다. `expert_main.py`가 돌고 있으면 바꾸지 않는다. |
+| shard 하나의 엔진별 적중 보기 | `python tools/search_core.py canary --url http://127.0.0.1:19016 --engines "naver,bing,google cse"` | 카나리아 질의 20개의 엔진별 적중·오류·사이트 첫 페이지 URL 수 |
 
 endpoint를 직접 지정할 때는 다음처럼 실행한다.
 

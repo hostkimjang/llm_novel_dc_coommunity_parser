@@ -660,14 +660,14 @@ seed movement만으로 채택 금지. 모든 loop는 **3중 회귀축**을 통�
 
 ## 9. 함정 (anti-patterns — 하지 말 것)
 
-- ❌ 표면별 단건 패치 누적(`_title_directly_in_post`에만 가드 추가 등) → 다른 rescue 진입점이 우회. **반드시 단일 술어 + 전 진입점**.
-- ❌ seed movement만 보고 채택 → 비-seed 회귀를 못 봄. **전수 collateral + 골든 필수**.
-- ❌ 고정 테스트 핀 목록만 실행 → 변경 모듈의 회귀 누락(IMP-300). **git diff 기반 + 전체 sweep**.
-- ❌ judge에 파이프라인 결론 먼저 노출 → confirmation bias. **blind 후 대조**.
-- ❌ 단순 변화량을 회귀로 판정 → 정당 recall 개선 차단. **정답 방향 대조 후 판정**.
-- ❌ `official_title` 무분별 확대, slang_db production write-back, post_id 하드코딩, 게이트 혼용 보고.
-- ❌ canary 1회 통과를 무회귀 증명으로 간주 → ≥2회 + 결정적 replay.
-- ❌ runtime 완료를 semantic 승인으로 오독, full_scan_approval 주장.
+- 표면별 단건 패치 누적(`_title_directly_in_post`에만 가드 추가 등) → 다른 rescue 진입점이 우회. **반드시 단일 술어 + 전 진입점**.
+- seed movement만 보고 채택 → 비-seed 회귀를 못 봄. **전수 collateral + 골든 필수**.
+- 고정 테스트 핀 목록만 실행 → 변경 모듈의 회귀 누락(IMP-300). **git diff 기반 + 전체 sweep**.
+- judge에 파이프라인 결론 먼저 노출 → confirmation bias. **blind 후 대조**.
+- 단순 변화량을 회귀로 판정 → 정당 recall 개선 차단. **정답 방향 대조 후 판정**.
+- `official_title` 무분별 확대, slang_db production write-back, post_id 하드코딩, 게이트 혼용 보고.
+- canary 1회 통과를 무회귀 증명으로 간주 → ≥2회 + 결정적 replay.
+- runtime 완료를 semantic 승인으로 오독, full_scan_approval 주장.
 
 ---
 

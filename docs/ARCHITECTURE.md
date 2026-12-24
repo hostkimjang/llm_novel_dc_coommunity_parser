@@ -34,6 +34,8 @@
 
 그림의 원본은 아이콘과 글꼴을 포함한 [system-overview.html](assets/architecture/system-overview.html)이다. 구성이 바뀌면 원본을 고친 뒤 밝은 테마와 어두운 테마 PNG를 다시 만든다.
 
+그림은 WARP shard를 쓰는 표준 구성이다. 현재 단일 PC 검증 실행은 WARP 없이 bridge 하나와 SearXNG 하나를 쓴다. 실제 구성과 엔진 상태는 [검색 스택 구조와 운영](search_stack.md)에 있다.
+
 | 구성 요소 | 위치 | 책임 |
 | --- | --- | --- |
 | `AgenticPipeline` | `src/llm_batch/agentic_pipeline.py` | 게시글 한 건의 분석 단위. 입력 정규화, 이미지·OCR 보강, 선택 관측, Orchestrator 호출, 출력 변환을 묶는다. |
@@ -102,6 +104,8 @@ flowchart LR
 
 `HOLD`나 `context_only` 결과에도 문맥상 참조 후보가 남을 수 있다. 작품 후보와 공개 제목·URL은 별도 필드다.
 
+본문의 약칭과 독서 감상이 같은 작품을 가리키고 다른 주된 작품 단서가 없으면, 약칭 관계의 보류를 다시 평가한다. 이때 현재 후보와 정확히 일치하는 공식 웹소설 검색 결과와, 정식 제목을 제목에 쓰고 같은 약칭을 본문에서 작품명으로 쓴 독립 커뮤니티 글이 함께 필요하다. 이 근거는 `authored_reading_alias_corroboration`으로 남긴다. 저장 직전에도 같은 제목과 후보 URL을 기준으로 근거를 다시 확인하며, 공식 링크 공개에는 별도의 상세 페이지 검증이 필요하다.
+
 ## 6. 선택 기능
 
 아래 기능의 기본값은 기능마다 다르다. 실행 설정은 CLI > 환경 변수 > 실행 프로필(`--execution-profile`) > 기존 기본값 순서로 정해지며, 실제 값은 시작 로그와 manifest의 유효 설정으로 확인한다. 결과를 기록만 하고 공개 판정에는 영향을 주지 않는 기능은 표에 그렇게 적었다.
@@ -116,6 +120,10 @@ flowchart LR
 | Slang DB | `--slang-db` | 기본 OFF. 중앙 slang DB 검토용 저장 |
 | native 복구 | `--native-recovery ON`과 정책 파일·SHA | 기본 OFF. 일반 분석이 끝난 뒤 같은 호출의 문맥으로 별도 복구를 실행한다. 결과는 별도 파일(`SEPARATE_RESULT_ONLY`)이며 원래 결과·manifest·WAL을 덮어쓰지 않는다. 학습 쓰기는 꺼진다. |
 | 복구 계획 | `--recovery-simulation-plan`, `--recovery-provider-plan` | 지정할 때만 실행. 일반 분석과 분리된 합성·provider 근거 수집 계획 |
+
+호출 원장은 배타 잠금을 잡을 때 이미 기다리던 쓰기를 묶고, 디스크의 전체 프레임 바이트를 한 번 읽어 SHA-256을 검증한다. 파일 목록과 해시가 같으면 인덱스를 재사용한다. 새 프레임마다 검증과 동기 저장을 끝내고 해당 프레임을 인덱스에 추가한다. 다음 묶음과 다시 읽기 작업에서도 전체 바이트를 검증하므로 파일 크기와 수정 시각으로 검사를 대신하지 않는다.
+
+HTTP 모델의 심의에서는 같은 초기 판정과 근거를 읽는 Jury와 Debate를 병렬 실행한다. Debate 내부에서는 Advocate, Skeptic, Judge가 앞 단계의 결과를 순서대로 읽는다. 최종 합성은 Jury와 Debate가 모두 끝난 뒤 시작한다. 동시에 실행되는 모델 호출은 기존 HTTP 요청 한도를 공유한다.
 
 `native/p0_windows_owner_observer/`의 Windows native observer는 native 복구와 다른 구성이다. 서명되지 않은 read-only 후보 구성요소이고 판정은 `NO_GO`다. `expert_main`의 실행 경로에 연결되지 않으며, 코드가 있다는 사실이 운영 권한이나 production 활성화를 뜻하지 않는다.
 
@@ -138,6 +146,7 @@ flowchart LR
 | 공개 판정 | `promotion_gate.evaluate_publish_contract`, `promotion_gate.apply_publish_contract` |
 | 저장과 공개 결정 commit | `expert_main.py`의 `_commit_final_result`, `ledger/publication_commit.py` |
 | 검색 shard 구성 | `expert_main._configure_mcp_endpoints`, [검색·WARP 운영 안내](warp_sharding.md) |
+| 검색 질의·필터·검색 코어 | `Orchestrator._execute_searches`, `MCPClient.search`, `mcp_bridge.server.mcp_search`, [검색 엔진 코어 아키텍처](search_engine_architecture.md), [운영 안내](search_stack.md) |
 | 선택 실행 지문 | `runtime/execution_config.py`의 `source_snapshot` |
 | 대시보드 | `monitor/server.py`, `monitor/run_index.py`, [대시보드 안내](devs/EXPERT_DASHBOARD_DESIGN_KO.md) |
 

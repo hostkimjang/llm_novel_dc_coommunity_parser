@@ -2,6 +2,16 @@
 
 스캔 결과 디렉터리를 받았을 때 런타임 안정성, 검색 품질, 최종 판단 품질, `slang_db` 품질을 분리해서 리뷰하기 위한 운영 지침이다. 이 문서는 특정 런 하나를 잘 읽는 것보다, 반복 가능한 리뷰 절차와 이슈 전환 기준을 고정하는 데 목적이 있다.
 
+## 검토된 원문 근거와 공식 상세 재확인
+
+- 제목이 독자 호칭과 댓글 반응으로 시작하고, 본문 첫 단서와 작성자의 독서 발화, Discourse 근거가 일치하면 그 단서를 먼저 검색한다. 비교·추천 문맥이나 인용·OCR에서만 나온 단서는 이 경로의 근거로 쓰지 않는다. 본문 우선 검색에서 실제 첫 질의와 저장 후보, 최종 확정을 각각 확인한다.
+- 후반에 서로 다른 후보가 경쟁한 미확정 행은 원문 제목의 약칭을 확인한 후, 강한 인물 연결과 검색 근거 또는 스니펫 별칭과 같은 작품의 공식 상세 조회 근거를 대조해 후보를 감사 기록에 남긴다. 감사 후보의 `supports_publish`와 공개 결과에 쓰인 공식 상세를 구분해 집계한다.
+- 약칭과 작성자가 논의한 장면·인물·회차가 맞물리는 사례는 `grounding/reviewed_work_details.py`에 근거 조건을 명시한다. 댓글은 작성자의 작품 지칭을 보강한다. 이미지가 결정적인 경우에는 본문 단서와 OCR의 작품명·작가·화면 유형을 대조한다.
+- 확인된 OCR 오독을 받아들일 때에는 보관된 실제 표기만 등록한다. OCR에서 해당 표기가 직접 보이고 작가·회차·본문 단서가 맞아야 하며, 공식 상세에서 정식 제목과 작가를 다시 확인한다. 문피아의 구조화 응답에 작가가 비어 있으면 같은 렌더링의 제목 아래에서 검증된 작가명만 사용한다.
+- 원문 조건이 일치하면 잡담·제목 근거 부족으로 종료하기 전에 정식 제목·작가로 공식 검색을 한 번 수행한다. 검색 질의는 후보를 확인하는 데 쓰며, 최종 공개는 같은 공식 상세 응답의 활성 상태·제목·작가와 기존 공개 계약을 통과해야 한다.
+- 여러 작품을 추천하는 글, 연재 주기를 추정하는 글, 제목만 작품을 암시하는 낚시 글을 함께 검사한다. 다른 작품을 명시한 작성자 원문이나 공식 링크, 이미 공개된 다른 작품, 상충하는 이미지 제목은 재확정 경로에서 보호한다.
+- 보관 원문과 OCR을 재사용한 공개 경계 재생은 실제 공식 상세 조회 여부와 전문가 재실행 여부를 함께 기록한다. 전체 표본의 신규 공개 건수는 전체 재실행에서만 집계한다.
+
 ## 2026-07-10 bounded full375 adjudication 규칙
 
 - `adjusted_drift_count`와 raw105는 변화 diagnostic이며 semantic GO 숫자가 아니다.
@@ -445,6 +455,14 @@ targeted 재실행 입력이나 review packet에서 이 메타가 빠지면 댓�
 `tools/audit_publication_contract_convergence.py`는 result rows의 `PromotionDecision`, `publish_contract_trace.gate_decision`, `publish_ledger.gate_decision`, `candidate_ledger` mirror, serialized public title/url이 같은 결론으로 수렴하는지 감사한다. 이 gate가 `NO-GO`이면 residual 감소나 approval을 진행하지 않는다. `GO`여도 이는 audited rows의 contract convergence만 뜻하며, source completion, search evidence, random baseline, full375 collateral gate를 대체하지 않는다.
 
 `audit_expert_run_health.py`는 같은 publication contract convergence를 `publication_contract_convergence` top-level gate로 함께 기록한다. completed-source 후보를 볼 때는 `flush_integrity`, `search_evidence`, `publication_contract_convergence`가 모두 승인 가능한지 따로 읽어야 한다. 이 중 하나가 `IN_PROGRESS`, `REVIEW`, `NO-GO`, `MISSING`이면 full-scan approval 근거로 쓰지 않는다.
+
+`novel_identity.confidence`는 기존 결과 형식과의 호환에 쓴다. 공개 게이트가 제목을 막으면 `novel_identity`가 비면서 이 값도 사라진다. 게시글 속 공식 URL로 확정한 경우에는 이 값에 `Max`가 들어간다. 새 결과는 판단 등급, 근거 종류, 공개 여부를 다음 필드에 기록한다.
+
+- `identity_confidence`는 공개 제목이나 보류된 `blocked_official_title`의 판단 등급이다. 게이트가 판단 대상이던 작품을 유지하면 게이트 전 등급을 쓰고, 다른 후보를 선택하면 그 후보의 등급을 쓴다. 등급은 `None`·`Low`·`Medium`·`High`이며 기존 `Max`는 `High`로 기록한다. 대상이나 읽을 수 있는 등급이 없으면 `null`이다.
+- `evidence_tier`는 그 작품을 뒷받침한 근거 종류다. 게이트가 URL을 남기면 제목과 URL이 모두 일치하는 근거를 읽는다. 값은 `post_official_url`, `official_detail`, `official_search`, `listing`, `community`, `mixed`, `llm_only`다. 대상은 있지만 근거 종류를 확인할 수 없으면 `unknown`, 대상이 없으면 `none`이다.
+- `publication_status`는 공개 계약의 결론이다. `published`는 제목 공개, `candidate_held`는 후보 보류, `rejected`는 후보를 남기지 않은 결정을 뜻한다. 보류된 후보의 판단 등급이 `High`여도 공개 여부는 이 필드에서 확인한다.
+
+EvidenceScorer의 `evidence_score_band`는 규칙별 가중치 합계를 구간으로 묶은 값이다. `relevance_probability`는 같은 값을 반환하는 호환 키다. 판정의 정확도를 백분율로 읽으려면 별도 정답 라벨로 보정이 필요하다.
 
 ### Automatic Audit vs Semantic Review
 

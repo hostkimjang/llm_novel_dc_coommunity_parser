@@ -10,6 +10,7 @@
 | 소스 패키지 경계 | [소스 구조](SOURCE_LAYOUT_KO.md) |
 | 전문가 실행 | [전문가 실행 안내](../../expert_readme.md) |
 | 검색·fetch 서비스 | [검색·WARP 운영 안내](../warp_sharding.md) |
+| 검색 경로·엔진 상태·검색 코어 업그레이드 | [검색 스택 구조와 운영](../search_stack.md) |
 | 대시보드 테마·서버·자산 | [대시보드 디자인과 운영](EXPERT_DASHBOARD_DESIGN_KO.md) |
 
 ## 기능별 문서
@@ -22,7 +23,7 @@
 | 후보 재정렬·교정 | [재정렬과 교정](CANDIDATE_RERANKER_SHADOW_20261010_KO.md) · [inference 연결](R4_ACTUAL_BRIDGE_20261010_KO.md) |
 | 커뮤니티 지식 | [읽기 전용 지식 연결](COMMUNITY_KNOWLEDGE_READ_ONLY_20261010_KO.md) |
 | 분석 결과 검토 방법 | [스캔 결과 리뷰 안내](SCAN_RESULT_REVIEW_GUIDE.md) |
-| 차단 화면 솔버 | [solverkit 연결](BROWSER_SEARCH_SOLVER_KO.md) |
+| 검색 경로 선택과 브라우저 차단 처리 | [공용 solverkit 설정과 진단](BROWSER_SEARCH_SOLVER_KO.md) |
 
 ## 문서 작성
 

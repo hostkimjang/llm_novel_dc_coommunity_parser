@@ -10,6 +10,21 @@
 
 <!-- r5-resolution-current:end -->
 
+## 2026-11-27 전수 검토 후 작품 후보 발견 개선
+
+- Gemini가 작품을 확인했으나 파이프라인에 같은 제목이 저장되지 않은 97건을 각 실행의 원본 결과와 대조했다. 17건은 검색 호출이 없었고, 16건은 저장 검색 근거에 제목이 이미 있었다. 남은 64건은 기록된 근거로 누락 단계를 특정하지 못했다. 검색 결과 보관 범위가 제한돼 제목을 이미 찾았던 16건은 최소치다. [97건 진단](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_research_20261127/DISCOVERY_DIAGNOSIS.json)
+- 본문 단서 누락과 후반 후보 소실을 보완했다. 독자 호칭과 댓글 반응으로 시작하는 제목 아래 작성자가 읽는 작품의 약칭을 직접 쓴 경우 그 약칭을 우선 검색한다. 후반에 다른 후보와 충돌한 미확정 글은 원문 제목의 약칭과 강한 인물 연결·검색 근거가 맞거나, 스니펫의 약칭과 실제로 조회한 공식 상세 제목이 일치할 때 기존 후보를 감사 기록에 남긴다. 감사 후보에는 공개 권한과 URL을 부여하지 않는다.
+- Antigravity와 10건을 비교해 고유 인물명 두 개 또는 인물명과 원문 속성으로 후보를 찾고, 정식 제목으로 공식 상세를 검증하는 실험을 우선하기로 했다. 후보에 정확한 제목이 들어왔는지, 공식 상세에 도달했는지, 최종 확정됐는지 단계별로 측정한다. `#10646264`의 ‘세진 + 27살’은 조합 검색 대조군이고, `#10162027`의 타 매체 짤과 `#10735960`의 제목 말장난은 작품과 글의 주제를 분리하는 대조군이다. [Antigravity 연구 답변](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_research_20261127/ANTIGRAVITY_RESEARCH_RESULTS.json)
+- `#10646264`의 WARP 조합 검색 실험에서 `세진 웹소설`과 `"세진" "27살" 웹소설`은 첫 10건에 해당 작품이 없었다. `"세진" "27세" 웹소설`은 《마법소녀ㄴ은 은퇴하고 싶다》를 2위에 올렸고, 이후 정식 제목 검색에서 노벨피아 공식 작품 상세가 1위였다. 표기 변환과 공식 상세 확인을 분리할 근거로 기록했다. [실제 검색 응답](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_research_20261127/CHARACTER_QUERY_PROBE.json)
+- 실제 Gemma 재실행에서 `#10564672`의 첫 검색어가 `회모장 웹소설`로 바뀌었고 《회귀자의 메모장》과 공식 상세 URL이 후보에 저장됐다. 공개 판정 단계에서는 후보가 선택되지 않았다. 기존 확정 `#11718099`과 잡담 `#9632010`의 상태를 대조했다.
+- `#10986209`의 후반 후보 보존은 회귀 테스트에서 통과했다. 실제 재실행은 Verifier가 《악역의 엔딩은 에스텔》을 《악역의 엔딩은》으로 보정했지만 최종 후보는 인물명이 붙은 제목으로 저장됐다. Verifier의 제목 정정이 최종 후보에 전달되는 경로를 후속 개선 대상으로 기록했다. [실제 모델 검증 기록](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_research_20261127/DISCOVERY_VERIFICATION.json)
+- Antigravity 앱의 Gemini 검토에서 `#10986209`의 제목 약칭과 등장인물이 《악역의 엔딩은》에 함께 연결됐고, `#10646264`는 동명이인과 첨부 이미지 확인 문제를 남겨 《마법소녀ㄴ은 은퇴하고 싶다》를 유력 후보로 판단했다. [Gemini 검토 결과](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_followup_20261127/ANTIGRAVITY_REVIEW_RESULT.json)
+- Verifier가 작성자 원문에 등장하는 인물명이 붙은 제목을 정정하면 정식 제목·URL·작가를 공식 상세에서 대조한다. 확인된 정정만 일치하는 보류 후보에 반영하고 원래 표기는 원장에 남긴다. Verifier가 작성자의 약칭을 공식 검색과 해당 실행의 상세 조회로 확인한 경우에도 후단에서 빠진 제목·URL을 보류 후보에 남긴다. 공개 여부는 기존 판정 단계에서 결정한다.
+- 작성자가 같은 문장 절에서 작품 속 인물명과 나이를 연결한 경우 원문의 `N살`을 검색용 `N세`로 바꿔 조합 검색을 한 번 우선 실행한다. Discourse가 소설 논의를 확인해 노이즈 판정을 취소한 이미지 글도 작성자 제목의 인물·나이 관계가 확인되면 이 경로를 사용할 수 있다. 검색 결과는 작품 후보를 찾는 근거로 사용한다.
+- 마지막 실제 Gemma 재실행 `20261127_195421_074455`에서 《악역의 엔딩은》의 공식 제목과 노벨피아 `/366785`가 보류 후보에 저장됐다. 세진 글은 WARP 3333에 조합 검색(요청 ID `5f5127234d4f`)을 보냈지만, 수신한 세 결과에 유력 작품이 없어 후보 없이 보류했다. 두 건 모두 공개 보류이며, 판정 호출 원장은 `SHADOW`로 두 행을 연결했고 측정은 `UNBOUND_PARTIAL`로 기록됐다. 포트 18884의 대시보드(PID 20172)가 `expert_main` 이벤트를 받는 설정을 로그로 확인했다. 회귀 테스트 769개와 하위 사례 97개가 통과했고 기존 세 실패가 재현됐다. [Gemma 결과 및 대조](../../out/expanded1000_optimized_20261126/recovery_20261127/discovery_followup_20261127/PAIR_VERIFICATION.json)
+- `#10646264`의 WARP 3333 브리지 기록을 같은 시각의 작업자 요청과 대조했다. Google CSE가 쿨다운으로 건너뛰어졌고 다른 엔진의 결과만 반환됐다. 인물·나이 조회에서 이 부분 실패를 받으면 설정된 다음 샤드에서 동일 질의를 한 번 더 실행한다. 검색 요약에서 작품 위키의 주인공 이름과 나이가 같은 항목으로 연결된 고유 후보는 공식 상세의 제목·URL·작가를 검증해 보류 후보로 저장한다. [당시 브리지 로그](../../out/expanded1000_optimized_20261126/recovery_20261127/character_age_warp_20261127/ORIGINAL_WARP_3333.log) · [샤드 재조회 검증](../../out/expanded1000_optimized_20261126/recovery_20261127/character_age_warp_20261127/WARP_CLIENT_PROBE.json)
+- `#10646264`만 다시 실행한 `20261127_205748_662357`에서 3333 요청 `76ced55f15b9`의 보조 엔진 공백을 3334 요청 `67b44261cff3`으로 보완했다. 정식 제목의 공식 상세도 실제 조회해 《마법소녀ㄴ은 은퇴하고 싶다》와 `/347507`을 최종 보류 후보에 저장했다. 대시보드는 포트 18884, PID 54060이었고 실행 로그에서 포워딩을 확인했다. 관련 회귀 테스트 816개와 하위 사례 111개가 통과했고 기존 실패 세 건이 재현됐다. [단일 게시글 실제 검증](../../out/expanded1000_optimized_20261126/recovery_20261127/character_age_warp_20261127/VERIFICATION.json)
+
 <!-- research-completion-current:start -->
 
 ## 2026-10-14 source462 단계 이력 — 최신 상태는 위 완료 기록 참조
@@ -28,6 +43,34 @@ R5 기준3건은 정상 종료했으나 BEFORE에서64번 공개 판정이 PUBLI
 - [ ] 적격 자료에 근거한 정식 R2–R4 및 R6 일반화 품질 수용.
 
 <!-- research-completion-current:end -->
+
+## IMP-20261117-SEARCH-CORE-UPGRADE
+
+검색 경로, 엔진 상태, 업그레이드 절차는 [검색 스택 구조와 운영](../search_stack.md)에 있다. 아래 보고서 경로는 로컬 보존 자료다.
+
+2026-11-23에는 전송 단위 예산과 페이지 오류 처리를 고치고 OpenSERP를 선택형 Google 수집기로 연결했다. 브리지 밖에서 공유하는 예산과 영속 복구는 후속 단계다. 격리 기동은 통과했다. 실검색은 raw 모드에서 Google HTTP 200 안내 응답을 API 403으로 분류했고, 기본 브라우저 모드는 429로 끝났다. 유효 결과가 없어 CSE 비교와 운영 도입은 보류 중이다. [개선 현황](SEARCH_CORE_IMPROVEMENT_STATUS_KO.md#openserp-실검색-진단과-운영-판단) · [추가 개발 계획](SEARCH_CORE_DEVELOPMENT_PLAN_KO.md)
+
+| 항목 | 상태 | 근거 / 다음 조치 |
+|---|---|---|
+| 검색 코어 정의 | `IMPLEMENTED` | `docker/search-core/`에 SearXNG compose·설정·naver 패치·카나리아 질의를 두고 이미지를 태그와 digest로 고정. 컨테이너 이름·네트워크·포트는 기존 값 유지 |
+| SearXNG 2026.11.17-cf3c20177 승격 | `PROMOTED` | 2026-11-17 질의 20개 비교에서 운영 엔진 합산 적중 19→20, naver 19→19, 오류 0. 승격 뒤 bridge 검색 `degraded=false`. `out/search_core_upgrades/20261117_194405/report.md` |
+| google | `INACTIVE` | 새 이미지에서 20/20 CAPTCHA, 예전 이미지에서는 오류 없이 0건. 엔진 하나의 오류가 검색 전체 실패가 되므로 운영 설정에서 비활성. 주간 점검이 시험 컨테이너에서 회복 여부를 관찰 |
+| naver 업스트림 URL 결함 | `PATCHED_LOCAL` | 업스트림이 카드의 첫 http 링크(사이트 프로필)를 URL로 써서 상세 URL을 잃음. 제목 링크를 쓰도록 고친 `engines/naver.py`를 마운트. 업스트림 `naver.py`가 바뀌면 같은 수정을 다시 적용 |
+| 주간 업그레이드 점검 | `SCHEDULED` | Codex 자동화 `automation-3`, 매주 월요일 09:00, `python tools/search_core.py upgrade` |
+| 엔진 하나의 오류가 검색 실패가 됨 | `PARTIAL` | 11-18 bridge에 `MCP_SEARCH_OPTIONAL_ENGINES`를 추가해 보조 엔진(google cse)의 정지·오류는 실패로 치지 않음(`tests/test_mcp_bridge_optional_engines.py`, `out/search_stack_rerun_20261118/verify/bridge_optional_live.json`). 기본 엔진 오류를 부분 성공으로 기록하는 파이프라인 쪽 결정은 남음 |
+| bridge 약칭 probe 필터 | `OPEN` | `title_anchor_*`·`alias_raw_probe`가 완화 purpose에 없어 정답 공식 상세가 `token_mismatch:official`로 빠짐(11-16 실행의 죽깨수·망겜성·마좋좋좋·나혼렙) |
+| bing 결과 품질 | `OPEN` | 한국어 질의에 무관한 결과(적중 20개 중 1~2개). 요청 엔진에서 뺄지 A/B 필요 |
+| 대체 검색 경로 | `OPEN` | 무료 구성 원칙(11-18 사용자 조건)에 따라 유료 Brave API는 제외. 카카오 Daum 검색 API, NAVER 검색 API, 로컬 작품 카탈로그 검토 |
+| WARP shard 검색 코어 정렬 | `IMPLEMENTED` | 11-18 shard SearXNG가 `searxng:latest`(로컬 2026.4.22)·예전 설정·미패치 naver를 써서 naver 0건. `tools/warp_shards.py`가 고정 이미지·검색 코어 설정·naver 패치를 쓰고, bridge는 `src/llm_batch` 마운트·직접 폴백 기본 0. 16개 shard 확인 `out/search_stack_rerun_20261118/verify/` |
+| google cse 엔진 | `ADOPTED` | 11-18 80건 A/B: 새 결과 0건 검색 97→47, 필터 후 0건 72→44, 좀비수선전·망겜의 힐러 공개, 망겜의 성기사 상세 첫 확보. 공개 수는 10→10(LLM 판단 변동 2건). 같은 shard(IPv6 /64)로 요청이 몰리면 429(연속 36회 시험)라 degraded 64건이 생겨 보조 엔진으로 채택. 키·과금 없는 무료 검색창 응답을 읽음(유료 JSON API 아님). 같은 날 shard별 예산(8회, 240초마다 1회)과 실패 뒤 쿨다운(900초부터 최대 7200초)을 bridge에 넣어 16개 shard에 적용(실측 `verify/bridge_optional_budget_live.json`). 최종 구성 80건: 공개 12(여섯 실행 중 최다), degraded 0, 새 결과 0건 59. google cse는 검색 352회 중 119회 사용(429 31회)했고, Google에 막힌 shard 7개는 런 내내 풀리지 않아 정상 shard 5개만 결과를 냄. 비교는 `docs/search_stack.md` 4.1절 |
+| 11-18 80건 재실행(WARP shard) | `DONE` | 검색 스택 수정 뒤 11-17 AFTER와 같은 코드·입력·옵션으로 재실행. GO 80/80, 검색 408회 모두 200·degraded 0, 공개 10(기준 7~9). `out/search_stack_rerun_20261118/PROCESS.json`, `REPORT_KO.md` |
+| 11-18 최종 구성 80건 재실행 | `DONE` | google cse 보조 엔진, shard별 예산·쿨다운, 검색별 보조 엔진 로그(`[mcp-bridge] optional engines`). GO 80/80, 공개 12, degraded 0, 새 결과 0건 59, 필터 후 0건 47. 망겜의 성기사 첫 공개. `out/search_stack_rerun_20261118/final_optional_budget/PROCESS.json`, `REPORT_KO.md` 11절 |
+| Decoder 프롬프트 컨텍스트 초과(문피아 저자 근거) | `IMPLEMENTED` | 문피아 상세의 `structured_info.author_byline.source_text`가 페이지 HTML 전체(19만~26만 자)인데 Decoder가 자르지 않고 넣어 모델 한도 256k 토큰을 넘김 → vLLM HTTP 400(11-18 A/B 빌환 누락, 최종 실행 좀비수선전 Decoder 실패). 11-18 Decoder가 `model_facing_author_metadata`로 요약하고 값마다 1,500자에서 자르게 고침(`tests/test_decoder_fetched_page_prompt.py`). 실패 두 글 재실행에서 같은 문피아 상세를 가져온 프롬프트 554,675→79,636자, LLM 호출 33회 모두 성공(`out/search_stack_rerun_20261118/decoder_fix_check/PROCESS.json`). 같은 날 AdaptiveChain 세 곳도 주 경로처럼 다시 확인·요약한 복사본을 넣게 고침(`tests/test_orchestrator_adaptive_fetch_entry.py`). 11-19 source-bound 직접 상세 경로도 같은 복사본을 넣게 고쳐(같은 테스트 파일에 실제 채택 경로를 타는 테스트 추가) `fetched_page_info`에 원본이 남는 경로가 없음. `docs/search_stack.md` 6절 12번 |
+| 11-18 Decoder·AdaptiveChain 수정 뒤 80건 재실행 | `DONE` | GO 80/80, 공개 13(일곱 실행 중 최다), LLM 호출 701회 모두 성공, Decoder 프롬프트 최대 129,898자, degraded 0. IPv6 재분배 뒤라 google cse 사용 62%(이전 34%)여서 공개 증가를 코드 효과로 나누지 않음. AdaptiveChain 루프 fetch 26회가 새 메서드를 거쳤으나 문피아 상세는 없었음. `out/search_stack_rerun_20261118/final_adaptive_summary/PROCESS.json`, `REPORT_KO.md` 13절 |
+| 공식 URL 추적 쿼리 | `IMPLEMENTED` | 11-18 재실행에서 죽었다 깨어도 수선이 `https://novelpia.com/novel/233173?sid=bnr_novel_233173`로 공개됨(google cse 결과 URL이 그대로 근거·fetch·`heretic_url`로 이어짐, 이전 실행은 쿼리 없는 URL). 11-19 검색 결과가 들어오는 두 곳(`_search_with_meta_legacy` 결과 정리, `ConversationContext.add_search_results`)에서 `domain/rules.strip_tracking_query`로 추적용 쿼리를 지움. `utm_*`·`fbclid`·`gclid`는 모든 사이트, `sid`는 노벨피아만(`tests/test_search_tracking_query.py`). 공개 계약은 그대로, 80건 재실행 없음. `docs/search_stack.md` 6절 13번 |
+| UI 기본 검색 정리 | `DONE` | 매번 CAPTCHA인 duckduckgo를 브라우저 기본 검색에서 제외(`settings.yml`, `sync-shards`로 16개 shard 반영). bridge 검색에는 영향 없음 |
+| bridge 직접 요청 egress | `OPEN` | bridge가 WARP netns 밖이라 직접 HTML 검색·`/mcp/fetch` httpx 폴백이 호스트 IP로 나감. bridge를 WARP netns에 넣거나 폴백을 Crawl4AI로만 보내는 방안 검토 |
+| WARP IPv4 출구 공유 | `OPEN` | 11-18 확인: 16개 shard의 IPv4 출구가 모두 `104.28.211.29`. 네이버·노벨피아·문피아(IPv4 전용)에는 shard 분리 효과 없음. IPv6도 공용 풀이라 shard 5·9가 같은 주소, 7·10·11·15가 같은 /64였음(18:00). 네이버 공식 검색 API(무료, 하루 25,000회) 병행 검토 |
 
 ## IMP-20260905-RESEARCH-LOCAL-BENCHMARK
 

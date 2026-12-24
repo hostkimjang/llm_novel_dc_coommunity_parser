@@ -89,5 +89,6 @@ JSONL 입력은 한 줄에 게시글 하나를 담습니다. 댓글은 생략할
 | 시스템 구조 | [아키텍처](docs/ARCHITECTURE.md) · [소스 구조](docs/devs/SOURCE_LAYOUT_KO.md) |
 | 대시보드 사용·설정 | [대시보드 안내](docs/devs/EXPERT_DASHBOARD_DESIGN_KO.md) |
 | 검색 서비스 구성 | [검색·WARP 운영 안내](docs/warp_sharding.md) |
+| 검색 경로·검색 코어 업그레이드 | [검색 스택 구조와 운영](docs/search_stack.md) |
 | 기능별 기술 문서 | [개발 문서 안내](docs/devs/README.md) |
 | 순차 파이프라인 | [레거시 실행 안내](README_legacy_pipeline.md) |

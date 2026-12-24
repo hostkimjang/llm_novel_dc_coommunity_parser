@@ -2,13 +2,1334 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-24 KST · Gate 4 공식 기준선 승격과 Gate 5 M4 Frozen 200 독립 감사
+
+**Gate 4 APPROVED.** 사용자는 11:04 KST에 [기준선 승격과 단회 개봉](../../out/m4_frozen200_final_20261224/GATE4_BASELINE_PROMOTION_RECORD_KO.md)을 승인했다. Wave 50 릴리스 278개 파일을 코드 변경 없이 공식 기준선으로 확정했다. 승인 핀은 `b4deb32044c6737852ce6aef76fe92f3227978a8e402185737a9e6ae663a4b93`이다.
+
+**Gate 5 Conditional GO.** [최종 독립 감사](../../out/m4_frozen200_final_20261224/m4_run/final_audit/M4_FROZEN200_FINAL_GRADUATION_AUDIT_OPUS56_KO.md)에서 원장·운영·정확성은 통과했고 면제는 0건이었다. 자동 재현율은 Gate 3 참고 기준에 미달했다. 개봉 전 Gate 5 수치 합격선이 없었다는 점과 재현율을 사용자가 명시적으로 수용할 때까지 최종 졸업과 운영 발행은 보류한다. `production_enable_allowed=false`이며 Gate 4 승인은 유효하다.
+
+### M4 단회 실행과 대시보드
+
+[분할 명세](../../out/moonshot_research_20261201/poc/split_manifest.json)(`7447e305…`)의 `frozen_ids` 200건이 [입력](../../out/m4_frozen200_final_20261224/m4_frozen200_input.jsonl)(`e578b54e…`) 200행과 일치했다. `dev_ids`, `stress_ids`, 기존 선점 7,700건과 각각 중복이 없었다. Stress는 진단용으로 과표집했고, Frozen은 그 뒤 남은 그룹의 분포에 맞춰 층별로 뽑았다.
+
+[단회 실행 보고서](../../out/m4_frozen200_final_20261224/m4_run/M4_FROZEN200_RUN_REPORT_KO.md)의 `run_id`는 `1a685166bb9040fea3351823b762d145`다. [실행 기록](../../out/m4_frozen200_final_20261224/m4_run/PROCESS_m4_run.json)에서 요청·실효 병렬도는 12/12였다.
+
+| 검증 항목 | 결과 |
+|---|---|
+| 선점 전 카나리 | 첫 시도 A·B 각각 16/16, bounded GO |
+| 단회 노출 | `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, HTTP 동시 요청 최대치/한도 2/2 |
+| 운영 | Search 50/50, 내부 Crawl4AI 29/29. 각각 11/11 통과 |
+| 재검산 | `audit_sidecar_v2` 23/23 bounded GO, `check_empty` 0/0, `classify_row` 차이 0/200 |
+| [공식 원장](../../out/m4_frozen200_final_20261224/m4_run/POST_VERIFY.json) | `runs=8 / posts=7,900 / preflights=8`, SQLite 보조 파일 0개, [실행 체크섬](../../out/m4_frozen200_final_20261224/m4_run/SHA256SUMS.txt) 134/134 일치 |
+
+실행 후 원장 SHA-256은 `2b40ac26bc11bb7e1cb554c4d985827073af3310e73bdbd8fb2f8308f8b6e553`이다.
+
+전용 대시보드(`127.0.0.1:18899`, 래퍼 PID 116336, 서비스 PID 88328)는 [실행 로그](../../out/m4_frozen200_final_20261224/m4_run/launcher_logs/1a685166bb9040fea3351823b762d145/expert.log)와 [ACK 109/109건](../../out/m4_frozen200_final_20261224/m4_run/ACK.json)으로 연결을 확인했다. [종료 직후](../../out/m4_frozen200_final_20261224/m4_run/CLEANUP_FINAL.json) 남은 추적 PID와 리스너는 각각 0개였다. 추적 목록에 빠진 선점 PID 102112도 별도로 종료를 확인했다. 이후 같은 포트에서 시작한 사용자 대시보드의 리스너는 OS 조회 기준 PID 115920이다.
+
+### M4 단독 결과와 판정 근거
+
+[블라인드 합의 기록](../../out/m4_frozen200_final_20261224/m4_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md)에서 GPT-6.3-Astra는 27건, Claude Opus 5.6 xhigh는 32건을 `specific_work`로 판정했다. 조정 전 5범주 일치는 181/200(κ=0.7897), 작품 특정 여부 일치는 191/200(κ=0.8213)이었다. [동결한 합의 정답](../../out/m4_frozen200_final_20261224/m4_blind_consensus/consensus_gold_200.jsonl)(`61cef5d6…`)은 양성 29건과 경계 사례를 포함한 음성 171건이다.
+
+[독립 검산 JSON](../../out/m4_frozen200_final_20261224/m4_run/final_audit/m4_frozen200_opus56_verified_metrics.json) 기준으로 하한은 정밀도의 양측 95% Wilson 신뢰구간 하한이다. M4 단독 재현율의 분모는 양성 29건이다.
+
+| 계층 | 정답/선택 | 정밀도 | Wilson 하한 | 재현율 |
+|---|---:|---:|---:|---:|
+| Published Work | 11/11 | 100.00% | 74.12% | 37.93% |
+| Work S | 7/7 | 100.00% | 64.57% | 24.14% |
+| Work S+A | 7/7 | 100.00% | 64.57% | 24.14% |
+| 상품 의미 (Product D+S+A) | 7/7 | 100.00% | 64.57% | 24.14% |
+| 1화 배지 의미 (E+S+A) | 6/6 | 100.00% | 60.97% | 20.69% |
+
+모든 계층에서 음성 오발행은 0/171(0.00%)이었다. 1화 배지에 수정일이 유입된 사례도 없었다(`lastVolumeUpdateDate=0`). 양성 29건을 모두 맞혀도 Wilson 하한은 최대 88.30%다. 이 표본만으로는 Gate 3의 하한 90%에 도달할 수 없다.
+
+Work S와 상품의 자동 재현율은 각각 24.14%로 Gate 3 참고 기준인 35%와 30%에 못 미쳤다. Work S가 놓친 22건 중 12건은 평가 자료를 제외하고 만든 별칭 목록 `catalog_v25`에 작품이 없어 커뮤니티 약어나 제목 일부로 후보를 찾지 못했다. 4건은 정답을 발행했지만 단서가 약해 자동 계층에서 제외됐다.
+
+### M4 포함 누적 결과
+
+W47–W50과 M4를 합치면 5,000건 중 양성은 1,586건이다. 자동 네 계층의 음성 3,414건에 대한 오발행률은 0.21%–0.41%다. W45–W50과 M4를 합친 7,400건 중 양성은 2,398건이다.
+
+| 표본 | 계층 | 정답/선택 | 정밀도 | Wilson 하한 | 재현율 |
+|---|---|---:|---:|---:|---:|
+| 5,000건 | Work S | 584/605 | 96.53% | 94.75% | 36.82% |
+| 5,000건 | Work S+A | 571/591 | 96.62% | 94.83% | 36.00% |
+| 5,000건 | 상품 의미 (Product D+S+A) | 527/547 | 96.34% | 94.42% | 33.23% |
+| 5,000건 | 1화 배지 의미 (E+S+A) | 326/337 | 96.74% | 94.25% | 20.55% |
+| 7,400건 | Work S | 890/924 | 96.32% | 94.90% | 37.11% |
+| 7,400건 | Work S+A | 866/898 | 96.44% | 95.01% | 36.11% |
+
+## 2026-12-24 KST · Wave 50 공식 7회차 단회 노출 Shadow 1,200
+
+[완전 자동 헌장](../../out/m3_wave47_20261222/WAVE47_CHARTER_FULL_AUTO_ONLY_KO.md)에서 **Gate 1 원장, Gate 2 운영, Gate 3 품질을 한 번의 공식 실행으로 모두 통과한 첫 회차다.** [Stage 4-E 최종 감사](../../out/m3_wave50_20261224/s4_official_shadow1200/final_audit/WAVE50_S4_FINAL_AUDIT_AND_VERDICT_OPUS56_KO.md)의 면제는 0건이다. Gate 4는 **ELIGIBLE (PENDING EXPLICIT USER SIGN-OFF)**이며 `production_enable_allowed=false`다. Gate 5 **M4 Frozen 200은 SEALED / NO-GO**다. 기준선 승격·운영 발행 승인과 개봉 승인은 별개다.
+
+### Wave 50 품질 검산
+
+[검산 JSON](../../out/m3_wave50_20261224/s4_official_shadow1200/final_audit/s4_w50_opus56_verified_metrics.json)의 동결 합의 기준이다. 1,200건 중 `specific_work` 384건이 자동 재현율의 분모다. 네 계층 모두 정밀도 95% 이상, 양측 95% Wilson 하한 90% 이상이어야 한다. 재현율 기준은 Work S 35%, 상품 30%다. 정답 여유는 선택 수를 고정했을 때 통과에 필요한 최소 정답 수를 초과한 건수다.
+
+| 필수 계층 | 정답/선택 | 정밀도 | Wilson 하한 | 자동 재현율 | 정답 여유 | 판정 |
+|---|---:|---:|---:|---:|---:|---|
+| Work S | 153/160 | 95.63% | 91.25% | 39.84% | +1 | PASS |
+| Work S+A | 151/158 | 95.57% | 91.14% | 39.32% | 0 | PASS |
+| 상품 D+S+A (Semantic) | 137/143 | 95.80% | 91.15% | 35.68% | +1 | PASS |
+| 1화 배지 E+S+A (Semantic) | 130/136 | 95.59% | 90.71% | 33.85% | 0 | PASS |
+
+상품과 배지는 의미 일치(Semantic)를 주 지표로 썼다. 골드와 출력 양쪽에 `canonical_official_url`을 적용한 점수와 원문 URL 일치 점수는 9개 계층에서 차이가 0건이었다. 참고용 Strict 기준은 상품 128/143(정밀도 89.51%, 하한 83.41%), 배지 121/136(88.97%, 82.60%)이다. 배지에 `lastVolumeUpdateDate`가 쓰인 사례는 0건이다.
+
+**판정 민감도** — Work S+A와 배지는 정답 한 건이 줄면 미달한다. Astra 단독 골드는 네 계층을 모두 통과하고, Opus 단독 골드는 Work S+A와 배지가 미달한다.
+
+- `post_predates_verified_date` 6건 중 자동 상품·배지에 든 문피아 #711·#747은 U1 페이지의 1화 날짜가 게시일보다 빨라 W47–49와 같은 규칙으로 정답 처리했다. W47–50 문피아 상품 50개 중 46개에서 v3 날짜가 페이지보다 늦었다. 차이의 중앙값은 46.5일이다.
+- 두 건을 오답으로 세면 상품 135/143(정밀도 94.41%, 하한 89.35%), 배지 128/136(94.12%, 88.82%)으로 모두 미달한다.
+
+**기능별 감사** — 노벨피아 `novelpia_rendered_ep1_v2`는 1화 날짜(E) 13건 중 표시 대상 배지 8/8이 정답이었다. `novelpia_rendered_ep1_v1`은 70/73이 정답이었다. 두 경로 모두 날짜 오류는 0건이었다. v1을 빼면 배지 하한이 86.91%로 미달하고 v2만 빼면 통과한다.
+
+- 공식 실행에서 `munpia_ep1_loop_title_v1`과 `s_corroboration`은 각각 0건이었다. `ProductAlignmentVerifier`는 23/23 형식이 유효했고 실제 충돌은 0건이라 충돌 검출력은 미측정이다.
+- #229는 카탈로그 v25가 `전생흑마, 환빙숨`을 한 별칭으로 묶어 ‘환빙숨’을 다른 작품에 연결했다.
+
+**회차 합산 추세** — 합산치는 참고용이다. Gate 3은 위 단일 실행으로 판정했다.
+
+| 범위 (전체 / 양성) | 계층 | 정답/선택 | 정밀도 | Wilson 하한 | 자동 재현율 |
+|---|---|---:|---:|---:|---:|
+| W47–50 (4,800 / 1,557) | Work S | 577/598 | 96.49% | 94.69% | 37.06% |
+| W47–50 | Work S+A | 564/584 | 96.58% | 94.77% | 36.22% |
+| W47–50 | 상품 Semantic | 520/540 | 96.30% | 94.35% | 33.40% |
+| W47–50 | 1화 배지 Semantic | 320/331 | 96.68% | 94.15% | 20.55% |
+| W45–50 (7,200 / 2,369) | Work S | 883/917 | 96.29% | 94.86% | 37.27% |
+| W45–50 | Work S+A | 859/891 | 96.41% | 94.97% | 36.26% |
+
+### Wave 50 진단과 사전 검증
+
+[Track 1](../../out/m3_wave50_20261224/track1_badge_e_margin/W50_T1_E_MARGIN_DIAGNOSIS_OPUS56_KO.md)에서 W49 상품 정답 중 E 누락 36건(노벨피아 29, 문피아 7)과 작품 오답 2건을 조사했다. 노벨피아 실측 10작품 중 8개는 EP.1 제목이 `1. 제목`, `001. 제목` 형태라 놓쳤다. 노벨피아 R1(v2), 문피아 M1(회차 제목 순회), C2 거절 표현 `(?<!밑)거름(?!망|더미)`을 반영했다. R2와 275975·351376, 문피아 등록일 선행 사례의 허용 확대는 NO-GO다.
+
+[Track 2](../../out/m3_wave50_20261224/track2_gate2_hardening/W50_T2_GATE2_HARDENING_DESIGN_ASTRA_KO.md)에서 컨테이너 80개의 구성을 확인했다. 검색·브리지 코드는 읽기 전용 바인드 마운트이고 `healthz`와 `warp=on`은 각각 16/16이었다. W49 시간 초과 8건 중 [저장 HTML 7건](../../out/m3_wave50_20261224/track2_gate2_hardening/w50_t2_gate2_design.json)은 본문 없이 `<head>`에서 멈췄다(`end_head` 1,344–1,366). CSS 대기와 원문 전송 중단 중 어느 쪽이었는지는 확정하지 못했다.
+
+- Fix A는 솔버를 명시적으로 끈 네이버 검색에서 정적 자원을 차단한다. 실제 Chromium에 CSS 지연 8초를 준 시험에서 13.4초가 5.4초로 줄었다.
+- Fix B는 `budget_sec`와 `bridge_deadline_unix_ns`를 항상 전달한다. Fix C는 `schema=v2` 로그와 `tools/audit_sidecar_v2.py`로 양쪽 요청을 대조한다. 카나리는 브리지 내부 `POST /internal/naver-canary`(A)와 SearXNG 네이버(B)를 확인한다.
+
+[Stage 1 심사와 재심사](../../out/m3_wave50_20261224/s1_review/WAVE50_S1_REVIEW_OPUS56_KO.md)에서 Opus 5.6이 W46·47의 정상 빈 결과를 `degraded=true`로 오인한 문제와 필드 누락을 정상으로 본 문제를 찾아 1차 심사를 차단했다. [Stage 1-B](../../out/m3_wave50_20261224/s1_impl/WAVE50_S1_IMPL_REPORT_KO.md)에서 두 문제와 감사 누락 6건을 고쳐 **Stage 1 GO**를 받았다. `outcome=empty` 전건을 `check_empty.py`로 검사해 미확인 0건이어야 한다.
+
+- 승인한 278개 파일의 `release_sha256`은 `b4deb32044c6737852ce6aef76fe92f3227978a8e402185737a9e6ae663a4b93`이다. `browser_search/server.py`는 `19f75eb7…`, `mcp_bridge/server.py`는 `feb756e4…`, `hybrid_m3/pipeline.py`는 `1d0f5a38…`, 핀 밖의 `tools/audit_sidecar_v2.py`는 `52b12e4b…`다.
+- W50 168건, 검색·브리지와 W48·49 1,806건, W42 1,031건, 대시보드 Python 293건·Node 127건이 통과했다. 승격 계약은 108건 통과, 기존 실패 1건(`tests/test_promotion_gate_contract.py:1934`)이다.
+- 컨테이너 Python 3.11.18 호환성을 확인했다. W44–49 재생 차이는 0/6,500이었다. 합성 CLI 12행은 BOUND / EXACT, 요청·유효 병렬도 12/12, HTTP·WAL 모두 `peak=limit=2`였다.
+
+[Stage 3](../../out/m3_wave50_20261224/s3_pregate_live/WAVE50_S3_PREGATE_REPORT_KO.md)에서 `browser-search-1..16`과 `mcp-bridge-1..16`만 재시작했다. 카나리 1–7차에 9·13·8·15·5번 샤드의 응답 문제와 8번의 시계 차이가 있었고, 8차에 A·B 16/16과 bounded GO를 확인했다.
+
+- 실조회 R1·M1·음성 대조는 5/5로 기대와 일치했다. W49 미측정 9건 중 5건의 날짜를 v2로 회수했다. 격리 스모크는 보존 DB 재판독 BOUND / EXACT, 운영 11/11이었다. 폴백 호출이 없어 스모크 자체의 사이드카 감사는 `coverage_failed=["empty"]`였다.
+- Stress 200건씩 3회는 매회 HARD 12/12, TP 90·91·92, FP 3·2·2, 정밀도 중앙값 97.85%로 PASS 4/4였다. 재생 차이 0/600, 사이드카 58/58 GO, 빈 결과·미확인 각 0건이었다.
+- [최종 감사](../../out/m3_wave50_20261224/s3_pregate_live/WAVE50_S3_FINAL_AUDIT_OPUS56_KO.md)에서 r3 #109 카카오 요청은 샤드 7에서 60초를 넘겼으나 같은 ID로 재시도한 샤드 1의 Crawl4AI가 성공했다. 시도 성공 221/222, 요청 유실 0건으로 **Stage 3 GO, Stage 4 CONDITIONAL GO**였다. 이 비차단 판정은 사전 검증에만 적용했다.
+
+### Wave 50 표본과 공식 실행
+
+**Stage 4-A** — [표본 준비](../../out/m3_wave50_20261224/s4_shadow1200_prep/WAVE50_S4_SAMPLE_PREP_REPORT_KO.md)에서 `qualitative_review/`와 `logs/`를 포함해 672,999개 파일을 검사했다. 적격 51,964건에서 `seed=2026125001`로 1,200건을 한 번 뽑았다. v1 입력 1,200/1,200이 통과했고 이미지 표시는 raw 630건, v1 704건이었다.
+
+- [표본 감사의 최종 판정](../../out/m3_wave50_20261224/s4_shadow1200_prep/WAVE50_S4_SAMPLE_AUDIT_ASTRA63_KO.md)은 GO다. 게시글과 무관한 `docker/warp/state/`, `.git/`, `.venv*`를 제외하고 W47·W48 방식의 세 키가 각각 0/0/0이었다. 재현본은 `SequenceEqual=True`, SHA-256 `d9d2549b…`이며 준비·감사 체크섬은 10/10·12/12였다.
+- W44 이전 두 경로의 게시글 ID와 겹친 표본은 W50 0/1,200, W44–49 356/6,500이었다. 과거 점수에 미친 영향은 측정하지 않았다.
+
+**Stage 4-B** — [공식 실행](../../out/m3_wave50_20261224/s4_official_shadow1200/WAVE50_S4_OFFICIAL_RUN_REPORT_KO.md) `800dcc529bb4418eaf5545e15e3ed493`의 요청·유효 병렬도는 12/12였다. 선점 직전 해시 내부 숫자 일치 1건을 검증한 뒤 두 차례 모두 양쪽 방식에서 중복 0/0/0을 확인했다. 검색 서버 16개를 재시작한 뒤 새 카나리는 1차에 16/16 bounded GO였다. 최대 A 7.584초, B 1.384초, WARP 재연결 0회였다. 선점 전에 [GATE_POLICY.json](../../out/m3_wave50_20261224/s4_official_shadow1200/GATE_POLICY.json)(`7caf13a4…`)을 고정했다.
+
+| 검증 | 결과 |
+|---|---|
+| Gate 1 | BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT. HTTP 피크/상한 2/2, seal·link 각 1,200건. `classify_row` 차이 0/1,200행(52,800필드) |
+| 공식 원장 | `runs=7 / posts=7,700 / preflights=7`. SHA-256 `a455f798e2c55129e06c534b63d888175a9ea4d3f106237856384b1c191922b7`. SQLite 부속 파일 0개, 공식 체크섬 140/140 |
+| Gate 2 | Search 305/305, 내부 Crawl4AI 347/347. 각각과 합산 모두 11/11. 16개 샤드 실제 탐색 최대 6.237초, 브리지 최대 6.853초 |
+| [사이드카 감사](../../out/m3_wave50_20261224/s4_official_shadow1200/audit_v2/audit_v2.json) | `audit_sidecar_v2` 82/82 bounded GO. degraded·timeout·late·orphan·aborted·unresolved 각 0건. `check_empty`의 empty/unverified는 0/0으로 실환경 빈 결과 판별은 미측정 |
+
+**Stage 4-D** — GPT-6.3-Astra와 Claude Opus 5.6(xhigh)의 [블라인드 합의](../../out/m3_wave50_20261224/s4_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md) 전 5분류 일치는 1,070/1,200(κ=0.8114), 특정 작품 여부 일치는 1,131/1,200(κ=0.8705)이었다. 10개 항목 중 하나라도 달랐던 367건을 조정한 뒤 양성 384건으로 골드를 동결했다(SHA-256 `f6948ad2…`).
+
+### Wave 50 대시보드
+
+[1차 검수](../../out/m3_wave50_20261224/s1_review/WAVE50_S1_REVIEW_OPUS56_KO.md)와 [Stage 1-B 실행 기록](../../out/m3_wave50_20261224/s1_impl/PROCESS_w50_s1_impl.json)의 임시 서버를 포트/PID 순으로 적었다. 검수 당시 상시 서버는 18899/82212였다.
+
+| 단계 | 대시보드 포트/PID |
+|---|---|
+| 1차 검수 | 61895/72804, 60424/19632 |
+| 1-B 수정 중 1차 | 60838/70680, 52116/128620, 65276/109636, 60461/86952, 51382/39752 |
+| 1-B 수정 중 2차 | 59317/40604, 60480/91160, 60426/95656, 55001/87724, 63095/105332 |
+| 1-B 최종 핀 | 52990/116676, 55169/125880, 52461/120080, 60429/128760, 60436/127872 |
+| 1-B 합성 CLI | 65080/39880 |
+
+[합성 검수](../../out/m3_wave50_20261224/s1_review/_work/synth.json)는 `run_seen=true`였다. [1-B 연결 로그](../../out/m3_wave50_20261224/s1_impl/WAVE50_S1_IMPL_REPORT_KO.md)에 `manifest-attach` START와 오프라인 `accepted=1`이 남았다. 합성 CLI는 START·END 각각 2건을 수락했다. 모의 HTTP 50109/65492·65062/73832와 임시 대시보드의 잔여 PID·리스너는 0개였다.
+
+[Stage 3](../../out/m3_wave50_20261224/s3_pregate_live/PROCESS_s3_pregate.json)과 [공식 실행](../../out/m3_wave50_20261224/s4_official_shadow1200/PROCESS_s4_official.json)은 매번 127.0.0.1:18899에 전용 서버를 띄웠다.
+
+| 실행 | 래퍼 PID | 서비스 PID | 연결 근거 |
+|---|---:|---:|---|
+| 스모크 | 31952 | 121784 | 12/12, START·END 각각 2건 수락 |
+| Stress r1 | 29492 | 119628 | 200/200, 응답 941회·수락 4,992건 |
+| Stress r2 | 66028 | 84644 | 200/200, 응답 926회·수락 4,990건 |
+| Stress r3 | 20816 | 109056 | 200/200, 응답 903회·수락 5,005건 |
+| 공식 7회차 | 112072 | 128116 | 1,200/1,200, START·END와 [ACK 711/711](../../out/m3_wave50_20261224/s4_official_shadow1200/launcher_logs/800dcc529bb4418eaf5545e15e3ed493/expert.log) |
+
+각 실행 종료 후 잔여 PID·리스너는 0개였다. [공식 실행 정리 기록](../../out/m3_wave50_20261224/s4_official_shadow1200/VERIFY_CLEANUP_s4.json)과 별도로 확인한 **상시 서버는 18899/PID 110544**다. `/api/health` HTTP 200, `/api/runs` 색인 373건 중 첫 항목은 Wave 50 공식 실행이고 공식 회차 순서는 W50 → W49 → W48 → W47 → W46 → W45 → W44였다.
+
+## 2026-12-24 KST · Wave 49 공식 6회차 단회 노출 Shadow 1,200
+
+**Gate 1 원장과 Gate 3 완전 자동 품질은 GO다. Gate 2 운영과 Gate 4 기준선 승격·운영 발행은 NO-GO다.** 외부 검색 시간 초과 8건에 면제를 적용하지 않았다. `production_enable_allowed=false`를 유지한다. Gate 5 M4 Frozen 200은 **SEALED / NO-GO**다.
+
+### Wave 49 품질 검산
+
+Claude Opus 5.6(xhigh)이 합의 골드를 동결한 뒤 [Stage 4-E 최종 감사](../../out/m3_wave49_20261223/s4_official_shadow1200/final_audit/WAVE49_S4_FINAL_AUDIT_AND_VERDICT_OPUS56_KO.md)를 수행했다. [완전 자동 전용 헌장](../../out/m3_wave47_20261222/WAVE47_CHARTER_FULL_AUTO_ONLY_KO.md)에 따라 사람 검토분을 제외했다. [검산 JSON](../../out/m3_wave49_20261223/s4_official_shadow1200/final_audit/s4_w49_opus56_verified_metrics.json)의 재현율 분모는 특정 작품 372건이다. 하한은 정밀도의 양측 95% Wilson 신뢰구간 하한이며, 여유는 선택 수를 고정했을 때 통과에 필요한 최소 정답 수를 초과한 건수다.
+
+| 계층 | 정답/선택 | 정밀도 | 하한 | 재현율 | 여유 | 판정 |
+|---|---:|---:|---:|---:|---:|---|
+| Work S | 156/160 | 97.50% | 93.75% | 41.94% | +4건 | PASS |
+| Work S+A | 152/156 | 97.44% | 93.59% | 40.86% | +3건 | PASS |
+| Product D+S+A 의미 | 138/143 | 96.50% | 92.08% | 37.10% | +2건 | PASS |
+| 1화 배지 E+S+A 의미 | 102/105 | 97.14% | 91.93% | 27.42% | +1건 | PASS |
+| Product D+S+A 엄격 | 131/143 | 91.61% | 85.91% | 35.22% | — | 보조 |
+| 1화 배지 E+S+A 엄격 | 97/105 | 92.38% | 85.68% | 26.08% | — | 보조 |
+
+필수 네 계층이 정밀도 95%와 하한 90%를 모두 넘었다. Work S와 의미 기준 상품은 최소 재현율 35%와 30%도 각각 넘었고 `lastVolumeUpdateDate` 유입은 0건이다. **현행 헌장에서 Gate 3을 처음 통과했다.** 엄격 기준은 두 하한 모두 90% 미만으로 보조 지표에만 기록했다.
+
+**회차 합산 추세**는 W47–49의 3,600건(양성 1,173건)과 W45–49의 6,000건(양성 1,985건)을 구분했다. 회차마다 골드와 릴리스가 달라 승격 판정에는 W49 단독 결과만 썼다.
+
+| 회차 | 계층 | 정답/선택 | 정밀도 | 하한 | 재현율 |
+|---|---|---:|---:|---:|---:|
+| W47–49 | Work S | 424/438 | 96.80% | 94.71% | 36.15% |
+| W47–49 | Work S+A | 413/426 | 96.95% | 94.85% | 35.21% |
+| W47–49 | Product D+S+A 의미 | 383/397 | 96.47% | 94.17% | 32.65% |
+| W47–49 | 1화 배지 E+S+A 의미 | 190/195 | 97.44% | 94.14% | 16.20% |
+| W45–49 | Work S | 730/757 | 96.43% | 94.86% | 36.78% |
+| W45–49 | Work S+A | 708/733 | 96.59% | 95.01% | 35.67% |
+
+- **작품 단서 보강** — `s_corroboration=v1`으로 승격한 6건 중 5건이 정답이다. C1은 2/2, C3은 3/4였고 C2는 0/0으로 미측정이다. #948은 팬픽과 원작에 같은 인물이 등장해 원작으로 오판했다. 오답 2건부터 비활성화하는 기준에 따라 규칙을 유지했다. Work S 재현율이 1.34%p 올랐고 이 규칙을 빼도 Gate 3은 통과했다.
+- **노벨피아 1화 날짜** — `novelpia_rendered_ep1_v1`을 적용한 26개 상품 67건 중 작품·상품 정답은 65/67(97.01%), 표시 가능한 배지 정답은 54/56(96.43%)이다. 두 오답은 작품 오귀속이었다. 선택한 상품의 날짜 오류, 다른 상품의 날짜 사용, 수정일 유입은 각 0건이다. 원본 HTML이 남지 않아 저장된 출처와 URL, 수집 기록으로 대조했다.
+- **배지 판정에 미친 영향** — 현행 URL 채점에서 새 날짜 근거를 빼면 48/49로 하한이 89.31%에 그친다. 포함하면 102/105로 하한이 91.93%가 된다. #726의 문피아 호스트를 통일하면 제외 시에도 49/49가 되므로 이 비교는 URL 처리 방식에 민감하다.
+
+### Wave 49 운영 판정
+
+| 범위 | 실측 | 판정 |
+|---|---|---|
+| 외부 검색 | 288/288 HTTP 200, 유실 0건. 응답 중 8건에서 `browser_transport_timeout`과 `degraded` 동시 발생(9번 5건, 13번 3건) | Search 10/11 WARN |
+| 내부 Crawl4AI | 수집 성공 325/325, HTTP 500과 직접 httpx 대체 각 0건. 앱 추적률 100%(fetch 650/650, crawl 325/325) | 11/11 |
+| 누적 | 시간 초과와 저하 허용치는 각각 0건이다. 원시 접근 로그의 식별자는 0/325로 앱 추적과 구분했다. | Cumulative 10/11 WARN |
+
+영향을 받은 세 글에서 오탐은 없었다. #12는 최대 1건의 잠재적 미탐이고 #680·#728은 특정 작품을 가리키지 않았다. 영향이 작아도 Gate 2가 미달해 Gate 4를 통과하지 못했다.
+
+[최종 감사 7절](../../out/m3_wave49_20261223/s4_official_shadow1200/final_audit/WAVE49_S4_FINAL_AUDIT_AND_VERDICT_OPUS56_KO.md)에서 솔버 게이트가 꺼지면 `mcp_bridge/server.py`가 남은 `budget_sec`를 브라우저 검색 서비스에 전달하지 않는 것을 확인했다. 브리지가 중단한 뒤에도 검색 7건이 4.69–4.92초 더 이어졌다. 접근 완료 로그가 없어 고아 실행 지표에는 7건이 빠져 0건으로 집계됐다. 나머지 1건은 진단 기록이 없다. 네이버 결과 페이지를 받는 외부 경로에서 지연이 발생한 것으로 추정하며, 본문과 스타일시트 중 어디서 멈췄는지는 확인하지 못했다. [Wave 50 검증 조건](CHECKLIST.md#wave-50-검증-조건)에 운영 복구와 선택적 코드 보완을 구분했다.
+
+### Wave 49 진단과 사전 검증
+
+- [Track 1](../../out/m3_wave49_20261223/track1_strong_cue_and_work_recall/TRACK1_STRONG_CUE_DIAGNOSIS_OPUS_KO.md)에서 W45–48 발행분 중 `S=False`인 119건을 전수 대조했다. 정답 95건과 오답 24건을 확인해 UEV+A 일괄 승격과 C4를 기각했다. 조건을 좁힌 C1 ∪ C2 ∪ C3만 `s_corroboration=v1`으로 새 표본에서 시험했다.
+- [Track 2](../../out/m3_wave49_20261223/track2_badge_e_and_product_align/TRACK2_BADGE_E_AND_462_DIAGNOSIS_ASTRA_KO.md)에서 W45–48 노벨피아 자동 상품 330/330건(100%, 회차별 86·92·78·74건)에 1화 근거 E가 없었다. W48 #462는 지침과 골드 해석이 갈려 판매처 판정 프롬프트를 유지했다.
+- [Track 2B](../../out/m3_wave49_20261223/track2_badge_e_and_product_align/TRACK2B_NOVELPIA_E_ROOTCAUSE_OPUS_KO.md)에서 Crawl4AI가 이미 렌더링한 HTML에 EP.1 날짜가 있음을 확인했다. 6작품 260행에서 회차 ID 순으로 날짜 역전이 없어 공개일로 볼 근거를 확보했다. 해시가 고정된 `metadata_gate.py`를 그대로 두고 브리지에서 회차 행을 정규화했다. 추가 HTTP 요청은 0건이다.
+
+**Stage 1 GO.** [S1-B 보완](../../out/m3_wave49_20261223/s1_impl/WAVE49_S1_IMPL_REPORT_KO.md) 후 [Opus 5.6 재심사](../../out/m3_wave49_20261223/s1_review/WAVE49_S1_REVIEW_OPUS56_KO.md)에서 다음 해시를 승인했다.
+
+| 대상 | SHA-256 |
+|---|---|
+| `release_sha256` (278개 파일) | `9d6dea2dfe3208bab32a5b637c300fecb7d07a845dc4b8ce78fdf7bd7c087661` |
+| `src/llm_batch/mcp_bridge/server.py` | `8d62b54dae9a1e5f535b26b40b3561d5fbb3379171d82a42727716f53a34f682` |
+
+- F1은 판매처가 여러 곳이어도 L1 등록 인물이 같은 작품에 속하는지 확인한다. F2는 C2에서 경쟁 상품 URL과 미독·하차 표현을 걸렀다. 두 보완으로 승격이 15건에서 33건으로 늘었고 추가 18건의 오탐은 0건이었다. F3은 정규식의 빈 줄 처리 시간을 입력 길이에 비례하도록 고쳤고, F5는 셋째 행부터 순서와 날짜가 유효한 공지를 허용했다.
+- 보호 파일 15개는 그대로였고 W44–48 재생 차이는 0/5,300이다. W44에 저장되지 않은 후속 큐 5개 필드는 기존 분류기와 비교했다. 브리지 컨테이너의 Python 3.11.18에서도 판독을 검증했다. 합성 CLI는 12건, 모의 호출 36건, BOUND / EXACT, `peak=limit=2`였다.
+
+**Stage 3 반영 및 사전 검증 GO.** [실행 보고서](../../out/m3_wave49_20261223/s3_pregate_live/WAVE49_S3_PREGATE_REPORT_KO.md)는 r1 #14 추적 문제로 판정을 보류했다. [Opus 5.6 최종 감사](../../out/m3_wave49_20261223/s3_pregate_live/WAVE49_S3_FINAL_AUDIT_OPUS56_KO.md)에서 다음 근거로 공식 실행 진행을 승인했다.
+
+- `mcp-bridge-1..16`만 재시작해 승인 해시를 확인했다. 나머지 64/64개 컨테이너는 그대로였다. 실시간 조회에서 217943은 `2023-08-03`, `first_episode_published_source=owned_first_episode_row`, `first_episode_evidence=novelpia_rendered_ep1_v1`을 반환했고 275975는 1화 날짜를 채택하지 않았다.
+- `v1_smoke12`는 11/11이며 보존 DB의 재판독도 BOUND / EXACT였다. W47의 `scoring.py`를 그대로 사용한 Stress 200건씩 3회는 HARD 각 12/12, TP 94·93·90, FP 3·3·3, 재분류 차이 0/600으로 PASS 4/4였다. W48에서 0건이던 노벨피아 E가 매회 8건씩 생겼다. 반복을 포함한 24건 중 배지 표시 대상은 15건이다.
+- r1 #14는 10번 샤드에서 시간 초과가 났고 1번 샤드 재시도가 성공했다. Stress 전체 Crawl4AI 수집 성공은 217/218, 앱 추적은 218/218, 유실은 0건이다. 이 판정은 공식 실행에 이월하지 않았다.
+
+### Wave 49 단회 노출과 블라인드 합의
+
+1. **Stage 4-A 표본 GO.** [표본 준비](../../out/m3_wave49_20261223/s4_shadow1200_prep/WAVE49_S4_SAMPLE_PREP_REPORT_KO.md)에서 적격 56,445건 중 시드 `2026124901`로 1,200건을 뽑았다. 입력 SHA-256은 `19b671efa48cfb74d235f52d8d9bba72daa26f367a87e076bd6f44c8a47d02e0`이며 원본과 두 번의 재추출 결과가 바이트 단위로 일치했다(3/3). [독립 감사](../../out/m3_wave49_20261223/s4_shadow1200_prep/WAVE49_S4_SAMPLE_AUDIT_ASTRA63_KO.md)에서 이력 572,669개 파일과 기존 선점 5,300건에 대한 중복은 W47·48 기준 모두 0/0/0이었다. 검증기 50/52는 기존 코드의 짧은 문자열 일치와 이를 포함한 종합 판정 때문이며 실제 누출은 0건이다. 선점 직전 이력 변경분과 원장을 두 번 더 대조했다.
+2. **[Stage 4-B 공식 6회차](../../out/m3_wave49_20261223/s4_official_shadow1200/WAVE49_S4_OFFICIAL_RUN_REPORT_KO.md).** `browser-search-1..16`만 재시작해 빈 캐시를 확인했다. `run_id=5e55500023f84f2caa3bcc6339257eb7`, 요청·유효 병렬도 12/12, HTTP 피크·한도 2/2, BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT다. `classify_row` 차이는 0/1,200행(52,800개 필드), 공식 체크섬은 76/76 일치했다. 공식 선점 DB는 `runs=6 / posts=6,500 / preflights=6`, SHA-256은 `78f14c42d160bd1ca2bc62924838f5dc26e9332a7538f8d25b7d662365cc29c9`다.
+3. **[Stage 4-D 블라인드 합의](../../out/m3_wave49_20261223/s4_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md).** GPT-6.3-Astra와 Claude Opus 5.6의 조정 전 일치는 5분류 1,065/1,200(κ=0.8047), 특정 작품 여부 1,137/1,200(κ=0.8780)이다. 10개 필드 중 하나라도 달랐던 352건을 조정했다. `specific_work` 372건 중 상품 URL을 확인한 글은 369건, 로컬 DB에서 일치 상품을 찾지 못한 글은 3건이며 신뢰도가 낮은 판정은 20건이다. 동결 골드 SHA-256은 `3d534305fa6d677e3551810d879e2fd023154f4de8c75da3011310e71c5123a6`이다. 최종 감사와 블라인드 판정 한쪽에 같은 모델이 참여했다.
+
+### Wave 49 대시보드
+
+Stage 1 당시 사용자용 `18899`의 PID는 `54536`이었다. 아래 표는 별도 검증 서버의 기록이다. Stage 3 네 회와 공식 실행은 요청·유효 병렬도 12/12였고 `127.0.0.1:18899`에서 `/api/health`와 `/api/status`가 HTTP 200을 반환했다.
+
+| 실행 | 포트 | 래퍼 PID | 서버 PID | 연결 근거 | 종료 후 잔여 |
+|---|---:|---:|---:|---|---|
+| [Stage 1 초심](../../out/m3_wave49_20261223/s1_review/WAVE49_S1_REVIEW_OPUS56_KO.md) | 50287 등 | 미기재 | 미기재 | 합성 CLI 12건, 연결 로그 미기재 | PID·리스너 0 |
+| [S1-B 구현](../../out/m3_wave49_20261223/s1_impl/PROCESS_offline.json) | 50209 | — | 67404 | `5aa3a47eaff647a7ba2c2324312913a2` manifest-attach START 0 → END 12 | PID·리스너 0 |
+| [S1-B 재심](../../out/m3_wave49_20261223/s1_review/WAVE49_S1_REVIEW_OPUS56_KO.md) | 50481 | — | 129000 | 합성 CLI 12건, 연결 로그 미기재 | 0 |
+| [Stage 3 스모크](../../out/m3_wave49_20261223/s3_pregate_live/v1_smoke12/PROCESS_v1_smoke12.json) | 18899 | 110360 | 111680 | manifest START·END, 12/12 | 0 |
+| [Stress r1](../../out/m3_wave49_20261223/s3_pregate_live/stress_r1/PROCESS_r1.json) | 18899 | 51424 | 79720 | stderr 9행 포워딩, 200/200 | 0 |
+| [Stress r2](../../out/m3_wave49_20261223/s3_pregate_live/stress_r2/PROCESS_r2.json) | 18899 | 76428 | 97328 | stderr 9행 포워딩, 200/200 | 0 |
+| [Stress r3](../../out/m3_wave49_20261223/s3_pregate_live/stress_r3/PROCESS_r3.json) | 18899 | 90296 | 64064 | stderr 9행 포워딩, 200/200 | 0 |
+| [공식 6회차](../../out/m3_wave49_20261223/s4_official_shadow1200/WAVE49_S4_OFFICIAL_RUN_REPORT_KO.md) | 18899 | 31976 | 27236 | expert.log와 /api/logs의 manifest-attach START 0 → END 1,200, ACK 708/708 | 0 |
+
+[Stage 3 실행 기록](../../out/m3_wave49_20261223/s3_pregate_live/PROCESS_s3.json)에 네 회의 START·END가 남았다. 모두 CTRL_BREAK_EVENT로 종료했고 [종료 검사](../../out/m3_wave49_20261223/s3_pregate_live/POST_VERIFY.json)에서 잔여 PID·리스너·임시 파일은 0개였다. 공식 실행용 서버는 Ctrl+C 후 18초 안에 끝나지 않아 소유 관계를 확인하고 서비스 PID 27236만 강제 종료했다. 래퍼 종료 코드는 15였고 [정리 검사](../../out/m3_wave49_20261223/s4_official_shadow1200/VERIFY_CLEANUP_s4.json)에서 추적 PID 12개와 리스너, 임시 파일의 잔여는 모두 0개였다.
+
+**사용자용 서버**는 Wave 49 코드로 실행 중인 `127.0.0.1:18899`, PID `82212`(부모 `38560`)다. 12월 24일 읽기 전용 조회에서 `/api/health` HTTP 200, `/api/runs` 372건을 확인했다. 공식 6회차(`5e55500023f84f2caa3bcc6339257eb7`)가 전체 1위였고 공식 Shadow만 보면 W49 → W48 → W47 → W46 → W45 → W44 순이었다.
+
+## 2026-12-23 KST · Wave 48 공식 5회차 단회 노출 Shadow 1,200
+
+**Gate 1 원장·단회 노출과 Gate 2 운영은 GO다. Gate 3 완전 자동 품질과 Gate 4 기준선 승격·운영 발행은 NO-GO다.** `production_enable_allowed=false`를 유지한다. Gate 5 M4 Frozen 200은 **SEALED / NO-GO**다. Gate 1–4 통과 후에도 별도 개봉 승인이 필요하다.
+
+### 1. Stage 4-E · 결과 공개 후 단독 판정
+
+[완전 자동 전용 헌장](../../out/m3_wave47_20261222/WAVE47_CHARTER_FULL_AUTO_ONLY_KO.md)에 따라 사람 검토분을 제외했다. [최종 감사](../../out/m3_wave48_20261222/s4_official_shadow1200/final_audit/WAVE48_S4_FINAL_AUDIT_AND_VERDICT_GPT63ASTRA_KO.md)와 [검산 JSON](../../out/m3_wave48_20261222/s4_official_shadow1200/final_audit/s4_w48_gpt63astra_verified_metrics.json)에서 정밀도는 정답 수를 선택 수로, 재현율은 정답 수를 특정 작품 수(373건)로 나눴다. 하한은 정밀도의 양측 95% Wilson 신뢰구간 하한이다.
+
+| 자동 계층 | 정답/선택 | 정밀도 | 하한 | 재현율 | 판정 |
+|---|---:|---:|---:|---:|---|
+| Work S | 129/131 | 98.47% | 94.60% | 34.58% | 재현율 미달 |
+| Work S+A | 128/129 | 99.22% | 95.74% | 34.32% | 통과 |
+| Product D+S+A 의미 | 119/121 | 98.35% | 94.17% | 31.90% | 재현율 30% 포함 통과 |
+| 1화 배지 E+S+A 의미 | 39/40 | 97.50% | 87.12% | 10.46% | 하한 미달 |
+| Product D+S+A 엄격 | 115/121 | 95.04% | 89.60% | 30.83% | 비교용 |
+| 1화 배지 E+S+A 엄격 | 38/40 | 95.00% | 83.50% | 10.19% | 비교용 |
+
+필수 네 계층은 모두 정밀도 95%를 넘었다. Work S는 129/373으로 35%까지 0.42%p, 정답 2건이 부족했다. 오귀속은 약칭·동명작 관련 #807과 #1087이다. 의미 배지는 #462에서 시리즈 요구에 문피아 상품을 연결했다. 40건 중 이 오탐 1건으로 하한이 90%에 2.88%p 못 미쳤다. `lastVolumeUpdateDate` 유입은 0건이다. 오탐이 그대로면 정답을 13건 더해 52/53이 돼야 하한이 90%를 넘는다. 이는 표본 크기에 따른 계산이며 동결 점수에는 반영하지 않았다.
+
+### 2. 회차별 합산 추세
+
+| 회차 | 계층 | 정답/선택 | 정밀도 | 하한 | 재현율 |
+|---|---|---:|---:|---:|---:|
+| W47+W48 | Work S | 268/278 | 96.40% | 93.51% | 33.46% |
+| W47+W48 | Work S+A | 261/270 | 96.67% | 93.79% | 32.58% |
+| W47+W48 | Product D+S+A 의미 | 245/254 | 96.46% | 93.40% | 30.59% |
+| W47+W48 | 1화 배지 E+S+A 의미 | 88/90 | 97.78% | 92.26% | 10.99% |
+| W45–W48 | Work S | 574/597 | 96.15% | 94.29% | 35.59% |
+| W45–W48 | Work S+A | 556/577 | 96.36% | 94.50% | 34.47% |
+
+W47+W48(2,400건 중 특정 작품 801건)은 네 계층 모두 정밀도와 하한 기준을 충족했지만 Work S 재현율이 35% 미만이다. W45–W48(4,800건 중 특정 작품 1,613건)은 Work S 재현율도 35%를 넘었다. 릴리스와 골드가 회차마다 달라 합산 결과는 추세 비교에만 쓴다.
+
+### 3. Phase 0–2 · 파일럿에서 채택한 변경
+
+- **Track 1·3A**의 [오귀속·담화 진단](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/TRACK1_3A_UEV_DIAGNOSIS_KO.md)과 [2A 대조 시험](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/TRACK1_3A_LIVE_AB_REPORT_KO.md)에 이어 진행한 [2C 추론](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2c_thinking/PILOT2C_UEV_THINKING_REPORT_KO.md)에서 166건 중 128건이 잘렸다. [2D 간결 추론](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2d_concise_think/PILOT2D_CONCISE_THINK_REPORT_KO.md)도 정상 정답 보존·위험 승인·오답 차단 기준에 미달해 추론 모드는 NO-GO다. [2E 최종 비교](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2e_b3_nothink/PILOT2E_B3_NOTHINK_REPORT_KO.md)에서 `SELECT_B2`(`enable_thinking=False`)로 결정했다. 166건에서 정상 정답 79/80, 오답 거절 1/19, 담화 회수 32/52였다. WAL 일치 표본에서는 위험 승인 1/8, 담화 회수 24/36이었다. 동시 실행 처리량을 기준으로 B2의 181회 호출 시간을 2.50분으로 추정했다.
+- **Track 2·2B**의 [W45–47 진단](../../out/m3_wave48_20261222/track2_date_recovery/TRACK2_MISSING_DATE_DIAGNOSIS_KO.md)에서 네이버 시리즈 39/39건에 공개일 근거 D가 없었다. [원상품 재확인](../../out/m3_wave48_20261222/track2_date_recovery/TRACK2B_SERIES_KAKAO_ROOTCAUSE_KO.md)에서 시리즈 4개 상품은 `serviceStartDate=null`이고 화면에는 수정일만 있었다. 카카오 결손 2건의 표시일은 게시일보다 늦었다. `lastVolumeUpdateDate` 등으로 대체한 날짜는 0건이다. 변경은 근거가 있는 시리즈 `[독점]` 표제 정규화와 읽기 전용 `date_missing_diagnostics`로 한정했다.
+- **Track 3B**의 [VLM OCR 설계](../../out/m3_wave48_20261222/track3b_vlm_and_dashboard/TRACK3B_AND_DASHBOARD_DESIGN_KO.md)와 [실호출 결과](../../out/m3_wave48_20261222/track3b_vlm_and_dashboard/TRACK3B_LIVE_PILOT_REPORT_KO.md)에서 엄격 조건 9/11(81.82%), 저자 완화 조건 12/14(85.71%)로 모두 정밀도 95%에 미달했다. 완전 자동 경로 적용은 NO-GO다.
+
+### 4. Stage 1·3 · 승인 릴리스와 재판독 검증
+
+[초기 Stage 3](../../out/m3_wave48_20261222/s3_pregate_live/WAVE48_S3_PREGATE_REPORT_KO.md)은 공개 Stress 200건을 세 번 실행해 FAIL 3/4였다. #178의 `[독점]` 표제를 대조할 상품 근거가 재판독 때 빠져 저장값과 3/600건이 달랐다. [Stage 1-F 구현](../../out/m3_wave48_20261222/s1_impl/WAVE48_S1_IMPL_REPORT_KO.md)에서 근거를 저장하고 누락과 손상을 구분했다.
+
+[Stage 1 독립 검토](../../out/m3_wave48_20261222/s1_review/WAVE48_S1_REVIEW_ASTRA63_KO.md)는 S1부터 S1-F까지 6차례 검토 끝에 **GO**로 확정했다. 승인한 278개 파일의 `release_sha256`은 `20b407d0d6291ebf9bb301b4924d74d84d770b8f2c00dbb5a07898352a77dcd6`다. W26·W28 해시 고정 파일 6개는 그대로다.
+
+- 손상 입력 328/328건의 자동 노출을 막았다. W44–47 재판독 차이는 0/4,100건이다. 합성 CLI 12건은 `BOUND / EXACT`, 요청·실효 병렬도 12/12, HTTP 최고 동시 요청 2건이었다.
+- 통과 건수는 핵심 회귀 3,313건, W48 단독 1,519건, 프롬프트·UEV 958건, W42 503건, 대시보드 Python 292건, Node 127건이다. 시험 범위가 겹쳐 합산하지 않았다.
+
+[Stage 3 확인 시험](../../out/m3_wave48_20261222/s3_pregate_confirm/WAVE48_S3_CONFIRM_REPORT_KO.md)에서 `v1_smoke12` 보존 DB는 `BOUND / EXACT`, 외부 증빙 포함 11/11이었다. W47 `scoring.py` 원본으로 Stress 200건을 세 번 채점했다. 매회 HARD 12/12, TP 93·94·94(중앙 94), FP 3·2·3(중앙 3), 정밀도 중앙 96.91%, #178 포함 재판독 차이 0/600으로 **PASS 4/4**였다.
+
+r3 #121에서 네이버 응답이 지연돼 `degraded=1`로 최초 종합 판정은 `BLOCKED`였다. [독립 심사](../../out/m3_wave48_20261222/s3_pregate_confirm/WAVE48_S3_CONFIRM_AUDIT_ASTRA63_KO.md)는 검색이 예산 안에 끝났고 세 회차의 공식 URL·판정·점수가 같아 Stage 3을 **GO**로 판정했다. 공식 실행의 무저하 조건은 유지했다.
+
+### 5. Stage 4 · 표본 선정부터 블라인드 합의까지
+
+1. **표본 심사에서 GO를 받았다.** [후보 57,710건](../../out/m3_wave48_20261222/s4_shadow1200_prep/WAVE48_S4_SAMPLE_PREP_REPORT_KO.md)에서 `seed=2026124801`로 1,200건을 뽑았다. 입력 SHA-256은 `c9435f7b0e85fdce54b109f1f67c70498d7eac589564ec1a54b73e263e8ab3f3`이며 원본과 재구성본이 3/3 바이트 단위로 일치했다. [독립 감사](../../out/m3_wave48_20261222/s4_shadow1200_prep/WAVE48_S4_SAMPLE_AUDIT_ASTRA63_KO.md)는 비봉인 파일 564,673개 중 전수 열거 설정 4개를 제외하고 과거 노출과 원장 4,100건을 대조했다. W47·48 기준 모두 중복은 0/0/0이었다. 선점 전 두 차례 추가 검사도 같았다.
+2. **Stage 4-B 공식 5회차** [실행 기록](../../out/m3_wave48_20261222/s4_official_shadow1200/WAVE48_S4_OFFICIAL_RUN_REPORT_KO.md)의 `run_id`는 `1f636a0798394869a5f46c1900491cd5`다. 선점·실행 각 1회, 재시도 0회, `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, 요청·실효 병렬도 12/12, HTTP 최고 동시 요청/한도 2/2다. 선점 DB는 `runs/posts/preflights=5/5,300/5`, SHA-256 `7c0aaa81d89982f52efc56b8bd5bc92ffadd07e211e4b6fc40fe0eee658e94bc`다.
+3. **운영 검증**에서는 자체 판독 8/11에 [외부 증빙](../../out/m3_wave48_20261222/s4_official_shadow1200/EXTERNAL_PROOFS_s4.json)을 더해 검색 11/11(340/340), 내부 Crawl4AI 11/11(292/292)을 W46부터 3회 연속 통과했다. [앱 추적](../../out/m3_wave48_20261222/s4_official_shadow1200/SIDECAR_AND_TRACE_AUDIT_s4.json)은 fetch 시작·완료 584/584, 내부 수집 292/292로 100%였다. 저하·브라우저 전송 시간 초과·고아 요청·종료 후 발신·Google 간격 위반은 각각 0건이었다. `classify_row` 차이는 0/1,200건이다. `series_badge_corroboration` 5건, `date_missing_diagnostics` 9건, `ProductAlignmentVerifier` 유효 응답 22/22건, `initial_t1_t2_branch` 1,200/1,200건, `discourse_review` 후보 6건을 확인했다.
+4. **Stage 4-D 블라인드 합의**에 앞서 GPT-6.3-Astra와 Claude Opus 5.6의 [독립 판정](../../out/m3_wave48_20261222/s4_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md)은 5분류에서 1,088/1,200건(κ=0.832549), 특정 작품 여부에서 1,138/1,200건(κ=0.879048) 일치했다. 결과 공개 전에 `specific_work=373`으로 합의한 골드의 SHA-256은 `4bb44633ecaad0a7379b4d7ae0e2c314980a1e096493caec87567294990a7645`다.
+
+### 6. Track 4 · 대시보드 이력과 실행별 수신 기록
+
+[이력 누락 조사](../../out/m3_wave48_20261222/track3b_vlm_and_dashboard/TRACK3B_AND_DASHBOARD_DESIGN_KO.md)에서 50,000개 항목 탐색 한도에 먼저 도달해 실행 목록이 비는 문제를 확인했다. [run_index.py](../../src/llm_batch/monitor/run_index.py)와 [server.py](../../src/llm_batch/monitor/server.py)에서 공식 실행을 우선 탐색하고 결과 파일과 manifest의 연결을 검증한다. 공식 5회차 이후 [사용자 대시보드](http://127.0.0.1:18899)의 `/api/runs` 응답은 HTTP 200이었고, 목록에 표시된 실행은 0건에서 371건으로 늘었다. 첫 번째 항목은 W48 공식 1,200건 실행이고, 두 번째부터 W47·W46·W45·W44 순으로 표시됐다.
+
+| 포트 18899 사용 구간 | PID (한 쌍은 래퍼/서비스) | 연결·종료 근거 |
+|---|---|---|
+| 교체 전 파일럿 | 111068 | [2B OCR](../../out/m3_wave48_20261222/track3b_vlm_and_dashboard/PROCESS_w48_ocr_uev_e40a8a9b093a4bdb9f658ac042f52911.json) COMPLETED 19/19. 이벤트 수신 확인(ACK)은 [2A](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/PROCESS_LIVE_AB.json) 666건, [2C](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2c_thinking/PROCESS_PILOT2C.json) 666건, [2D](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2d_concise_think/PROCESS_PILOT2D.json) 134건, [2E](../../out/m3_wave48_20261222/track1_uev_precision_and_discourse/pilot2e_b3_nothink/PROCESS_PILOT2E.json) 334건 |
+| 교체 후 [Stage 3 live](../../out/m3_wave48_20261222/s3_pregate_live/PROCESS_s3.json) | 33616 | 스모크 START·END 12/12, Stress 세 회차 로그 9행씩, 각 200/200 완료 |
+| [Stage 3 confirm](../../out/m3_wave48_20261222/s3_pregate_confirm/PROCESS_s3_confirm.json) | 스모크 100968/22124, r1 64984/126580, r2 121328/49872, r3 123532/35504 | health·status HTTP 200, START·END 및 포워딩 로그와 COMPLETED ID 일치. 매회 종료 후 잔여 PID·리스너 0개 |
+| [Stage 4-B](../../out/m3_wave48_20261222/s4_official_shadow1200/PROCESS_s4_official.json) | 선점 전 중단 123396/123148, 공식 127960/90840 | 2차 검사의 첫 시도는 메타데이터 변동으로 중단했다. 재검사 후 한 번 실행했다. [공식 로그](../../out/m3_wave48_20261222/s4_official_shadow1200/launcher_logs/1f636a0798394869a5f46c1900491cd5/expert.log) START 0 → END 1,200, ACK 710/710(`accepted=2`). [정리 확인](../../out/m3_wave48_20261222/s4_official_shadow1200/VERIFY_CLEANUP_s4.json) 시 두 시도의 잔여 PID·리스너 0개 |
+| 공식 실행 종료 후 사용자용 | 72556 | 2026-12-23 현재 `127.0.0.1:18899` 수신 유지 |
+
+[Stage 1 구현](../../out/m3_wave48_20261222/s1_impl/PROCESS_offline.json)과 [독립 검토](../../out/m3_wave48_20261222/s1_review/WAVE48_S1_REVIEW_ASTRA63_KO.md)의 합성 CLI는 별도 포트를 사용했다. 아래 값은 각각 `포트/PID`다. 유효 실행은 manifest-attach START 0, RUNNING 1·7, END 12에서 각 `accepted=2`였다. 제외한 시도까지 임시 PID와 리스너는 모두 정리했다.
+
+| 합성 CLI | 대시보드 | 모의 HTTP |
+|---|---|---|
+| S1-F 구현 | 52845/128348 | 52862/91384 |
+| S1 검토 | 60422/106620 | 60421/89572 |
+| S1-B 검토 | 56082/66600 | 62803/40788 |
+| S1-C 검토 | 62252/118332 | 62251/57892 |
+| S1-D 검토 | 60826/120684 | 55532/84260 |
+| S1-E 검토 | 51856/126308 | 51852/122628 |
+| S1-F 첫 검토 (모의 서버 `KeyError: ocr`, END 12 수신 후 `NOT_ESTIMABLE`로 제외) | 60441/128820 | 60440/99792 |
+| S1-F 재검토 | 57720/103520 | 57719/126248 |
+
+## 2026-12-22 16:17 KST 정책 전환 · 완전 자동 전용
+
+[사용자가 확정한 승격 헌장](../../out/m3_wave47_20261222/WAVE47_CHARTER_FULL_AUTO_ONLY_KO.md)에 따라 사람 D-2 검토 게이트를 폐지했다. `PENDING_HUMAN_TIMING`, 1,200글당 ≤ 7.2인시, 2인 오승인율 ≤ 1% 및 합산 재현율을 판정에서 제외한다. 아래 W46·47 감사 기록과 동결 골드는 그대로 보존한다.
+
+**W47 실측을 Tier 1 Auto 기준에 대조하면 Gate 1·2 GO, Gate 3 NO-GO다.** Work S, Work S+A, 의미 기준 상품은 P 95%와 양측 95% Wilson 하한 90%에 모두 미달했다. 1화 배지는 P 98.00%, 하한 89.50%로 하한만 미달했다. 자동 재현율도 Work S 139/428(32.48% < 35%), 의미 기준 상품 126/428(29.44% < 30%)으로 1차 기준에 못 미쳤다.
+
+[Wave 48 검증 과제](CHECKLIST.md)는 Work S 오귀속 8건, `D` 미확인 12건의 공개일과 배지 근거, UEV 담화 차단 및 카탈로그·U1 결속 VLM OCR 자동 회수다. 12건 전부 회수 시 상품 재현율은 138/428(32.24%, +2.8%p)까지 오를 수 있다. 이는 예상 상한이다. Gate 1–3 통과 전까지 승격·운영 발행은 **NO-GO**, M4 Frozen 200은 Gate 1–4 충족 후 별도 승인까지 **SEALED / NO-GO**다.
+
+## 2026-12-22 KST · Wave 47 사전 검증과 공식 4회차 Shadow 1,200 최종 감사
+
+[헌장·의미 기준](../../out/m3_wave47_20261222/WAVE47_CHARTER_P1_AND_SEMANTIC_RUBRIC_KO.md) · [S1-H 독립 재심](../../out/m3_wave47_20261222/s1_review/WAVE47_S1_REVIEW_ASTRA63_KO.md) · [Stage 3 확인 감사](../../out/m3_wave47_20261222/s3_pregate_confirm/WAVE47_S3_CONFIRM_AUDIT_ASTRA63_KO.md) · [표본 감사](../../out/m3_wave47_20261222/s4_shadow1200_prep/WAVE47_S4_SAMPLE_AUDIT_ASTRA63_KO.md) · [공식 실행](../../out/m3_wave47_20261222/s4_official_shadow1200/WAVE47_S4_OFFICIAL_RUN_REPORT_KO.md) · [블라인드 합의](../../out/m3_wave47_20261222/s4_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md) · [최종 감사](../../out/m3_wave47_20261222/s4_official_shadow1200/final_audit/WAVE47_S4_FINAL_AUDIT_AND_VERDICT_GPT63ASTRA_KO.md) · [검산 JSON](../../out/m3_wave47_20261222/s4_official_shadow1200/final_audit/s4_w47_gpt63astra_verified_metrics.json)
+
+**원장·운영 GO, P1 품질·승격 NO-GO, M4 Frozen 200 SEALED.** 통합 핀 `c970adb7…`에서 단회 노출 측정 경로를 검증했다. `production_enable_allowed=false`다.
+
+- [Track A v1·v2](../../out/m3_wave47_20261222/track_a_llm_product_align/TRACK_A_LIVE_BENCHMARK_REPORT_KO.md)와 [v3](../../out/m3_wave47_20261222/track_a_llm_product_align/TRACK_A_V3_THINKING_REPORT_KO.md)는 같은 124건에서 정확도 87.90%·74.19%·87.90%였다. v3 길이 초과 9건만 재요청하면 유효 124/124, 정확도 93.55%였지만 W46 `#11`을 놓쳐 해당 실험안은 NO-GO였다. 공식 실행 결과는 아래에서 별도로 집계했다.
+- [B-1](../../out/m3_wave47_20261222/track_b_vlm_ocr/TRACK_B1_VLM_OCR_PILOT_REPORT_KO.md) OCR은 125건 중 124건 유효, `#385` 무효로 채점 저장 후 종료 코드 1이었다. A 결속 P 12/12, 밈 오탐 10/25 → 2/25로 D-2 보조만 조건부 GO다. [B-2](../../out/m3_wave47_20261222/track_b2_recall_levers/TRACK_B2_RECALL_LEVERS_AUDIT_KO.md)는 메타·부수 언급을 별도 큐로 분리했다.
+- **S1-H GO**. 자료 누락을 보완한 뒤 지정 14개 파일 pytest 2,825건과 하위 시험 49건이 통과했다. W44~46 `classify_row` 차이는 0/2,900, D-2 기존 큐는 세 설정에서 각각 9/9 일치했다.
+- **Stage 3 GO**. [첫 스모크](../../out/m3_wave47_20261222/s3_pregate_live/WAVE47_S3_PREGATE_REPORT_KO.md)는 `USAGE_CONFLICT`로 중단했고 [v2](../../out/m3_wave47_20261222/s3_pregate_live_v2/WAVE47_S3_FINAL_AUDIT_ASTRA63_KO.md)는 r2의 HARD 11/12·TP 89로 Stress 2/4였다. 사전 지정한 확인 실행만 집계했다. `v1_smoke12`는 보존 격리 DB 재판독 `EXACT`, 운영 11/11이었다. Stress 200×3은 HARD 12/12×3, TP 91/92/90, FP 3/3/3, P 중앙 96.81%, Track A 유효 34/34로 **PASS 4/4**였다. Stress 원장의 공식 KPI는 `NOT_ESTIMABLE`이다.
+- **Stage 4 표본·4-B 실행 GO**. `seed=2026124701`, 선점 직전 중복 0/0/0, 브라우저 16개 캐시 0을 확인했다. `run_id=34cf3a8428d146c9a085b614d167acf8`, 병렬 12/12, HTTP 한도·피크 2/2, `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, dispatch·usage 각 1,544회, seal·link 각 1,200건이다. 판독 8/11에 증빙을 더해 검색 11/11, 내부 Crawl4AI 포함 11/11이었다. 검색·수집 HTTP 200은 각각 336/336·356/356, 앱 추적은 fetch 712/712·crawl4ai 356/356이었다.
+
+### 대시보드 연결·종료 증빙
+
+모두 `127.0.0.1:18899`에서 실행 ID와 `/api/status`를 대조했다. S3 v2·확인 실행의 마지막 상태는 모두 HTTP 200 COMPLETED였다. 아래 PID는 대시보드 래퍼/서비스 순이다. 각 행의 실행·정리 링크는 `PROCESS_*.json`과 `VERIFY_CLEANUP_*.json`이다. **15회 모두 `residual_pids=[]`, `listener_pids=[]`**였다.
+
+| 실행 | 포트 | 래퍼/서비스 PID | 수신 근거 | 기록 |
+|---|---|---|---|---|
+| Track A v1 | 18899 | 33832/104956 | RUNNING → COMPLETED 124/124 | [실행](../../out/m3_wave47_20261222/track_a_llm_product_align/PROCESS_track_a_v1.json) · [정리](../../out/m3_wave47_20261222/track_a_llm_product_align/VERIFY_CLEANUP_track_a_v1.json) |
+| Track A v2 | 18899 | 109076/105340 | RUNNING → COMPLETED 124/124 | [실행](../../out/m3_wave47_20261222/track_a_llm_product_align/PROCESS_track_a.json) · [정리](../../out/m3_wave47_20261222/track_a_llm_product_align/VERIFY_CLEANUP_track_a.json) |
+| Track A v3 | 18899 | 3396/111368 | RUNNING → COMPLETED 124/124 | [실행](../../out/m3_wave47_20261222/track_a_llm_product_align/PROCESS_track_a_v3.json) · [정리](../../out/m3_wave47_20261222/track_a_llm_product_align/VERIFY_CLEANUP_track_a_v3.json) |
+| Track A v3 재요청 | 18899 | 70884/66540 | RUNNING → COMPLETED 9/9 | [실행](../../out/m3_wave47_20261222/track_a_llm_product_align/PROCESS_retry_v3_thinking.json) · [정리](../../out/m3_wave47_20261222/track_a_llm_product_align/VERIFY_CLEANUP_retry_v3_thinking.json) |
+| B-1 | 18899 | 75388/106280 | 1 → 46 → 87 → 125/125 COMPLETED | [실행](../../out/m3_wave47_20261222/track_b_vlm_ocr/PROCESS_track_b1.json) · [정리](../../out/m3_wave47_20261222/track_b_vlm_ocr/VERIFY_CLEANUP_track_b1.json) |
+| S3 최초 | 18899 | 96984/24416 | START 0/12, END 미수신 | [실행](../../out/m3_wave47_20261222/s3_pregate_live/v1_smoke12/PROCESS_v1_smoke12.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_live/v1_smoke12/VERIFY_CLEANUP_v1_smoke12.json) |
+| S3 v2 v1_smoke12 | 18899 | 91488/79448 | 12/12, 수신 로그 11건 | [실행](../../out/m3_wave47_20261222/s3_pregate_live_v2/v1_smoke12/PROCESS_v1_smoke12.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_live_v2/v1_smoke12/VERIFY_CLEANUP_v1_smoke12.json) |
+| S3 v2 r1 | 18899 | 97700/117272 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_live_v2/PROCESS_r1.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_live_v2/VERIFY_CLEANUP_r1.json) |
+| S3 v2 r2 | 18899 | 86204/34560 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_live_v2/PROCESS_r2.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_live_v2/VERIFY_CLEANUP_r2.json) |
+| S3 v2 r3 | 18899 | 118468/106540 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_live_v2/PROCESS_r3.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_live_v2/VERIFY_CLEANUP_r3.json) |
+| S3 확인 v1_smoke12 | 18899 | 50668/91160 | 12/12, 수신 로그 11건 | [실행](../../out/m3_wave47_20261222/s3_pregate_confirm/v1_smoke12/PROCESS_v1_smoke12.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_confirm/v1_smoke12/VERIFY_CLEANUP_v1_smoke12.json) |
+| S3 확인 r1 | 18899 | 120036/94588 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_confirm/PROCESS_r1.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_confirm/VERIFY_CLEANUP_r1.json) |
+| S3 확인 r2 | 18899 | 65452/102208 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_confirm/PROCESS_r2.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_confirm/VERIFY_CLEANUP_r2.json) |
+| S3 확인 r3 | 18899 | 47356/95664 | 200/200, 수신 로그 200건 | [실행](../../out/m3_wave47_20261222/s3_pregate_confirm/PROCESS_r3.json) · [정리](../../out/m3_wave47_20261222/s3_pregate_confirm/VERIFY_CLEANUP_r3.json) |
+| 4-B 공식 | 18899 | 120704/68296 | START 0 → 600 → END 1,200 | [실행](../../out/m3_wave47_20261222/s4_official_shadow1200/PROCESS_wave47_s4.json) · [정리](../../out/m3_wave47_20261222/s4_official_shadow1200/VERIFY_CLEANUP_s4.json) |
+
+Track A는 CTRL_BREAK_EVENT 후 래퍼 코드 3이었다. B-1과 공식 실행은 종료 지연으로 해당 서비스만 강제 종료해 래퍼 코드 1이었다. 공식 [expert.log](../../out/m3_wave47_20261222/s4_official_shadow1200/launcher_logs/34cf3a8428d146c9a085b614d167acf8/expert.log)의 ACK 723건은 모두 `accepted=2`였고 최종 상태는 COMPLETED였다. 파이프라인과 임시 파일도 남지 않았다.
+
+### Stage 4-D·E 합의와 최종 판정
+
+GPT-6.3-Astra와 Claude Opus 5.6의 5분류 일치는 1,067/1,200(κ=0.8132), 이진 일치는 1,135/1,200(κ=0.8801)이었다. 공통 양성 381건 중 제목 370건, 필수 판매처 378건, 별도 판형 374건이 일치했다. 동결 후 `specific_work` 428건을 R 분모로 썼다. 자동 통과선은 P ≥95%와 양측 95% Wilson 하한 ≥90%다.
+
+| 자동 계층 | 정답/선택 | P [Wilson 95%] | R | 판정 |
+|---|---|---|---|---|
+| Work S | 139/147 | 94.56% [89.63–97.22%] | 32.48% | 둘 다 미달 |
+| Work S+A | 133/141 | 94.33% [89.20–97.10%] | 31.07% | 둘 다 미달 |
+| Product D+S+A Semantic | 126/133 | 94.74% [89.53–97.43%] | 29.44% | 둘 다 미달 |
+| Product D+S+A Strict | 121/133 | 90.98% [84.89–94.76%] | 28.27% | 비교용 |
+| 1화 배지 Semantic | 49/50 | 98.00% [89.50–99.65%] | 11.45% | 하한 미달 |
+| 1화 배지 Strict | 46/50 | 92.00% [81.16–96.85%] | 10.75% | 비교용 |
+
+- W45~47 누적 3,600건에서 Work S 445/466(95.49%, 하한 93.21%)과 Work S+A 428/448(95.54%, 하한 93.21%)은 통과했다. W47 자동 상품의 의미상 충돌 0건, 오답 7건 모두 작품 귀속 오류다. `lastVolumeUpdateDate` 유입 0건이다.
+- Track A는 17/17 유효, 31,046토큰(0.67%)이었다. 호출 내 TP/FP/FN/TN은 1/0/0/16, 전체 발행은 1/0/1/176이다. `#948`은 D·A에서도 차단됐고 `#7`은 호출 없이 검토로 남았다. 정상 자동 상품 오보류 0건이다.
+- `initial_t1_t2_branch` 10필드 1,200/1,200, `discourse_review` 16/16 정답이다. 합산 R 상한은 작품 164/428 → 180/428(38.32% → 42.06%), 상품 150/428(35.05%)이다. M1은 상한에서만 충족하고 M2는 13건 부족하다. [W46 41글 워크벤치](../../out/m3_wave47_20261222/d2_w46_workbench/human_timed_review_workbench_w46_41.html)를 준비했으나 `PENDING_HUMAN_TIMING`이며 2인 총 시간·오승인율은 미측정이다.
+
+### 무결성
+
+공식·준비·합의 체크섬은 98/98·7/7·2/2 일치했다. 공식 실행에서만 원장이 3/2,900/3 → **4/4,100/4**(실행/글/사전 검사)로 바뀌었다. 최종 감사 전후 참조 DB 4개와 공식 원장까지 SQLite 5개의 SHA-256이 같고 `quick_check=ok`, 사이드카 0개였다. 전체 DB 지문은 검산 JSON의 `integrity`에 있다.
+
+| 대상 | SHA-256 |
+|---|---|
+| 릴리스 | c970adb736d1f2e93402b40c1c294a70fe93e48d8461a7b98b00bd3904f2b876 |
+| 입력 | 53eda3fe7f2be3fcb7e643b3ec3a06c92cfc2cc2614304c504c61320b4f2c99e |
+| 입력 순서 | aea674c99bfa152291ab386ebf3ff94056dfa0170fdc12d52f4b1f60ffaf57f0 |
+| 계획 | 2c377c60eff105d8d33dde33eec3e976c33baae866569662a3bd6cba0fb24eba |
+| 공식 원장 이전 | 448aca7076e48984c9f501f3f5b6f255acf156724e799f99d63566279907586f |
+| 공식 원장 이후 | 437c202410a1f99e8643aa7c985c7351379a183e2d60386ce3de3961a263b242 |
+| 합의본 | 6faf5e5d2828bd4712f68edcf9b662cd8bbf0190c8d8ac59071c29ccda287bcf |
+| 최종 감사 | 4e0cad9621ce26d10bce107dbf9ef6bad70a92ad0241411b200805539ab187d2 |
+| 검산 JSON | 1aebfa3f247af1fcc0727ac2c55bbb790e96544fcbe98c14c6649ead33e8fecf |
+
+## 2026-12-21 KST · Wave 46 전 트랙(1·2·3·4), Stage 3 브리지 롤아웃·사전 게이트 및 공식 3회차 Shadow 1,200 최종 감사
+
+[S1 구현](../../out/m3_wave46_20261221/s1_impl/WAVE46_S1_IMPL_REPORT_KO.md) · [S1 적대적 심사 GO](../../out/m3_wave46_20261221/s1_review/WAVE46_S1_REVIEW_ASTRA63_KO.md) · [D-2 채점](../../out/m3_wave46_20261221/d2_timed_review/D2_DUAL_BLIND_SCORE_REPORT_KO.md) · [VLM 파일럿](../../out/m3_wave46_20261221/vlm_paired_pilot/WAVE46_VLM_PAIRED_PILOT_REPORT_KO.md) · [재현율·정책안](../../out/m3_wave46_20261221/recall_track/WAVE46_RECALL_DIAG_AND_POLICY_ASTRA63_KO.md) · [S3 감사 GO](../../out/m3_wave46_20261221/s3_rollout_and_pregate/WAVE46_S3_FINAL_AUDIT_ASTRA63_KO.md) · [S4 표본 감사 GO](../../out/m3_wave46_20261221/s4_shadow1200_prep/WAVE46_S4_SAMPLE_AUDIT_ASTRA63_KO.md) · [S4 공식 실행](../../out/m3_wave46_20261221/s4_official_shadow1200/WAVE46_S4_OFFICIAL_RUN_REPORT_KO.md) · [S4 최종 감사](../../out/m3_wave46_20261221/s4_official_shadow1200/final_audit/WAVE46_S4_FINAL_AUDIT_AND_VERDICT_GPT63ASTRA_KO.md) · [S4 검산 JSON](../../out/m3_wave46_20261221/s4_official_shadow1200/final_audit/s4_w46_gpt63astra_verified_metrics.json)
+
+### 1. Track 1 구현·독립 재심사(`GO`), Track 2 D-2, Track 3 VLM, Track 4 재현율·정책
+
+- **Track 1 (`release_sha256 = 32ef4b2efc58207ec6a8117c5c0299b732b3b034b5b642894329e9af714bb304`, `276`파일, [S1 §8 GO](../../out/m3_wave46_20261221/s1_review/WAVE46_S1_REVIEW_ASTRA63_KO.md))**: `pipeline.py`(`dbd1e228…`)·`output_tiers.py`(`b5dec807…`)·`search/client.py`(`76863d21…`)·`mcp_bridge/server.py`(`5692383d…`)에 ① 판매처·판형 충돌 상품 보류 2종(`STORE_RELEASE_CONFLICT`, `EDITION_PLATFORM_CONFLICT`) 및 `classify_row()` fail-closed 손상 방어, ② `metadata_gate.py` 무변경 `ContextVar` 기반 `/mcp/fetch`·Crawl4AI `run_id/post_id/request_id` 추적 로깅 및 비문자열 `/crawl` 방어를 구현. 3차례 적대적 반례 수선 후 지정 음성 `41/41`·양성 `7/7`·D-2 `[301, 303, 308]`·저장 손상 `9/9`·`/crawl` `9/9`·6,300행 리플레이(`#446·#676·#1101·#1109`만 보류, 오보류 `0`, `Product 124/130`, `Work 147/155`, D-2 `51/35`)·회귀 `1,710+하위 94`·격리 W42 `406 passed` 통과(보호 18파일·DB 5종 불변).
+- **Track 2 (D-2 51글 2인 블라인드 검증)**: [d2_timed_review_workbench.py](../../tools/d2_timed_review_workbench.py)(`pytest 7/7`), 51글/35 URL 블라인드 패킷(`d359f40f…`, `allow_blanket_url_approval=false`) 및 오프라인 HTML 타이머(`6c08d6cd…`). GPT-6.3-Astra(`a1b7715f…`) vs Gemini Neon(`0d45db13…`): 3분류 일치 `46/51 (90.20%, κ=0.8477)`, 이진 `47/51 (92.16%, κ=0.8182)`, W46 4건 `4/4 (100%, κ=1.0)`, 2인 만장일치 상품 **`14/14` 오승인 `0건`**·작품 **`36/36` 오승인 `0건`**·혼합 URL 일괄승인 오류 `0건`. `human_sla_status = PENDING_HUMAN_TIMING`(AI 모의 `29.88인분 = 0.498인시`, 한도 `7.2인시`).
+- **Track 3 (Gemma-4 페어드 VLM 파일럿 · `wave46_vlm_paired_pilot_20261221T065522Z`)**: 149행(194장) 중 DCInside 만료 로고 GIF(`9806f00d…`, 31장/26글) 제외 실사용 `125/149행(83.89%, 151장)`. Cohort A 89행(90장) 이중 프런티어 이미지 포함 합의 골드 동결(`0593c262…`, `specific_work 33`·DB `27`, 원시 이진 일치 `89.89%`; 기존 `consensus_gold_1200.jsonl` 불변). `nvidia/Gemma-4-26B-A4B-NVFP4` 페어드 `250/250` HTTP 200·스키마 유효(`peak=2/2`, `794.8초`, 대시보드 `18899` 래퍼 `83492`/서비스 `105096` 정리 `[]/[]`): Cohort A 정확 표제 **`0/33 → 18/33 (+18, DB 16/27)`**(단 원시 P `18/46 = 39.1%`), Cohort B `14/23 → 16/23 (+2)`(`#114` 실물 이미지가 시리즈 인용 카드 확인), Cohort C 무관 짤 FP **`7/25 (28.0%) → 10/25 (40.0%, +12.0%p)`**, 평균 지연 **`11.97s → 62.72s (5.24×)`**, 토큰 `+41.8%` → 무차별 직도입 `NO-GO`, 선택적 카탈로그·U1 결속 OCR(Wave 47) `조건부 GO`.
+- **Track 4 (FN 252건 심층 분해·정책안, `90ef7924…`)**: 고정 Top-5 상한 `262/419 (62.53%)`(근사 소설 `67.56%`) 입증, 자동 완화 기각(W46 자동 증분 `0`), `surface` D-2 라우팅(`W45 +7/9`, `W34–41 9P/13N/6BL`) 및 `probe` 재검색(`W45 A0 +7/10`) 차기 분리, **P1 2-Tier 정책안**(자동 `Work S/S+A`·`Product D+S+A` 각 `P ≥ 95%`/하한 `≥ 90%`, 합산 R 1차 Work `≥ 40%`/Product `≥ 33%`, `≤ 7.2인시/1,200`) 제안.
+
+### 2. Stage 3 (`mcp-bridge` 롤아웃 · 사전 게이트 `GO`) 및 Stage 4 공식 3회차 실행 (`11/11` 전면 달성)
+
+| 실행 | 포트 / 대시보드 PID (래퍼/서비스) | run ID | 실행 구간 (2026-12-21 KST) | 핵심 결과·연결 근거 | 정리 (`residual / listener`) |
+|---|---|---|---|---|---|
+| Track 3 VLM 파일럿 (`125×2`) | `18899` / `83492/105096` | `wave46_vlm_paired_pilot_20261221T065522Z` | `15:55:22–16:08:37` | `DashboardForwarder` 연결, `250/250` HTTP 200·스키마 유효 | `[] / []` |
+| S3 `v1_smoke12` (격리 `%TEMP%`) | `18899` / `115792/72620` | `v1_smoke12` (`6a9e7a77…`) | `18:20:54–18:22:34` | `BOUND/fresh/EXACT`, **`operating_11 11/11`**, START/END | `[] / []` |
+| S3 Stress 200 `r1` / `r2` / `r3` | `18899` / `118376/91696` · `22408/77552` · `109824/49848` | `r1·r2·r3` (`1b22547f…`) | `18:24:37–18:51:51` | **PASS `4/4`** (TP `91/92/91`, FP `1/3/3`, P 중앙 **`96.84%`**, HARD `12/12×3`, 앱 추적 `222/222`, `r3` `fetch-85f96ef199bd` 500→우회 추적) | `[] / []` (`3/3`) |
+| **S4 공식 3회차 Shadow 1,200** | **`18899` / `90204/111536`** | **`39ede7567ae3485bae2cf457a149bc99`** | **`19:20:27–19:55:29`** | `BOUND/fresh/EXACT`, `1,517`호출, `HTTP 2/2`, ACK `696`건 `START 0→END 1,200`, **검색 `11/11` + 내부 Crawl4AI `11/11`** (`323/323`·`332/332`·앱 추적 `996/996`·HTTP 500 `0`), 선점 DB `448aca70…` **`3/2,900/3`** | `[] / []` |
+
+- **Stage 3 롤아웃 (`BRIDGE_CHECK_wave46_s3.json`, `SHA256SUMS` `3,544/3,544`)**: Compose `b1477d56…`(현 SearXNG `2026.12.19-d32e8c0b9` 16줄 외 W45 `705d5325…`와 동일) 무수정, `mcp-bridge-1..16`만 단일 이미지 `dc02a33d…`(`server.py 5692383d…`)로 교체, 비브리지 64/64 보존, `BC-1~BC-4` 통과, [Astra 독립 감사 GO](../../out/m3_wave46_20261221/s3_rollout_and_pregate/WAVE46_S3_FINAL_AUDIT_ASTRA63_KO.md).
+- **Stage 4 블라인드 표본 (`62684cc8…`, `input_order_sha256 d717e3dc…`)**: `out/` `553,088`파일(봉인 `874`건 미열람, 확장자 없는 브라우저 SQLite `114`개 포함) 재스캔, 적격 풀 `60,224`에서 시드 `2026124601` 단 1회 추출, 3중 교집합 `0/0/0`, `%TEMP%` 3파일 `SequenceEqual=True`, `v1` 이미지 `689`/본문 `614`, [Astra 독립 표본 감사 GO](../../out/m3_wave46_20261221/s4_shadow1200_prep/WAVE46_S4_SAMPLE_AUDIT_ASTRA63_KO.md). 선점 직전 6폴더 `3,741`파일+원장 `1,700`건 0/0/0 재검증 및 `browser-search-1..16` 단독 콜드 스타트(`cache_size=0` `16/16`) 후 실행.
+
+### 3. Stage 4-D 블라인드 합의 골드(`50d4113e…`) 및 Stage 4-E 공식 개봉 최종 감사 (`cde7c67d…`, JSON `e8dbd7c7…`)
+
+- **이종 2인 블라인드 합의**: GPT-6.3-Astra(`b3f601a4…`) vs Gemini Neon(`da9e6cca…`) 원시 5분류 일치 `1,085/1,200 (90.42%, κ=0.8396)`, 이진 `1,136/1,200 (94.67%, κ=0.8780)`, 공통 표제 `351/355 (98.87%)`, 119건 조정 → `specific_work 393`(표제 `204`, 소설 근사 `385`)·`no_specific_work 653`·`image_dependent 67`·`ambiguous 56`·`multi_work 31`.
+- **개봉 성적 (라이브 U1 영수증 18건 인정 — 날짜 위험 5건 + 날짜 미상 13건, `lastVolumeUpdateDate` 유입 `0`)**:
+  - `Published` (`192`): Work `180/192` `93.75%` `[89.39%, 96.39%]` (R `45.80%` / 소설 `46.75%`), Product 엄격 `157/192` `81.77%`.
+  - **`Work S` (`164`)**: **`159/164` `96.95%` `[93.06%, 98.69%]`** (군집 `[94.12%, 99.34%]`, `88`작, R `40.46%` / 소설 `41.30%`, 무이미지 `83/85=97.65%`) — **`P ≥ 95%` & 하한 `≥ 90%` 동시 통과!**
+  - **`Work S+A` (`161`)**: **`156/161` `96.89%` `[92.94%, 98.67%]`** (군집 `[93.98%, 99.31%]`, `85`작, R `39.69%`) — **2회 연속 동시 통과!**
+  - **`Product D+S+A` (`151`)**: 엄격 `137/151` `90.73%` `[85.04%, 94.40%]` (R `34.86%`, 판매처 무관 `140/151` `92.72%`). 오답 14건 = Work 오류 5 + 판매처 3(`#11` `시리즈 넘어왔던데` 이동 어휘 누락·`#798`·`#1046`) + **외전 판형(`side_story` vs `serial`) 6건**(`#29·#146·#391·#421·#728·#1091`). 외전 허용 시 `143/151 (하한 89.89%)`, `#798·#1046`까지 허용 시 `145/151 (하한 91.60%)`이나 동결 골드 유지.
+  - **`1화 배지 E+S+A` (`55`)**: 엄격 `52/55` `94.55%` `[85.15%, 98.13%]`, **판매처 무관 `55/55` `100.00%` `[93.47%, 100.00%]`** (오답 3건이 위 판매처 3건과 정확 일치).
+  - **D-2 큐·FN**: `product_default` `41글/30 URL`(골드 작품 혼합 `1`묶음 `8670449`, 판형/날짜 정오 혼합 `0`), `work_s` `28글/21 URL`. P1 합산 잠재 R: W46 **`Work 45.80% / Product 39.95%`**, W45+W46 누적 `N=2,400` **`Work 42.73% / Product 36.95%`**. FN `213`건 = Top-5 없음 `111` + Top-5 있음 `102`(UEV 담화 차단 양성 `23/26`, Top-5 내 `22`건 = 최대 `+5.60%p`).
+  - **5대 게이트 최종 판정**: ① 원장 **GO** · ② 운영 **GO (검색 11/11 + 내부 수집 11/11)** · ③ 품질 **종합 NO-GO** (`Work S·S+A` 통과, 상품·배지·자동 R 70% 미달) · ④ 기준선 승격/운영 발행 **NO-GO** (`production_enable_allowed=false`, `PENDING_HUMAN_TIMING`) · ⑤ M4 Frozen 200 **SEALED / NO-GO**.
+
+## 2026-12-20~21 KST · Wave 45 Stage 3 공식 2회차 최초 노출 Shadow 1,200 실행 및 GPT-6.3-Astra 최종 독립 감사
+
+[표본 준비](../../out/m3_wave45_20261218/s3_shadow1200_prep/WAVE45_S3_SAMPLE_PREP_1200_MYTHOS52_KO.md) · [표본 독립 감사](../../out/m3_wave45_20261218/s3_shadow1200_prep/WAVE45_S3_SAMPLE_AUDIT_ASTRA63_KO.md) · [공식 실행 보고](../../out/m3_wave45_20261218/s3_official_shadow1200/WAVE45_S3_OFFICIAL_RUN_REPORT_KO.md) · [블라인드 합의](../../out/m3_wave45_20261218/s3_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md) · [GPT-6.3-Astra 최종 감사](../../out/m3_wave45_20261218/s3_official_shadow1200/final_audit/WAVE45_S3_FINAL_AUDIT_AND_VERDICT_GPT63ASTRA_KO.md) · [GPT-6.3-Astra 검산 JSON](../../out/m3_wave45_20261218/s3_official_shadow1200/final_audit/s3_w45_gpt63astra_verified_metrics.json)
+
+### 1. 블라인드 표본 `N=1,200` 준비·감사 (`GO`) 및 공식 2회차 실행 기록
+
+- **표본 (`8d941950…`, `input_order_sha256 f937e9ab…`)**: `out/` `552,764`파일(봉인 `874`건 미열람, 추가 브라우저 SQLite `114`개 포함) 전수 재스캔, 적격 풀 `61,462`에서 시드 `2026124501` 단 1회 추출. ID·주 지문·보조 지문 3중 교집합 `0/0/0`, `%TEMP%` 3파일 바이트 재현 `SequenceEqual=True`, `v1` 계약 통과(`v1` 이미지 `738`/본문 이미지 `650`), [Astra 독립 감사 GO](../../out/m3_wave45_20261218/s3_shadow1200_prep/WAVE45_S3_SAMPLE_AUDIT_ASTRA63_KO.md) (`34681c59…`).
+- **콜드 스타트 및 공식 실행 (`119ecf56…`, `plan_pin 24c181b0…`, `run_id 85944c33bf9e42529abdb666521803c7`)**: `browser-search-1..16`만 재시작(`cache_size=0` `16/16`, 나머지 `64`컨테이너 보존, `BC-1~BC-4` `16/16`). `nvidia/Gemma-4-26B-A4B-NVFP4` 단일, `--parallel 12`, `HTTP=2`, 실행 창 `2026-12-20 19:59:54–20:35:09 KST` (`35분 14.5초`), `1,532` WAL 호출 + `1` 프로브, `seal/link 1,200/1,200`, `HTTP limit=2 / peak=2`, 3벌 `readback` 일치(`BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, `actual_kpi_eligible=true`, `production_enable_allowed=false`), 공식 선점 DB `out/single_exposure_claims.sqlite`(`c0ff97cf…`) **`runs/posts/preflights = 2/1,700/2`**(`integrity_check=ok`, 사이드카 `0`), `SHA256SUMS.txt` `86/86` 일치.
+- **대시보드 `18899` 기록**: 래퍼 PID `107380` / 서비스 PID **`29080`** / 관측기 PID `96428`, START `0` · 중간 `602` · END `1200` (`696`회 `accepted=2`), 종료 후 `residual_pids=[]`, `listener_pids=[]`.
+- **BC-4 16샤드 실운영 검색·사이드카 감사**: **16/16 샤드 전원 실트래픽**에서 **검색 `298/298` HTTP 200 · 오류 `0` · 재시도 `0` · `degraded 0` · `timeout 0` · 고아 `0` · 종료 후 35초 유휴 발신 `0` · `deadline_exceeded 0`** (헤드리스 `62` = 실 `naver 56` + `cached 6`, 최대 검색 `14,672ms`) → 검색 기준 **`operating_11 = 11/11`**. 12번 샤드 내부 Crawl4AI HTTP 500 `1/308`건(`#315` `page.kakao.com/content/67857288`)은 이미 `Work S` 발행 및 동일 URL 정상 수집 행(`#375·#403`)과 동일 판정으로 실질 영향 `0`(내부 수집 포함 보수 기준 `10/11`).
+
+### 2. 이종 2인 블라인드 골드(`106204b6…`) 및 개봉 전수 성적 (`s3_w45_unblinded_metrics.json` `072fcc2f…`)
+
+- **블라인드 합의**: GPT-6.3-Astra(`5ac50bea…`) vs Gemini Neon(`adbfeafd…`) 원시 5분류 일치 `1,088/1,200 (90.67%, κ=0.8414)`, 이진 `1,121/1,200 (93.42%, κ=0.8534)`, 공통 제목 `361/369 (97.83%)`. 불일치 `120`행 블라인드 조정(A `83`·B `35`·절충 `2`) → `specific_work 419`(`240` 고유작, 소설 `373`) · `no_specific_work 637` · `image_dependent 89` · `ambiguous 42` · `multi_work 13`.
+- **개봉 성적**:
+  - `Published` (`181`): Work `167/181` `92.27%` `[87.44%, 95.34%]` (R `39.86%` / 소설 `44.77%`), Product 엄격 `143/181` `79.01%`.
+  - **`Work S` (`155`) / `Work S+G` (`155`)**: **`147/155` `94.84%` `[90.15%, 97.36%]`** (군집 부트스트랩 `[90.65%, 98.09%]`, `86` 고유작, R `35.08%` / 소설 `39.41%`). 무이미지 `550`글 **`84/86` `97.67%` `[91.91%, 99.36%]`** 대 이미지 포함 `650`글 `63/69` `91.30%`.
+  - **`Work S+A` (`146`)**: **`139/146` `95.21%` `[90.43%, 97.66%]`** (군집 `[91.03%, 98.34%]`).
+  - **`Product D+S+A` (`134`)**: 엄격 `124/134` `92.54%` `[86.81%, 95.90%]` (`72` 고유작, R `29.59%` / 소설 `33.24%`), `#770`/판매처 무관 각 `125/134` `93.28%` `[87.73%, 96.43%]`.
+  - `1화 E+S+A` (`41`): 엄격 `36/41` `87.80%` `[74.46%, 94.68%]`, 판매처 무관 `37/41` `90.24%` `[77.45%, 96.14%]`, `lastVolumeUpdateDate` 유입 `0`.
+  - **D-2 큐**: `product_default` `47글/31 URL`(원시 5분류 일치 `95.74%`, 이진 `97.87%`, 오라클 Work TP `40/47`, 혼합 URL `0`), `work_s` `26글/18 URL`(원시 일치 `92.31%`, Work TP `20/26`). 실측 사람 인시 미측정.
+  - **FN `252/419` 분해**: Top-5 미회수 `157`(미검색 `116`+검색 `41`) + Top-5 회수 후 차단 `95`(표면 `26`·댓글 `15`·UEV 담화 `11`·타매체 `6` 등; 전체 UEV 담화 보류 `16`건 중 `11`건이 골드 양성).
+- **GPT-6.3-Astra 정식 최종 독립 감사 (`task_0c162b07954d`, `model=gpt-6.3-astra`, `effort=high`, `WAVE45_S3_FINAL_AUDIT_AND_VERDICT_GPT63ASTRA_KO.md` `eb1f1599…`, JSON `24440eee…`)**: 원자료 1,200행 + 과거 5,100행(총 6,300행, 고유 `5,900`글)을 직접 재검산해 Neon 예비본(`072fcc2f…`) 및 앞서 실행된 Muse-Glimmer-1.5-30B 산출본(`c61daccd…`, `task_70bb772fd2d8`)과 전수 교차 대조했다. 핵심 정밀도·Wilson·군집·이미지 층화·체크섬 `86/86`·DB 5종 불변 전 항목 일치, ① 라이브 U1 선행 날짜 5건(`#347·#478·#719·#793·#853`) 엄격 TP 인정(불인정 시 Product `119/134`, 배지 `33/41`), ② `#770` 엄격 제외(`124/134`), ③ 소설 한정 분자 일치 R(`Published 163/373=43.70%`, `Work S 143/373=38.34%`, `Work S+A 135/373=36.19%`), ④ D-2 기본 큐 판형 포함 `37/47`·날짜까지 `19/47`·골드 혼합 URL `3`개(`10311211`, `217943`, `363195`), ⑤ 이미지 포함 `Work S` 오답 6건 전부 `image_dependent=false`(시각 실패 확정 `0`건), ⑥ 6,300행 반사실에서 판매처·판형 충돌 4건(`#446·#676·#1101·#1109`) 보류 시 기존 정답 오보류 `0`건·`Product 124/130 = 95.38%` `[90.30%, 97.87%]`(단, 과거 발행 적중 `0`이므로 새 양성 대조·미노출 재검증 필수)을 확정했다. 5개 게이트: ① 원장 **GO** · ② 운영 **검색 11/11 GO / 내부 수집 10/11 경고** · ③ 품질 **종합 미달** · ④ 승격/운영 발행 **NO-GO** · ⑤ M4 **봉인 유지**.
+
+## 2026-12-18 KST · Wave 45 Stage 0–2 진단, 수선, 16샤드 균일화 롤아웃 및 라이브 사전 게이트 (`Stage 2 GO`)
+
+[Stage 0 진단 A](../../out/m3_wave45_20261218/diag_recall_store/WAVE45_RECALL_AND_STORE_DIAG_ASTRA63_KO.md) · [Stage 0 진단 B](../../out/m3_wave45_20261218/diag_bridge/WAVE45_BRIDGE_DEGRADED_ROOTCAUSE_MYTHOS52_KO.md) · [Stage 1-A 구현](../../out/m3_wave45_20261218/s1a_store_guard/WAVE45_S1A_IMPL_REPORT_KO.md) · [Stage 1-B 구현](../../out/m3_wave45_20261218/s1b_sidecar_pacing/WAVE45_S1B_SIDECAR_IMPL_REPORT_KO.md) · [Stage 1 통합 심사 Part E](../../out/m3_wave45_20261218/s1_review/WAVE45_S1_UNIFIED_REVIEW_ASTRA63_KO.md) · [Stage 2 실행 보고](../../out/m3_wave45_20261218/s2_rollout_and_pregate/WAVE45_S2_ROLLOUT_AND_PREGATE_REPORT_KO.md) · [Stage 2 독립 감사 및 S3안](../../out/m3_wave45_20261218/s2_rollout_and_pregate/WAVE45_S2_FINAL_AUDIT_AND_S3_PLAN_ASTRA63_KO.md)
+
+### 1. Stage 0 원인 진단 및 Stage 1 수선·통합 재심사 (`119ecf56…`, 삼중 `GO`)
+
+- **Stage 0 진단 (읽기 전용)**: Track A(Astra, `6bca9726…`)는 회수 후 가드 자동 완화와 5칸 보조 회수를 기각(TN `11–201`·`463/479` 오염)하고 TP 무손실 이용처 보류(`#60·#157`)·단축 표기 위험 표식(`#200·#410`·`W41-138`)·`v1` 325행 수선만 승인했다. Track B(Mythos 5.2, `f47409f7…`)는 Wave 44 Stage 3 `degraded 19/140` 전부가 사이드카 Google `45–60초` 잠금 대기 대 브리지 잔여 예산 `15.1–16.9초` 충돌로 발생한 고아 실행(`19`건, 창 종료 뒤 `4`건)과 16샤드 설정 분열(1–6 CSE vs 7–16 headless, 이미지 3종, 소스 미마운트)임을 입증했다.
+- **Stage 1 구현 및 Part E 삼중 `GO` (`34b6c083…`)**: 확정 통합 핀 `release_sha256 = 119ecf56cd6a0f63a059d5bdc3b21b793a716e31914ffc915ce8c7e9a52cd3a0` (`276`파일; `pipeline.py` `b2f9e78d…`, `output_tiers.py` `ce0c823e…`, `single_exposure_measurement.py` `405d2187…`, `browser_search/server.py` `34cbe289…`; 보호 19파일·DB 4종·공식 선점 DB `36d94440…` 무변경).
+  - **Stage 1-A (`GO`)**: 문장 단위 이용처 보류·A2 `reply_use` `same_author_verified` 제한(W39 2건 승인 정합화 `8cd94b73…`)·위험 표식·`v1` `llm_endpoint=[]` 차단. Part A/D 음성 22건·A2 3건 해소, 5,100행 킬 스위치 `24/24`(Stage 3 재생 `Work S 55/57`, `Product 45/47`, `1화 13/13`, `#60·#157` 보류, `#200·#410·W41-138` 표식, W TP `473/473`, Stress `93/92/95`, 오보류 `0`, D-2 `6b7461e1…`).
+  - **Stage 1-B (`GO`)**: 단조 시계(`time.monotonic()`)·기한 제한 잠금·`goto`/`get` 반환까지 단일 발신 예약 유지·4개 제공자 setter 전 이동 및 전 단계 기한 검사/클램핑·기본 `request_max_sec=14.0`·`budget_sec` JSON `bool` 거절·`provider_order` 포함 단일 `_cache_key`. Stage 3 35회 타임라인 재생(`a6d3c641…`): 예산 초과 `0/35`, 고아 `0/35`(창 종료 뒤 `0`), 간격 위반 `0`, 캐시 적중 `8`, 최대 `12.871초`.
+  - **격리 회귀 (`1,608/1,608` + 하위 `100`)**: W45 상품 `446`, W39 `305`, W42 단일 노출 `361`(실 로컬 TCP 포트/PID `50989/92956`·`52409/32396`·`54952/61680`·`56695/88732` 수신·종료 확인), W42 결속 `45`, W44 `168`, W45 검색·브리지·솔버 9종 `283`(+하위 `100`).
+
+### 2. Stage 2 16샤드 균일화 롤아웃(`BC-1~BC-4`) 및 확정 핀(`119ecf56…`) 라이브 사전 게이트 (`GO`)
+
+- **롤아웃 및 실시간 `BC-1~BC-4` (`BRIDGE_CHECK_wave45_s2.json` `54f01fec…`, Astra 독립 감사 `1953ac32…`)**: 롤백 백업(`rollback/`, 구 compose `a6d184c0…`, 80컨테이너 스냅샷 `278a047c…`, `pre-w45-rollback` 17태그) 후 `tools/warp_shards.py`(`2e4d165d…` 무변경)로 `docker-compose.warp-shards.generated.yml`(`705d5325…`) 재렌더, 단일 이미지 각 1회 빌드(사이드카 `6c6f2c41…`, 브리지 `361dedb1…`), `browser-search-1..16`·`mcp-bridge-1..16`만 `--no-build --force-recreate --no-deps` 재생성. `warp·searchxng·crawl4ai` `48/48` ID·`StartedAt` 불변, `BC-1`(브리지 13종 일치·override `0/16`)·`BC-2`(단일 이미지 각 1종·`:ro` 마운트·컨테이너 내부 `server.py` SHA `34cbe289…`/`6f7084f0…` `16/16`)·`BC-3`(사이드카 `/healthz` `providers=["naver"]`, 최소 `45.0s`, 지터 `15.0s`, 슬롯 대기 `2.0s`, **`request_max_sec=14.0`**, 시작 여유 `0.05s`, `solver=false` `16/16`)·`BC-4` 준비(`16/16`) 전원 통과.
+- **대시보드 `18899` 4회 순차 실행 기록 (단일 모델 `nvidia/Gemma-4-26B-A4B-NVFP4`, `--parallel 12`, `HTTP=2`)**:
+
+| 실행 | 포트 / 대시보드 PID (래퍼/서비스) | run ID | 실행 구간 (2026-12-18 KST) | 수신 근거 | 정리 확인 (`residual / listener`) |
+|---|---|---|---|---|---|
+| `v1_smoke12` (격리 `%TEMP%`) | `18899` / `82284/98072` | `38c52c49325943eebd46be1314b176a3` | `04:58:16–04:59:53` | `manifest-attach` START `0`→END `12` (9줄), `COMPLETED 12/12` | `[] / []` (`05:02:07`) |
+| Stress 200 `r1` | `18899` / `99684/97340` | `20261218_050328_574023` | `05:03:27–05:11:41` | stderr 9행 포워딩, `COMPLETED 200/200`, 버퍼 끝 `처리 완료!` | `[] / []` (`05:12:27`) |
+| Stress 200 `r2` | `18899` / `82352/99140` | `20261218_051316_720690` | `05:13:15–05:21:53` | stderr 9행 포워딩, `COMPLETED 200/200`, 버퍼 끝 `처리 완료!` | `[] / []` (`05:22:42`) |
+| Stress 200 `r3` | `18899` / `98572/93492` | `20261218_052333_482312` | `05:23:31–05:32:14` | stderr 9행 포워딩, `COMPLETED 200/200`, 버퍼 끝 `처리 완료!` | `[] / []` (`05:33:00`) |
+
+- **라이브 실측 및 BC-4 검색·사이드카 전수 감사 (`SHA256SUMS.txt` `3,559/3,559` 일치)**:
+  - **Run 1 (`v1_smoke12`, `plan_pin d7123abd…`)**: `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, `actual_kpi_eligible=true`, `PROVIDER_REPORTED`, `production_enable_allowed=false`, `operating_11` **`11/11`**(자체 8 + 외부 3), `12/12`, `HTTP limit=2 / peak=2`, 36호출 + 프로브 1, 공식 선점 DB(`36d94440…`, `1/500/1`) 무접촉.
+  - **Runs 2–4 (공개 Stress 200 × 3)**: **PASS `4/4`** — TP `91 / 93 / 91`(최소 `91`·중앙 `91`), FP `1 / 3 / 2`(최대 `3`·중앙 `2`), 정밀도 `98.91% / 96.88% / 97.85%`(중앙 **`97.85%`**), `HARD 12/12 × 3`, `seal/link 200/200`, 2-Tier 재분류 차이 `0/600`, `#90` `3/3` 보류, 문피아 `9/9`, 시리즈 수정일 유입 `0`, W45 신규 `product_defer=`/`short_surface_collision_risk` 발동 `0`·오보류 `0`, D-2 CLI 4회 종료 `0`. (W44 대비 `#62·#160` 반복 누락은 검색 `0`건 동일 요청에 대한 UEV 담화 응답 변동으로 확인.)
+  - **BC-4 실운영 검색·사이드카 (`SIDECAR_LIVE_AUDIT_wave45_s2.json` `ec7a71b7…`, 4회 합계)**: 검색 `166` = 브리지 `166`, fetch `219`, 헤드리스 `54` = `cached 19`(유도값, 캐시 `0→35`) + 실 `naver 35`(전부 결과 반환·오류 `0`), **`degraded=0` · `browser_transport_timeout=0` · 고아 `0`(응답-폴백 간격 `2.36–5.82ms`) · 창 종료 뒤 30초 유휴 발신 `0` · Google 간격 위반 `0` · 예산 초과 `0` · `deadline_exceeded=0`**, 최대 검색 소요 `8,094–9,828ms`(< `17,500ms`). 샤드 13–16은 병렬 12 특성상 무트래픽(준비 상태·해시만 입증).
+- **최종 판정**: **`GO (Wave 45 Stage 2)`**, **`CONDITIONAL GO (Wave 45 Stage 3 — N=1,200 1회 권고)`**, **운영 승격 `NO-GO`** (`production_enable_allowed=false`), **Frozen 200 / M4 개봉 `NO-GO`**.
+
+## 2026-12-17 KST · Wave 44 Stage 1–3 구현, 사전 게이트 및 공식 최초 노출 Shadow 500 감사
+
+[Stage 1·2-B 심사](../../out/m3_wave44_20261216/s1_impl/WAVE44_S1_REVIEW_ASTRA63_KO.md) · [Stage 2-D §F 심사](../../out/m3_wave44_20261216/s2d_v1_http_cap/WAVE44_S2D_AND_S3SAMPLE_REVIEW_ASTRA63_KO.md) · [Stage 2-E 라이브 보고](../../out/m3_wave44_20261216/s2e_pregate_live/WAVE44_S2E_LIVE_PREGATE_REPORT_KO.md) · [최종 진입 심사](../../out/m3_wave44_20261216/s2e_pregate_live/WAVE44_S2E_AND_S3V2_FINAL_GATE_ASTRA63_KO.md) · [표본 v2 검산](../../out/m3_wave44_20261216/s3_shadow500_v2/WAVE44_S3_SAMPLE_PREP_V2_CARBON_KO.md) · [공식 실행 보고](../../out/m3_wave44_20261216/s3_official_shadow500/WAVE44_S3_OFFICIAL_RUN_REPORT_KO.md) · [블라인드 합의](../../out/m3_wave44_20261216/s3_blind_consensus/BLIND_ADJUDICATION_REPORT_KO.md) · [Stage 3-B3 개봉 감사](../../out/m3_wave44_20261216/s3_official_shadow500/final_audit/WAVE44_S3_FINAL_AUDIT_AND_VERDICT_ASTRA63_KO.md)
+
+### 1. Stage 1 / 2-B / 2-D 구현 및 오프라인 재심사 (`GO`)
+
+- **Stage 1 & Stage 2-B (`output_tiers.py` `b3b33c84…`, `pipeline.py` `f296220c…`, `metadata_gate.py` `2f87b824…`, `official_catalog.py` `02cab9b9…`, `export_d2_review_queue.py` `111856dd…`)**: 작품·상품 2-Tier 분리, 시리즈 `lastVolumeUpdateDate` 차단, D-2 CLI 원장 충돌 거절, 비교체 UEV 승인 시 U1 누락 과보류 수선(라이브 128/131 복구, `#90` 보류 유지)을 구현해 7,237건+하위 46건·지정 4,084건 통과로 `GO (Wave 44 Stage 2-B)`를 받았다.
+- **Stage 2-D (`single_exposure_measurement.py` `773c4f22…`, `build_single_exposure_plan.py` `459fdfc2…`)**: `v1` 원장에 `--llm-http-max-concurrency 2` 결속, 공용 `BoundedSemaphore(2)` 전송 게이트, WAL 획득 순번 점유 하한(`max_seen_slot - terminal_count_so_far`), 승인 16샤드(`3333..3348`) 순서 고정(`--require-approved-shards`), `build_plan` 단일 스냅샷, `_gate_decisions` 엄격 `bool` 검사 및 `operating_11` 요약을 추가했다. 격리 회귀 `553/553`(`340/45/168`), Wave 41B 변조 `7/7`, `v4` 양팔 `BOUND/EXACT`, 보호 21개 일치 및 확정 `release_sha256 = 98985c6f0a7985c494ee8bb10a7b2b524f0f38add647309b1370f3d9072f2570`(276파일)으로 `GO (Wave 44 Stage 2-D)`를 받았다.
+
+### 2. Stage 2-E 확정 핀(`98985c6f…`) 라이브 사전 게이트 및 `v2` 블라인드 표본 (`GO`)
+
+- **Stage 2-E (`s2e_pregate_live/`, `SHA256SUMS` `3,416`파일 불일치 `0`)**: 단일 모델 `nvidia/Gemma-4-26B-A4B-NVFP4`(`http://10.20.0.101:8000`), `--parallel 12`, `LLM_HTTP_MAX_CONCURRENCY=2`, 브리지 16/16(`3333..3348`, 동일 인스턴스·`64/64` 해시·`17.5s`)에서 4회 순차 실행.
+  - **Run 1 (`v1_smoke12`, `%TEMP%` 격리 registry)**: `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, 요청·실효 `12/12`, HTTP `limit=2 / peak=2`, WAL `peak=2`, 36호출 + 단독 `probe` 1회 HTTP `200`, `operating_11` **`11/11`**(판독 8 + 외부 3), 공식 선점 DB 미접촉.
+  - **Runs 2–4 (공개 Stress 200 × 3)**: **§F4 `4/4` 통과** — 매회 `HARD 12/12`·병렬 `12/12`·HTTP `peak=2`·오류 3종 `0`·`seal/link 200/200`, TP `93/92/95`(최소 `92`·중앙 `93`), FP `2/2/3`(최대 `3`·중앙 `2`), 정밀도 중앙 `97.87%`, 문피아 `9/9`, 2-Tier 재분류 차이 `0/600`, `#90` `3/3` 보류, D-2 CLI 4회 통과.
+- **Stage 3 `v2` 블라인드 표본 (`s3_shadow500_v2/`, `a16a93bc…`, `input_order_sha256 = 24d64254…`)**: `out/` 과거 전수(`34,031`파일 + 프레임 `295,918` + 웹 캐시 `133,576` + 기준 38군 `201/201` + `judge3905` + 루트 체크포인트 `53`개) 보수적 합집합 차감(`104,502 − 36,916 − 318 − 24 = 67,244`), 시드 `2026124402`, `%TEMP%` 3파일 바이트 재현 `SequenceEqual = True`, `v1 _input()` 통과(사전 OCR `0`, `v1._has_image` `281/500`, 원글 이미지 `247/500`), Astra 최종 심사 3중 **`GO`**.
+
+### 3. 공식 Stage 3 Shadow 500 단 1회 실행 · 대시보드 `18899` 기록 · 이중 블라인드 감사
+
+| 실행 | 포트 / 대시보드 서비스 PID | run ID | 실행 구간 (2026-12-17 KST) | 수신 및 포워딩 근거 | 정리 확인 (`residual / listener`) |
+|---|---|---|---|---|---|
+| Stage 2-E `v1_smoke12` | `18899` / `91284` | `69a21a8dfc0f4d378025e139fd13bf4e` | `14:30:09–14:31:39` | `[manifest-attach]` START·END `accepted=2`, `COMPLETED 12/12` | `[] / []` (`14:34:49`) |
+| Stage 2-E Stress `r1` | `18899` / `35588` | `20261217_143526_665091` | `14:35:25–14:43:40` | stderr 9행 포워딩, `COMPLETED 200/200` | `[] / []` (`14:43:58`) |
+| Stage 2-E Stress `r2` | `18899` / `49540` | `20261217_144445_394719` | `14:44:44–14:53:01` | stderr 9행 포워딩, `COMPLETED 200/200` | `[] / []` (`14:53:19`) |
+| Stage 2-E Stress `r3` | `18899` / `91804` | `20261217_145402_522476` | `14:54:01–15:02:19` | stderr 9행 포워딩, `COMPLETED 200/200` | `[] / []` (`15:02:37`) |
+| **Stage 3 공식 Shadow 500** | **`18899` / `94236`** (래퍼 `68792`) | **`253d9df4b6f34a53a6d9a8233a265312`** | **`16:09:41–16:24:45`** | [PROCESS](../../out/m3_wave44_20261216/s3_official_shadow500/PROCESS_wave44_s3.json)·ACK `285`건 `accepted=2`, `COMPLETED 500/500` | [`[] / []`](../../out/m3_wave44_20261216/s3_official_shadow500/VERIFY_CLEANUP_s3.json) (`16:25:30`) |
+
+- **공식 원장·운영 검산 (`plan_pin = 2ddb561eef389e74…`, `SHA256SUMS` `73/73` 일치)**: `BOUND / fresh / SINGLE_EXPOSURE_EXACT / EXACT`, `actual_kpi_eligible=true`, `PROVIDER_REPORTED`, `production_enable_allowed=false`. 공식 선점 DB `out/single_exposure_claims.sqlite`(`36d94440…`, `integrity_check=ok`, `runs=1 / posts=500 / preflights=1`). `615`호출(T1 `549` + UEV `66`) + `probe` `1`회, `1,847,029`토큰(글당 `3,694`), WAL `872.718초`(`2,062.52글/시`), 병렬 `12/12`, HTTP `limit=2 / peak=2`, WAL `peak=2`, `seal/link 500/500`, 2-Tier 재검산 차이 `0/500`, 브리지 16/16 동일 인스턴스·`64/64` 해시. `operating_11`은 요청 단위 기준 **`11/11` GO**(검색 `140/140`·수집 `137/137` HTTP `200`, 오류·재시도 `0`), 검색 본문 `degraded` `19/140`건(`10`행: 보류 `8`·거절 `2`, 골드 양성 `4/138` = 최대 `+2.90%p` R 영향)으로 무저하 엄격 기준은 `10/11`.
+- **이종 프론티어 2인 블라인드 합의 (`14de3080…`)**: Astra(`126/292/12/33/37`) vs Carbon(`148/293/9/11/39`) 원시 5분류 일치 `456/500 (91.20%, κ=0.8471)`, 이진 `476/500 (95.20%, κ=0.8796)`, 공통 작품명 `123/125 (98.40%)`. 불일치 `46`행을 개봉 전 합의(A `23`·B `18`·절충 `5`)해 최종 골드 `138 / 287 / 12 / 26 / 37` 확정.
+- **개봉 성적 (최초 자동, 모호·이미지 의존 분모 유지)**:
+  - `Published` (`64`): Work **`59/64` `92.19%`** `[82.98%, 96.62%]` (R `42.75%`), Product `49/64` `76.56%` `[64.87%, 85.25%]` (R `35.51%`).
+  - `Work S` (`57`): **`55/57` `96.49%`** `[88.08%, 99.03%]` (Work FP `0`, 모호 `2`, R `39.86%` / 소설 `41.35%`); `Work S+G` `54/56` (`96.43%`), `Work S+A` `52/54` (`96.30%`).
+  - `Product D+S+A` (`49`): 엄격 **`45/49` `91.84%`** `[80.81%, 96.78%]` (R `32.61%`), 댓글 쿠키 예외 `46/49` (`93.88%`), 판매처 무관 `47/49` (`95.92%` `[86.29%, 98.87%]`).
+  - `1화 배지 E+S+A` (`15`): 엄격 **`13/15` `86.67%`** `[62.12%, 96.26%]`, 판매처 무관 `15/15` (`100.00%` `[79.61%, 100.00%]`), 시리즈 수정일 유입 `0`.
+  - **D-2 큐**: `product_default` `15글 / 13 URL`(`≤ 50`), `work_s` `7글 / 7 URL`(`≤ 15`), `per_post` / `allow_blanket_url_approval=false` 일치; 원시 이중 일치 `12/15 (80.0%)` · `4/7 (57.1%)`, 오라클 모의 추가 승인 `4/4` (실측 사람 일치율·인시 미측정).
+  - **미발행 골드 `77`건 FN 분해**: 최종 Top-5 미회수 **`40/77`** + 최종 Top-5 회수 후 누락 **`37/77`** (표면 근거 `28`, T1 미탐 `22`, 댓글·신작 가드 `8`, U1 기타 `8`, UEV 거절 `6`, U1 날짜·스토어 `4`, UEV 사전 차단 `1`; `t2_degraded` 양성 `4`).
+- **최종 게이트 판정**: ① 원장 **GO** · ② 운영 **GO (11/11 요청 기준, 무저하 10/11 경고)** · ③ 품질 **NO-GO** · ④ 기준선 승격/운영 발행 **NO-GO** · ⑤ M4 Frozen 200 개봉 **NO-GO(봉인 유지)**.
+
+## 2026-12-16 KST · Wave 42–43 검증과 Wave 44 설계 검산
+
+[심층 감사](../../out/m3_wave42_diag_20261213/DEEP_FEASIBILITY_AND_DATA_AUDIT_KO.md)에서 기노출 W34–41 각 500글의 원발행은 588건, TP는 473건(엄격 P 80.44%)이다. 비발행 3,412건 중 723건을 판독했다. 무작위 240건(각 30건)의 FN 28건을 Wave별로 확장한 누락 추정은 397.633건, 상품 양성 추정 분모는 870.633건, R 추정치는 54.33%다. 실제 운영 KPI는 `NOT_ESTIMABLE`이다.
+
+| 근거 | 확인한 결과와 범위 |
+|---|---|
+| [42A·42B Thinking 호출 대조](../../out/m3_wave43_20261216/WAVE43_FINAL_JOINT_DECISION_ASTRA63_KO.md#L25) | 42A는 1,065×4 = 4,260콜로 확정 FP 차단율 A 5.66%, C 11.95%였다. 42B Thinking은 사전 5회 포함 715+710 = 1,425콜로 T-B 차단 27/106, A 대비 +19.81%p로 목표 +25%p에 미달했다. |
+| [42B Track 2 재심 §5](../../out/m3_wave42_store_recall_20261213/WAVE42B_STORE_RECALL_REVIEW_ASTRA63_KO.md#L133) | 스토어·판형 무승인 교체 발행 21/21→0/21, 진단 예외 주입 2,104회에서 본선 차이 0건으로 42C 진입 GO다. W36 #11 출발 상품 미검증으로 UEV 대기→보류, 원 리플레이 `tp_preserved=False`와 종료 1을 보존한다. |
+| [42C-1 §9](../../out/m3_wave42c_ledger_20261214/WAVE42C1_REVIEW_ASTRA63_KO.md#L274) · [원장 검증](../../out/m3_wave42c_ledger_20261214/validation_v1_and_v4.json) | v1 단일 최초 노출 계약 154+37 = 191/191 및 v4 비간섭 GO다. 모의 병렬 36행(요청/실효 12/12), 응답 72쌍, seal/link 36쌍이다. `single_exposure_measurement.py` SHA-256은 `e50d51df26eaa52b016a2f1ce96ff52fe14e85d83e2f7c847d171401c3026c22`다. |
+| [42C-2](../../out/m3_wave42c_gemma4_20261214/WAVE42C2_GEMMA4_HIGH_LEVERAGE_REPORT_KO.md) | 1,228콜, 세 규칙 결합 시 FP 차단 42/106·정차단 방어 72/84, 가중 P 83.77%·R 53.66% 추정이다. 관측 후보 35건 중 반복 승인 12건의 엄격 정답은 6건, 원글 결속 U1과 신규 발행은 각각 0건이다. 일괄 이식·자동 발행 NO-GO다. |
+| [43 경로 B 종료](../../out/m3_wave43_20261216/WAVE43_FINAL_JOINT_DECISION_ASTRA63_KO.md#L12) | T1 무작위 FN Top-5는 시간 분리 2/7→2/7·독립 작품 1/4→1/4(각 +0%p), T2 응답 1,206쌍 중 적격 독립 실패 URL과 신규 복구 각 0개(원인 미확정 1,143쌍), T3 양방향 승인 시 FP 차단 12/20·보호 11/20으로 전부 NO-GO다. T3 전송 174−41 = 133콜을 더한 Gemma-4 누계는 실패 포함 7,046콜이다. |
+
+[Wave 44 A+C+D 설계 §1–5](../../out/m3_wave44_20261216/WAVE44_ACD_BLUEPRINT_ASTRA63_KO.md)에서 결속 보류 8건과 재승인 대기 2건을 격리한 578건으로 모의했다. 작품 S는 개발 331/358·시간 분리 110/118로 합계 441/476(92.65%), 상품 D∧S∧A는 126/130·72/76으로 합계 198/206(96.12%)이다. 상품 시간 분리 Wilson 95% 하한은 87.23%, 자동 R 추정은 22.74%다. D-2 기본 큐 372행은 172 URL·170묶음이다. 20.47인시는 가정에 따른 추산이며 실제 인시와 실서비스 품질·처리량, C-1 실조회·신규 검증 TP는 미측정이다.
+
+SHA-256 앞 16자는 심층 원장 `ccb3aa1af9a43d7f`, 결속 `9603373ac9560122`, T1/T2/T3 `313dd17832cf38d7`·`8041f9075c9a643a`·`2ed7d47a1f8bca1f`다. 입력 순으로 `W{w}-{j}`와 LF를 UTF-8로 연결한 Tier 1 키 지문은 당시 상품 기본/간소 `7fbc31048e6d6148`·`f1b6d02ad4af0de6`, v3 소급 기본/간소 `61299179e93deb6b`·`068b87a5b8fceac2`, 작품 S `fdc7e6c432215c0b`다. v3 소급 결과는 당시 실행과 구분한다.
+
+### Stage 1-B 오프라인 확인
+
+[선별 계획](../../out/m3_wave44_20261216/c1_pilot/c1_dryrun_plan.json)에서 비발행 3,412건 중 T2 영수증이 없는 3,037건을 대상으로 195건(193+2)을 재현했다. 정차단 선택 0/42, 정제 질의 13건·기권 182건, 구조적 누수 0건이다. 요청/실효 병렬도는 12/12로 계획했다. 시간 분리 무작위 FN 7건과 그중 독립 작품 4건에서 질의 대상은 모두 0건이다. 이 설계에서 두 층의 Top-5 개선 상한은 각 0%p이고 신규 TP도 최대 13/4,000으로 필요량 16건에 미달한다. **이 표본에서 확대는 NO-GO, 라이브 판정은 미측정**이다.
+
+[대시보드 단독 연결 기록](../../out/m3_wave44_20261216/c1_pilot/PROCESS_dashboard_smoke.json)에서 `127.0.0.1:18899` PID 65788의 `/api/health`와 실행 `c1_20261216T064804245799Z`의 `POST /api/ingest 200 accepted=1` 및 `GET /api/status 200` 모의 진행률 0/13→13/13을 확인했다. Windows에서 관리 프로세스를 지정 종료해 자식 종료값은 1, 검사 명령은 0이었다. PID 종료와 포트 해제를 확인했다. 드라이런과 대시보드 검사는 별도로 수행했으며 실 LLM·외부 HTTP·Docker 기동은 각각 0회다. [검산 및 중단선](../../out/m3_wave44_20261216/c1_pilot/WAVE44_DOCS_AND_C1_PREP_REPORT_KO.md)
+
+## 2026-12-13 search-core 브리지와 브라우저 통합
+
+파서 `016def7f6`에서 원격 `main`의 `05e72dd`까지 기존 커밋 4개를 반영한 뒤 독립 search-core `db215e1`의 브리지 개선을 연결했다. [공용 키트 설정과 동작](BROWSER_SEARCH_SOLVER_KO.md)
+
+- **검색 회귀**는 Python 3.10.18과 3.12.6에서 각각 387개와 하위 검사 82개를 통과했다. 두 버전의 결과는 합산하지 않는다. 3.10에서 재현한 `datetime.UTC` 가져오기 오류는 `timezone.utc`로 수정했다. `python -I -m pytest tests/solverkit`으로 공용 키트만 수집해도 114개가 통과했다. 3.10에서 Starlette 테스트 클라이언트의 AnyIO 사용 중단 예고 1건이 남는다.
+- **API와 저장**은 FastAPI TestClient와 ASGI 전송으로 확인했다. 첫 응답에서 Google이 차단되고 네이버가 성공한 경우 다음 요청은 네이버만 전송했다. 브라우저 캐시 적중 후 차단 횟수는 1회였다. 패키지 내 MCPClient로 `/mcp/search`와 `/mcp/fetch`를 연속 호출했다. 12개 스레드가 동시에 기록한 12건은 재시작 후에도 유지됐다. 손상된 SQLite는 원본을 보존하고 메모리로 전환했으며 Windows에서 실패한 연결도 닫혔다.
+- **확장 회귀**는 Python 3.12.6, `PYTHONHASHSEED=42`에서 2,749개 통과, 1개 실패였다. 위 검색 검사를 포함한 결과다. 작업 전 브리지와 브라우저 소스 및 같은 비검색 테스트를 임시 경로에 복원한 비교 실행에서도 2,547개 통과, 1개 실패였다. 두 실행의 실패는 `tests/test_recovery_native_base_capture.py::test_actual_base_ocr_hold_review_and_same_call_capture`에서 `expert_main.py:14471`의 `_publication_config_hash`를 찾지 못한 경우다. 최초 확장 실행의 Wave 39 상점 반응 판정 실패 1건은 재현되지 않았다. 해당 함수의 6개 사례는 해시 시드 0·1·42에서 작업 전후 모두 통과했다. 최초 실패의 원인은 확인하지 못했다.
+- **Compose와 Docker**는 기본 4개 서비스와 16개 WARP 샤드의 80개 서비스를 스위치 양쪽 값으로 렌더링했다. 브리지·브라우저 34개가 서로 다른 호스트 디렉터리를 사용했다. 기존 이미지를 `--network none`으로 실행해 이전 마운트에서의 비활성 기동, 새 마운트에서의 검색·본문 수집·준비 상태·SQLite 복원을 확인했다. Chromium 146.0.7680.177은 로컬 Google·네이버 HTML에서 결과 링크를 읽고 HTTP 429를 구분했다. SearXNG 네이버 파서 3건은 WARP와 동일한 `PYTHONPYCACHEPREFIX=/tmp/searxng-pycache`에서 통과했다. 최초 격리 실행에서는 이미지의 기존 바이트코드가 로드돼 1건이 실패했다.
+- **빌드와 정적 검사**는 임시 경로에서 `uv build --offline --wheel`로 진행했다. 키트 모듈 18개와 고지문, 라이선스 2개가 들어갔고 3.10·3.12에서 wheel의 두 서비스를 가져왔다. Python 파일 43개를 구문 검사했다. 수정 대상 12개 파일의 Ruff 0.17.3 기본 검사에서 비교 기준 449건 중 443건이 남았고 새로 늘어난 지적은 없었다. `--select F,E9`는 통과했다.
+- **검증 범위**는 모의 HTTP, 로컬 HTML과 임시 파일까지다. 호스트에 새 포트를 열거나 배치·대시보드를 실행하지 않았다. 외부 모델과 실제 검색 제공자는 호출하지 않았고 운영 컨테이너를 교체하지 않았다.
+
+검색 회귀 명령은 저장소 루트에서 `src`와 루트를 Python 경로에 둔 상태로 실행한다.
+
+```powershell
+python -B -m pytest -q -p no:cacheprovider --tb=short `
+  tests/test_search_core.py tests/test_mcp_bridge_readiness.py tests/test_mcp_bridge_direct_search.py `
+  tests/test_mcp_bridge_optional_engines.py tests/test_search_core_diagnostics.py tests/test_headless_search_fallback.py `
+  tests/test_openserp_adapter.py tests/test_search_budget_contract.py tests/test_wave32_bridge_budget_t2_clue.py `
+  tests/test_search_client_health.py tests/test_search_degraded_zero_suppression.py tests/test_search_health_gate.py `
+  tests/test_search_tracking_query.py tests/test_bridge_solver_graft.py tests/test_solver_gate.py `
+  tests/solverkit tests/test_browser_search_solver_bridge.py
+```
+
+## 2026-12-13 Wave 41B 실행과 Wave 41C 독립 감사
+
+[독립 감사](../../out/m3_wave41_20261212/WAVE41C_INDEPENDENT_AUDIT_KO.md) · [행별 근거와 추출 순서](../../out/m3_wave41_20261212/WAVE41C_ROWS_KO.md) · [실행 기록](../../out/m3_wave41_20261212/WAVE41B_LIVE_REPORT_KO.md) · [해시 목록](../../out/m3_wave41_20261212/brief_wave41c_audit.md) · [표본 명세](../../out/m3_wave41_20261212/shadow500_wave41_manifest.json) · [Stress 3회 요약](../../out/m3_wave41_20261212/stress200_wave41_3run_summary.json)
+
+- Python 3.12.6 `-B`로 `report_wave41b.py --verify-brief`와 두 파일의 존재를 확인한 뒤 `prepare_shadow500_wave41.py`를 실행했다. 모두 종료 0이다. 파일 6,039개·프롬프트 4개·사전/사후 고정값 14개와 272개 파일의 실행 릴리스가 일치했다.
+- 제외군 37개는 상위 모집단·L1 작품·계보 출처와 이전 표본 34개다. 이전 입력 해시와 Wave 40·41의 시드별 순서, Wave 41 표본·명세의 바이트가 일치했다. 교집합은 그룹 111개, 이전 입력 68개, 전체 2개, 상위 1,000건 무교집합에서 추론한 하위 15개까지 196개 모두 0이었다. 고유 ID·지문 각 500개, 보조 지문 충돌 0건, 입력 채널·이미지 개수 각각 500/500 일치다.
+- Stress 진입 4/4, 매회 HARD 12/12, TP 96, FP 3·3·2, FN 54, 동일 서명 194/200이다. 문피아 Stress #3·135·187은 9회 모두 동일 연재 1화가 게시보다 앞서고 L2 상품일이 더 늦었다. Shadow에서는 발행 74건 중 29건에 첫 회차 근거가 있다. 이 중 시리즈 5건은 1번 회차 수정일 대용값이다. 45건의 첫 회차 날짜는 미확인이다.
+- [Shadow EVAL](../../out/m3_wave41_20261212/m3_wave41_shadow500_014858_EVAL.json) 운영 11/11, [METRICS](../../out/m3_wave41_20261212/m3_wave41_shadow500_014858_METRICS.json) 보조 9/9, 500건 순서·완료·기록과 promotion gate·SHADOW를 확인했다. 네 실행의 dispatch와 terminal은 각각 340·343·346·626쌍, seal·link·WAL은 각각 200·200·200·500건이다. 1부터 시작하는 입력 순번으로 결정과 결과가 일치했다. 검색·HTTP 오류, 무효 UEV, 재시도, 사용량 미확인은 모두 0건이다.
+- 네 실행 모두 16개 샤드, 병렬도 12/12, HTTP 한도와 최고 동시성 2/2다. 127.0.0.1:18899로 포워딩한 stderr 행과 PROCESS·VERIFY_CLEANUP의 시간 순서, 종료 0과 잔여 PID·리스너 없음을 확인했다. 아래 PID는 실제 / 래퍼 순이며 이번 감사에서는 서버를 시작하지 않았다.
+
+| 실행 | 실행기 PID | 대시보드 PID | expert PID | 포워딩 근거 |
+|---|---|---|---|---|
+| r1 | 3184 / 34652 | 54548 / 109508 | 106404 / 107564 | [stderr 9행](../../out/m3_wave41_20261212/m41_wave41_stress200_r1_012728_stderr.log) |
+| r2 | 81628 / 28272 | 97036 / 108984 | 86348 / 51572 | [stderr 9행](../../out/m3_wave41_20261212/m41_wave41_stress200_r2_013442_stderr.log) |
+| r3 | 50948 / 94200 | 104220 / 48692 | 15500 / 46056 | [stderr 9행](../../out/m3_wave41_20261212/m41_wave41_stress200_r3_014140_stderr.log) |
+| Shadow | 59968 / 40184 | 109048 / 74852 | 7644 / 51520 | [stderr 10행](../../out/m3_wave41_20261212/m3_wave41_shadow500_014858_stderr.log) |
+
+발행 74, 보류 393, 거절 33건이다. 발행은 TP 61, FP 7, 경계 5, 근거 부족 1건이다. 엄격 정밀도 61/74 = 82.43% (95% Wilson 72.23~89.44%), 경계 포함 66/74 = 89.19% (80.09~94.42%), 주대상 제목 65/74 = 87.84% (78.47~93.47%)다. FP 7건 모두 UEV가 승인했다. #252는 지정 스토어가 있었지만 동명 시리즈 상품이 발행됐다.
+
+비발행 426건에서 U1 16, 선행 U2 거절 0, UEV 사전 3·최종 11과 추가 가드 0을 중복 제거한 30건은 모두 보류였다. 올바른 차단 18, 과차단 7, 유보 5건이다. 대체 후보를 놓친 #325를 포함해 행 기준 누락·경계·정상은 8·7·15건이다. 시드 20261241 무작위 30건은 4·7·19건이다. 두 집합의 중복은 0건, 합집합은 60건으로 12·14·34건이다. 발행 포함 134건과 댓글 400개를 판독했다. 관측 누락에 따른 엄격 재현율 상한은 61/73 = 83.56%다. 무작위 누락 4/30 (95% Wilson 5.31~29.68%)만 426건으로 확장한 재현율 추정치는 51.78%다.
+
+Stress 별칭 구제 #90은 3/3 같은 주소로 승인됐다. 삽화 구제는 네 실행 모두 발동하지 않았다. [원장](../../out/m3_wave41_20261212/m3_wave41_shadow500_014858_LEDGER_READBACK.json)은 `NO-GO`, [실제 KPI](../../out/m3_wave41_20261212/wave41b_measurement_diagnostic.json)는 `MEASUREMENT_NOT_BOUND_FRESH`로 `NOT_ESTIMABLE`이다. 기준선 승격과 M4 개봉을 보류한다.
+
+## 2026-12-13 Wave 41A 재심사 §6 검증 v14
+
+[구현 보고서 §10](../../out/m3_wave41_20261212/WAVE41A_IMPL_REPORT_KO.md#10-wave-41a-영문-회차와-한국어-붙여-쓰기-검증-v14) · [테스트 25파일](../../out/m3_wave41_20261212/wave41a_pytest.json) · [전수 비교](../../out/m3_wave41_20261212/wave41a_replay.json) · [브리지별 HTTP·PID 기록](../../out/m3_wave41_20261212/BRIDGE_RESTART_wave41a_v14.json)
+
+- pytest 6,406건·하위 46건 통과, 141.13초, 종료 0. 두 모의 전송 × 세 모드에서 v13 직접 발행 36건 모두 v14 보류로 바뀌었다. 새 반례의 1편 대조 36건은 원주소로 발행됐고, 3편을 추가한 2편 반례 12건도 보류됐다.
+- 별도 HTML 판독 4,662건에서 순번 2의 1화 날짜 발급은 0/2,331건이다. 순번 1은 2,315/2,331건에서 날짜가 발급됐다. 나머지 16건은 v13과 v14 모두 표시명의 `전체보기`가 전체 회차 표시로 분류됐다.
+- v13 대비 1,845행 판정 변화와 추가 TP 손실은 0건이다. FP 48건·정차단 30건의 신규 누수와 프롬프트 식별자 누수도 0건이다. 기존 문피아 보류 10건은 모의 재파싱에서만 검증에 도달했다.
+- 브리지 16개에서 127.0.0.1 포트 3333–3348의 로컬 HTTP 200, v14, 17.5초 예산, 3초 한도 내 격리 파싱 중단과 복구를 확인했다. WARP 16개와 보호 해시는 그대로다.
+
+## 2026-12-13 Wave 41A 재심사 §5.1 검증 v13
+
+[구현 보고서 §9](../../out/m3_wave41_20261212/WAVE41A_IMPL_REPORT_KO.md#9-wave-41a-순번-판독-수선과-v13-검증) · [테스트 25파일](../../out/m3_wave41_20261212/wave41a_pytest.json) · [전수 비교](../../out/m3_wave41_20261212/wave41a_replay.json) · [브리지별 HTTP·PID 기록](../../out/m3_wave41_20261212/BRIDGE_RESTART_wave41a_v13.json)
+
+- 표시명·접근성 조사 결합 및 `EP .2` 분할의 5개 반례 × Crawl4AI·HTTPX × 세 모드에서 직접 발행 30건이 모두 `meta_post_predates_product` 보류로 바뀌었다. 근접 대조 150건과 v4–v12 만료 검사를 포함해 6,156건·하위 46건이 140.14초에 통과했다.
+- v12와 1,845행의 상태·사유·주소·호출이 동일하다. 구조 가드로 추가 손실된 TP, FP 48건·정차단 30건의 신규 누수, 프롬프트 식별자 누수는 모두 0건이다. 문피아 기존 보류 10건은 모의 재파싱에서만 `UEV_pending`이다.
+- 127.0.0.1 포트 3333–3348에서 브리지 16개 모두 재기동 후 격리 검사 전후 HTTP 200이었다. 브리지별 v13·17.5초 설정과 3초 한도 내 타임아웃 후 복구를 확인했다. WARP 16개와 보호 파일·DB 해시는 그대로다. 외부 웹·신규 LLM 호출은 0회다.
+
+## 2026-12-12 Wave 41A 독립 심사 반례 수선 검증 v12
+
+[구현 보고서 §8](../../out/m3_wave41_20261212/WAVE41A_IMPL_REPORT_KO.md#8-wave-41a-심사-후-v12-수선과-검산) · [테스트 25파일](../../out/m3_wave41_20261212/wave41a_pytest.json) · [전수 비교](../../out/m3_wave41_20261212/wave41a_replay.json) · [기동·HTTP·PID 기록](../../out/m3_wave41_20261212/BRIDGE_RESTART_wave41a_v12.json)
+
+- pytest 5,930건·하위 46건 통과, 134.41초, 종료 0. 카카오 head 8종 × 양 전송 × 3모드의 충돌 48건에서 직접 발행 0건이다. 원행 #292·#350·#447의 72조합 중 활성 모드의 정상 승인 6건만 원주소로 발행했다.
+- 1,845행의 상태·사유·주소·호출 순서가 v11과 일치했다. 구조 가드 TP 추가 손실 0, FP 48건·정차단 30건 신규 해제 0, 식별자 누수 0이다. v10 날짜 만료 10행은 v12 모의 재파싱만 복구했다.
+- 3333–3348 포트 오름차순 Docker PID는 69797, 69898, 69998, 70099, 70202, 70303, 70407, 70510, 70611, 70713, 70841, 70945, 71081, 71199, 71299, 71402다. 브리지 16개만 재기동했다. HTTP 200, v12 import, 예산 17.5초, 3초 격리·복구와 WARP 불변을 확인했다. 신규 LLM·외부 웹 HTTP 0회다.
+
+## 2026-12-12 Wave 41A 오프라인 검증과 제한 공개 조회
+
+[구현 보고서와 전체 SHA-256](../../out/m3_wave41_20261212/WAVE41A_IMPL_REPORT_KO.md) · [브리지별 PID와 HTTP 응답](../../out/m3_wave41_20261212/BRIDGE_RESTART_wave41a_v11.json) · [검증 파일 목록](../../out/m3_wave41_20261212/wave41a_pytest.json)
+
+- pytest 25파일 5,115건·하위 46건 통과. 신규 LLM 0회, 공개 페이지 12회. 카카오 짝 비교 4주소에서 상세 제목 1→4, 동일 상품 1화 날짜 0→1. 최종 v11은 브리지 16/16에서 HTTP 200과 격리 파싱을 통과했다. 포트 3333–3348 순서대로 Docker PID는 66390, 66491, 66593, 66710, 67205, 67304, 67403, 67506, 67610, 67712, 67814, 67918, 68051, 68188, 68285, 68387이다.
+- 1,845행 중 이전 TP의 발행·UEV 대기 수는 W26–39가 813→813, 40C가 51→50, Stress 3회가 85/86/84→82/83/81이다. 추가 보류 10행은 문피아 날짜 만료다. 같은 날짜를 모의 페이지로 읽으면 모두 복구됐다. 실제 모델·문피아 재측정은 하지 않았다.
+- 원본 500행 재판독은 `MEASUREMENT_NOT_BOUND_FRESH`로 `NOT_ESTIMABLE`이다. 37개 제외군의 새 라이브 시험과 사전 결속 전까지 승격·M4 개봉 NO-GO를 유지한다.
+
+## 2026-12-12 Wave 40R v10 라이브 완료와 40C 오프라인 독립 감사
+
+[40R 라이브 결과](../../out/m3_wave40_20261212/WAVE40R_LIVE_REPORT_KO.md) · [40C 독립 감사](../../out/m3_wave40_20261212/WAVE40_SHADOW500_AUDIT_KO.md) · [행별 근거와 추출 순서](../../out/m3_wave40_20261212/shadow500_wave40_audit_rows.json)
+
+[감사 지시서](../../out/m3_wave40_20261212/brief_wave40c_audit.md)의 6,033개 파일과 프롬프트 4개, [사전](../../out/m3_wave40_20261212/PRE_VERIFY_wave40r.json)·[사후](../../out/m3_wave40_20261212/POST_VERIFY_wave40r.json) 고정값 15개와 272파일 릴리스 해시가 일치했다. 실행 사본은 당시 기록으로 대조했다. [기동 기록](../../out/m3_wave40_20261212/BRIDGE_RESTART_wave40r_v10.json)의 재심사 문서 해시는 §6 추가 전 26,099바이트와 일치한다. 3333–3348의 기존 브리지 16개에서 전후 PID와 v10, 상태 응답 200을 확인했다.
+
+[표본 명세](../../out/m3_wave40_20261212/shadow500_wave40_manifest.json)와 표본 파일의 존재·해시를 먼저 확인했다. Python 3.12 `-B`로 지시서 검산과 추출 순서 재현을 마쳤다. 이전 33개 표본 해시와 Wave 39 순서가 맞고 36개 제외군의 교집합 검사는 108 + 66 + 2 + 15 = 191개 모두 0이다. 하위 집합 15개는 상위 1,000건의 세 교집합이 모두 비어 있어 도출했다. 시드 20261240에서 적격 83,419건 중 500건의 순서와 두 파일 바이트가 맞았다. 고유 ID와 지문 각각 500, 보조 지문 충돌 0, 입력 채널·이미지 수 일치 500/500이다.
+
+[Stress 3회](../../out/m3_wave40_20261212/stress200_wave40r_3run_summary.json)는 HARD 매회 12/12, TP·FP·정밀도 중앙값 96·1·98.97%, 완전 일치 194/200, 진입 조건 4/4다. 아래는 40R 기록을 한국 시각으로 대조한 결과다. 각 회차의 요청·실효 병렬도 12/12, HTTP 한도·최대 동시성 2, 종료 코드 0, 잔여 PID·18899 리스너 0을 확인했다.
+
+| 실행 기록 | 시작–종료 | 종료 확인 | 실제 PID 순서 (러너 / 대시보드 / expert_main) | 18899 포워딩 stderr 행 | dispatch = terminal | seal = link = WAL |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| [Stress r1](../../out/m3_wave40_20261212/PROCESS_m40_wave40r_stress200_r1_183743.json) | 18:37:52–18:43:37 | [18:43:51](../../out/m3_wave40_20261212/VERIFY_CLEANUP_m40_wave40r_stress200_r1_183743.json) | 67656 / 93552 / 86876 | [9](../../out/m3_wave40_20261212/m40_wave40r_stress200_r1_183743_stderr.log) | [338](../../out/m3_wave40_20261212/m40_wave40r_stress200_r1_183743_LEDGER_READBACK.json) | 200 |
+| [Stress r2](../../out/m3_wave40_20261212/PROCESS_m40_wave40r_stress200_r2_184420.json) | 18:44:30–18:50:24 | [18:50:37](../../out/m3_wave40_20261212/VERIFY_CLEANUP_m40_wave40r_stress200_r2_184420.json) | 61988 / 106552 / 62692 | [9](../../out/m3_wave40_20261212/m40_wave40r_stress200_r2_184420_stderr.log) | [344](../../out/m3_wave40_20261212/m40_wave40r_stress200_r2_184420_LEDGER_READBACK.json) | 200 |
+| [Stress r3](../../out/m3_wave40_20261212/PROCESS_m40_wave40r_stress200_r3_185106.json) | 18:51:15–18:57:07 | [18:57:21](../../out/m3_wave40_20261212/VERIFY_CLEANUP_m40_wave40r_stress200_r3_185106.json) | 61772 / 28292 / 73048 | [9](../../out/m3_wave40_20261212/m40_wave40r_stress200_r3_185106_stderr.log) | [341](../../out/m3_wave40_20261212/m40_wave40r_stress200_r3_185106_LEDGER_READBACK.json) | 200 |
+| [Shadow](../../out/m3_wave40_20261212/PROCESS_m3_wave40r_shadow500_185750.json) | 18:58:01–19:08:06 | [19:08:22](../../out/m3_wave40_20261212/VERIFY_CLEANUP_m3_wave40r_shadow500_185750.json) | 30104 / 68328 / 76700 | [10](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_stderr.log) | [627](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_LEDGER_READBACK.json) | 500 |
+
+[Shadow 명세](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_out_manifest.json)·[EVAL](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_EVAL.json)·[METRICS](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_METRICS.json)와 원장의 입력 순번을 `rows[input_index - 1]`로 대응시켰다. 완료·기록·게이트 적용·SHADOW 결정·WAL 최종 결과 500/500, 운영 11/11과 추가 9/9 통과다. 발행 71·보류 396·거절 33건이다. 검색 오류·무효 UEV·HTTP 오류·재시도·사용량 미확인은 각각 0건이다. 네 원장은 모두 `NO-GO / NOT_ESTIMABLE / MEASUREMENT_NOT_BOUND_FRESH`다.
+
+- 발행 TP 53·FP 5·경계 12·근거 부족 1건이다. 엄격 53/71(74.65%, 95% Wilson 63.45–83.32%), 경계 포함 65/71(91.55%, 82.76–96.07%), 주대상 제목 63/71(88.73%, 79.31–94.18%)이다.
+- [페이지 관측](../../out/m3_wave40_20261212/m3_wave40r_shadow500_185750_PAGE_OBSERVATIONS.json)에서 카카오·시리즈·문피아의 v10 표식은 47/47, 검증된 1화는 각각 6/14, 12/15, 14/18이다. 최종 조회 10/21과 발행 1화 선행 22/71의 분모는 다르다. 신규 네 표식은 각 0건으로 효과가 미측정이다. UEV 트리거 81건 중 선행 U2 1건과 사전 차단 2건을 제외한 78건에 요청해 64건을 확인하고 14건을 차단했다.
+- 명시 차단은 U1 18(시간 1 포함), 선행 U2 2, UEV 사전 2·최종 14, 저자 2, 스토어 0으로 고유 38건이다. 올바른 차단 13·과차단 11·유보 14건이다. 비발행 429건에서 시드 20261240으로 뽑은 30건은 누락 3·경계 7·정상 20건이다. 중복 22·367번을 한 번씩 세면 66건에서 누락 13·경계 21·정상 32건이다.
+- 역할 49건과 상세·존재 확인 실패 4건을 추가한 목적 표본 91건과 무작위 표본은 6건이 겹친다. 비발행 115건 중 누락 18·경계 28·정상 69건, 발행 포함 총 186건을 판독했다. 재현율 상한은 기본 53/66(80.30%), 확장 53/71(74.65%)이다. 무작위 3/30만 사용한 대입 추정은 55.27%(근사 32.53–78.12%)다. 품질 기준 미달과 원장 사전 측정 부재로 승격·M4 모두 NO-GO다.
+
+## 2026-12-12 Wave 40R 파서 v10 경계 검증
+
+- 두 모의 전송과 세 모드에서 공개일 충돌·미해석 144건이 모두 보류됐고 같은 날짜 반복 24건은 정상 발행됐다. 24파일 4,791건과 하위 검사 46건이 통과했다. [Wave 40R v10 수선 및 검증](../../out/m3_wave40_20261212/WAVE40R_LIVEDATE_ROOTCAUSE_AND_FIX_KO.md#파서-v10-날짜-충돌-수선)
+- [리플레이](../../out/m3_wave40_20261212/wave40r_replay.json) 1,341행의 판정은 v9과 동일하다. Stress 추가 TP 손실과 식별자 누수는 0건이다.
+- [브리지 기록](../../out/m3_wave40_20261212/BRIDGE_RESTART_wave40r_v10.json)에 포트 3333~3348의 PID·HTTP 200·v10 모듈·검색 예산 17.5초·회차 목록 3초 및 256 KiB·격리 파싱과 시간 초과 후 복구 결과를 남겼다. WARP 16개는 그대로다.
+
+## 2026-12-12 Wave 40R 파서 v9 경계 검증
+
+- 실페이지 구조를 익명화한 모의 전송으로 접근성·화면 날짜, 회차명, 주문 가능 여부와 개시일 충돌을 재현했다. v8에서 직접 발행한 38건 모두 v9에서 보류했다. 신규 외부 웹과 모델 호출은 0회다.
+- 최종 24파일 4,397건과 하위 검사 46건이 통과했다. [리플레이](../../out/m3_wave40_20261212/wave40r_replay.json) 1,341행의 판정은 v8과 같고 W39 Stress 3회 모두 추가 TP 손실이 없다.
+- [브리지 재시작 기록](../../out/m3_wave40_20261212/BRIDGE_RESTART_wave40r_v9.json)에 포트 3333~3348의 PID·HTTP 200·v9 모듈·17.5초 예산과 회차 목록 3초·256 KiB·격리 파싱 검증을 남겼다. WARP 터널 16개는 그대로다. [Wave 40R 수선 및 검증](../../out/m3_wave40_20261212/WAVE40R_LIVEDATE_ROOTCAUSE_AND_FIX_KO.md#파서-v9-독립-심사-반례-수선)
+
+## 2026-12-12 Wave 40R 공식 1화 날짜 파서 v8
+
+- 문피아의 조회·좋아요·글자수 묶음, 카카오 CSS와 비어 있는 썸네일 요소, 시리즈의 상세 상품과 회차 상품 식별자를 구분했다. v7 날짜 영수증은 재검증한다. 시리즈 회차 조회는 상세 전용이고 검색 예산 17.5초와 목록 3초·256 KiB·격리 파싱·리다이렉트 금지를 유지했다.
+- Python 3.12.6에서 24파일 4,276건과 하위 검사 46건이 통과했다. [오프라인 리플레이](../../out/m3_wave40_20261212/wave40r_replay.json) 1,341행은 v7과 판정이 같고 W39 Stress 3회 모두 추가 TP 손실이 없다.
+- [브리지 기동 기록](../../out/m3_wave40_20261212/BRIDGE_RESTART_wave40r_final.json)에 포트 3333~3348과 PID·검사 결과를 남겼다. [실측 기록](../../out/m3_wave40_20261212/wave40r_live_evidence.json)에서 3333을 통한 공개 URL 9개 중 6개가 적중했다. 부제 보완 후 시리즈 2건의 라이브 결과와 카카오 괄호형 1건은 미확인이다. 문피아 날짜 보류 6/6 해소는 판정 함수 검증이며 전체 발행·정밀도는 재측정하지 않았다. [Wave 40R 진단과 검증](../../out/m3_wave40_20261212/WAVE40R_LIVEDATE_ROOTCAUSE_AND_FIX_KO.md)
+
+## 2026-12-12 Wave 39C 미노출 35-way Shadow 500 독립 감사
+
+**기준선 승격 NO-GO, M4 단회 개봉 NO-GO.** 39A는 선택지 2(`id_order` 제외), 파서 v3와 0일 시간 인과, L1 직접 밈 UEV·스토어 흥행·완독 배경·두 작품 연재 상태 가드를 반영했다. 39A-Review 최종 39B GO의 선행 검증은 3,128 passed와 하위 테스트 23개였다. 39B 직전 MCP 브리지 16개의 재시작 전후 PID·기동 시각과 실제 모듈 해시 `2d85b7b2c6379bb5cf3fa068f8845ece43b8dcc1580ed93c59df03d4239a7fc3`, WARP 16개의 전후 동일성을 확인했다.
+
+- 39C는 지정 파일 6,009/6,009, UTF-8 프롬프트 4/4, 읽기 전용 SQLite integrity_check 4/4, 입력·출력의 순서와 고유 ID 500/500, 매니페스트의 교집합 186개 모두 0을 검산했다. L1 v9·L2 v3·U6 SQL·`uev-v2.1-wave35`·`hybrid_routed` 구성과 릴리스 핀이 일치했다.
+- Stress 세 번의 TP/FP는 91/2·92/1·94/2, HARD는 매회 12/12였다. 중앙값(범위)은 TP 92(91–94), FP 2(1–2), 정밀도 97.92%(97.85–98.92%)이며 상태·제목·URL의 완전 일치는 191/200(95.5%)였다.
+- Shadow 운영 게이트는 11/11, 발행 73·보류 398·거절 29, 633.938초였다. 634요청·621성공·13 HTTP 실패·13재시도를 프레임과 대조했다. 실패 13건은 모델·사용량 미확인이다. 네 readback을 프레임에서 다시 생성해 저장본 전체와 대조했고 1,100행의 seal·link·WAL이 결속됐다.
+
+| 실행 | 러너 / 대시보드 / expert_main PID | 18899 포워딩 stderr 행 | dispatch = terminal | seal = link = WAL | 잔여 PID / 리스너 |
+|---|---|---:|---:|---:|---|
+| [Stress r1](../../out/m3_wave39_20261211/PROCESS_m39_wave39_stress200_r1_004104.json) | 61064 / 42356 / 15984 | [9](../../out/m3_wave39_20261211/m39_wave39_stress200_r1_004104_stderr.log) | [333](../../out/m3_wave39_20261211/m39_wave39_stress200_r1_004104_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave39_20261211/VERIFY_CLEANUP_m39_wave39_stress200_r1_004104.json) |
+| [Stress r2](../../out/m3_wave39_20261211/PROCESS_m39_wave39_stress200_r2_004801.json) | 51984 / 54852 / 74144 | [9](../../out/m3_wave39_20261211/m39_wave39_stress200_r2_004801_stderr.log) | [335](../../out/m3_wave39_20261211/m39_wave39_stress200_r2_004801_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave39_20261211/VERIFY_CLEANUP_m39_wave39_stress200_r2_004801.json) |
+| [Stress r3](../../out/m3_wave39_20261211/PROCESS_m39_wave39_stress200_r3_005448.json) | 84860 / 7084 / 63048 | [9](../../out/m3_wave39_20261211/m39_wave39_stress200_r3_005448_stderr.log) | [342](../../out/m3_wave39_20261211/m39_wave39_stress200_r3_005448_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave39_20261211/VERIFY_CLEANUP_m39_wave39_stress200_r3_005448.json) |
+| [Shadow 500](../../out/m3_wave39_20261211/PROCESS_m3_wave39_shadow500_010144.json) | 32948 / 91848 / 10844 | [10](../../out/m3_wave39_20261211/m3_wave39_shadow500_010144_stderr.log) | [634](../../out/m3_wave39_20261211/m3_wave39_shadow500_010144_LEDGER_READBACK.json) | 500 | [`[] / []`](../../out/m3_wave39_20261211/VERIFY_CLEANUP_m3_wave39_shadow500_010144.json) |
+
+네 stderr에서 외부 대시보드 감지와 `http://127.0.0.1:18899` 포워딩을 확인했다. 모든 실행은 요청·실효 병렬도 12, HTTP 피크 2, 검색 오류·무효 UEV·open 0이었다. 독립 종료 검사의 잔여 PID·리스너는 네 번 모두 빈 배열이다. 실페이지 문피아 등록일은 Stress 19/19·20/20·19/19, Shadow 13/14(92.9%)였다. 지정 Stress 세 상품의 `page_label:작품등록일`은 매회 확인됐고 검증된 1화 공개일은 0/9다. 카카오·시리즈는 모두 0.0%였다. 카카오는 날짜 없는 검증 상품과 표시 제목 미검증 응답이 섞였고, 시리즈는 전부 상품 검증 뒤 날짜가 없었다. Shadow 최종 `u1_first_published=`은 0/16이다.
+
+| 발행·비발행 지표 | 결과 | 95% Wilson 또는 환산 구간 |
+|---|---:|---:|
+| Strict | 59/73 · 80.82% | 70.34–88.22% |
+| Non-FP | (59+8)/73 · 91.78% | 83.21–96.18% |
+| 주대상 제목 | 67/73 · 91.78% | 83.21–96.18% |
+| 추정 재현율 | 59/(59+427×1/30) · 80.56% | 45.32–95.90% |
+
+발행 FP 6건은 장르 일반론·병렬 비교 4, 저자 1, 미입점 스토어 1이다. 카카오·시리즈 날짜만 미확인인 경계 6건을 인정하면 65/73(89.04%)이다. 빈 URL 0/73, 저자 필드의 `목록`·`님이` 오염 0건, UEV 비교문의 명시적인 반대 속성 승인 0/72였다. 명시 차단 29건은 정차단 12·과차단 13·경계 4, 선행 역할 60건은 57·1·2였다. 과차단에는 댓글 정답 URL, 패러디 직접 답변, 표제·저자 인용, 단일 작품 연재 일정이 포함됐다.
+
+시드 20261239로 비발행 427건에서 뽑은 30건은 양성 1·경계 0·음성 29였다. 명시 차단과 1건, 선행 역할을 더하면 8건, 별도 참고 표본과 1건이 겹쳤다. 고유 판독 193건(발행 73·비발행 120)이며 확정 누락 17건을 반영한 실제 재현율 상한은 77.63%다. 품질 기준을 충족한 후에도 M4 전에는 fresh 측정 사전 결속이 필요하다. 네 원장 모두 `MEASUREMENT_NOT_BOUND_FRESH`다. 감사 중 신규 LLM·외부 HTTP 호출 0회, Frozen 200 미개봉이다.
+
+[39A 구현](../../out/m3_wave39_20261211/WAVE39A_IMPL_REPORT_KO.md) · [39A 최종 재검](../../out/m3_wave39_20261211/WAVE39A_PRELIVE_REVIEW_ASTRA_KO.md) · [39B 실행](../../out/m3_wave39_20261211/WAVE39B_LIVE_REPORT_KO.md) · [39C 독립 감사](../../out/m3_wave39_20261211/WAVE39_SHADOW500_AUDIT_KO.md) · [행별 판독·검산 원장](../../out/m3_wave39_20261211/shadow500_wave39_audit_rows.json)
+
+## 2026-12-11 Wave 38C 미노출 34-way Shadow 500 독립 감사
+
+**승격 NO-GO, M4 Frozen 200 단회 개봉 NO-GO.** 브리프 지정 파일 5,977개의 전체 바이트, 프롬프트 4개 문자열의 UTF-8 해시, SQLite 4개의 읽기 전용 integrity_check, Shadow 500행의 ID·순서, 34개 제외 그룹의 교집합 카운터 181개가 모두 일치했다. 38A URL·저자·약한 후보·0화 상품 처리 수선은 38A-Review 최종 891행 리플레이에서 TP 735/735 보존으로 38B 진입 GO를 받았다. 38B 재시작 기록의 MCP 브리지 16개에 동일 `server.py a51aee5e…11c4c6`이 로드됐다.
+
+| 실행 | 러너 / 대시보드 / expert_main PID | 18899 포워딩 stderr 행 | dispatch = terminal | seal = link = WAL | 잔여 PID / 리스너 |
+|---|---|---:|---:|---:|---|
+| [Stress r1](../../out/m3_wave38_20261211/PROCESS_m38_wave38_stress200_r1_200633.json) | 72684 / 39300 / 47480 | [9](../../out/m3_wave38_20261211/m38_wave38_stress200_r1_200633_stderr.log) | [339](../../out/m3_wave38_20261211/m38_wave38_stress200_r1_200633_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave38_20261211/VERIFY_CLEANUP_m38_wave38_stress200_r1_200633.json) |
+| [Stress r2](../../out/m3_wave38_20261211/PROCESS_m38_wave38_stress200_r2_201327.json) | 68640 / 18092 / 38264 | [9](../../out/m3_wave38_20261211/m38_wave38_stress200_r2_201327_stderr.log) | [338](../../out/m3_wave38_20261211/m38_wave38_stress200_r2_201327_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave38_20261211/VERIFY_CLEANUP_m38_wave38_stress200_r2_201327.json) |
+| [Stress r3](../../out/m3_wave38_20261211/PROCESS_m38_wave38_stress200_r3_202001.json) | 93092 / 80248 / 32516 | [9](../../out/m3_wave38_20261211/m38_wave38_stress200_r3_202001_stderr.log) | [341](../../out/m3_wave38_20261211/m38_wave38_stress200_r3_202001_LEDGER_READBACK.json) | 200 | [`[] / []`](../../out/m3_wave38_20261211/VERIFY_CLEANUP_m38_wave38_stress200_r3_202001.json) |
+| [Shadow 500](../../out/m3_wave38_20261211/PROCESS_m3_wave38_shadow500_202704.json) | 57232 / 74848 / 41096 | [10](../../out/m3_wave38_20261211/m3_wave38_shadow500_202704_stderr.log) | [618](../../out/m3_wave38_20261211/m3_wave38_shadow500_202704_LEDGER_READBACK.json) | 500 | [`[] / []`](../../out/m3_wave38_20261211/VERIFY_CLEANUP_m3_wave38_shadow500_202704.json) |
+
+네 stderr에 외부 대시보드 감지 후 127.0.0.1:18899로 포워딩한 기록이 있다. 1,100행의 출력 promotion 결정·원본 프레임·WAL을 연결했다. 각 실행은 병렬 12/12, open 0, 검색 오류·무효 UEV 0, 종료코드 0이다. 네 readback의 `MEASUREMENT_NOT_BOUND_FRESH`로 fresh KPI는 미확정이다. 38B Stress HARD는 매회 12/12, TP/FP는 93/1·92/4·93/2, 중앙값 TP 93(92–93)·FP 2(1–4)·정밀도 97.895%(95.833–98.936%)였다. 상태·제목·URL 완전 일치는 194/200(97.00%)다. Shadow는 운영 11/11, 발행 72·보류 400·거절 28, 618회·584.562초·시간당 3,079.2건이었다.
+
+- 발행 72건 전수는 TP 56·BL 8·FP 8이다. Strict **56/72 = 77.78%**(Wilson 95% 66.91–85.83%), Non-FP **64/72 = 88.89%**(79.58–94.26%), 원글 주대상 제목 **66/72 = 91.67%**(82.99–96.12%)였다. 오발행 순번은 #11·98·366(담화), #328(다른 작품), #70(스토어), #270·293·364(등록 시점)이다. 카카오·시리즈 날짜만의 경계 5건 포함 시 61/72(84.72%)다.
+- 명시 차단 32건은 정차단 12·과차단 10·경계 10, 선행 역할 39건은 35·0·4다. 시드 20261238 비발행 무작위 30건은 양성 3·경계 3·음성 24였고 전체 차단과 4건 겹쳤다. 두 참고층 각 5건까지 고유 비발행 106건, 발행 포함 178건을 읽었다. 추정 재현율은 **56/(56 + 42.8) = 56.68%**, 비발행 양성률 Wilson 환산 95% 구간은 **33.80–79.09%**다.
+- 엄격 기준 90.0%를 충족하지 못했다. fresh run spec·pair ID·arm·실행 모드 결속도 개봉 전에 확인해야 한다. 38C는 신규 LLM·외부 HTTP 호출 0회, Frozen 200 미개봉으로 종료했다.
+
+[38A 구현](../../out/m3_wave38_20261211/WAVE38A_IMPL_REPORT_KO.md) · [38A 최종 재검](../../out/m3_wave38_20261211/WAVE38A_PRELIVE_REVIEW_ASTRA_KO.md) · [38B 실행](../../out/m3_wave38_20261211/WAVE38B_LIVE_REPORT_KO.md) · [38C 감사](../../out/m3_wave38_20261211/WAVE38_SHADOW500_AUDIT_KO.md) · [행별 원장](../../out/m3_wave38_20261211/shadow500_wave38_audit_rows.json)
+
+## 2026-12-11 Wave 37C 미노출 33-way Shadow 500 독립 감사
+
+37A 최초 리뷰에서 시간 가드와 경쟁작 처리의 반례가 나왔다. 수선 후 Astra가 `pipeline.py a7047494…cba07`를 재검해 37B 진입 GO를 냈다. 기존 TP 676/676은 결정 경계에서 보존됐고 정차단 16/16은 유지됐다. 37B는 L1 v9·L2 v3·U6 SQL·UEV v2.1·`hybrid_routed`로 Stress를 세 번 실행했다. 세 회차 모두 HARD 12/12였다. 중앙값(범위)은 TP 92(92–94), FP 2(1–3), 정밀도 97.87%(96.91–98.92%), F1 75.72%(75.41–76.11%)다. 상태·제목·URL 3회 일치는 193/200(96.50%)이다.
+
+브리프 파일 6,013/6,013 및 프롬프트 4/4의 SHA-256이 일치했다. 읽기 전용 SQLite 4/4가 무결성 검사를 통과했고 500행 ID·순서·고유성, 33그룹 교집합 카운터 176개 전부 0을 확인했다. Stress 3회와 Shadow에서 호출 340·339·342·627회가 각각 모두 종결됐고 seal·link·WAL은 200·200·200·500행에서 일치했다. 네 실행은 포트 18899로 포워딩했다. 러너/대시보드/expert_main PID는 r1 82560/62216/29448, r2 72784/14780/63420, r3 20076/20656/73228, Shadow 57368/83384/99516이다. stderr 9·9·9·10행과 독립 종료 기록에서 잔여 PID·리스너가 각각 0개임을 대조했다.
+
+33-way Shadow는 발행 74·보류 396·거절 30이었다. TP 59·BL 10·FP 5로 상품 Strict 59/74(79.73%), Non-FP 69/74(93.24%), 제목 정답 67/74(90.54%)다. 비발행 426건 중 무작위 30건은 양성 3·경계 1·음성 26이었고 추정 상품 재현율은 58.07%(95% Wilson 환산 35.09–80.01%)다. 발행 세 지표의 Wilson 95% 구간은 각각 69.21–87.31%, 85.14–97.08%, 81.74–95.34%다. 등록일 NULL인 카카오·시리즈 15건 중 8건은 게시 전 동일 상품 이력이 있었다. 날짜만 확인되지 않은 경계는 6건, 날짜와 매체가 함께 불명확한 경계는 1건이다.
+
+오발행은 동명 1화 상품(#57), 명시 카카오 링크를 시리즈로 발행(#157), 게시 17일 뒤 등록 상품(#215), 히로인 이름의 제목 오인(#391), 일반어 농담의 상품화(#414)다. 명시 차단 33건은 정차단 11·과차단 14·경계 8, 선행 역할까지 합한 82건은 54·17·11이었다. 과차단에는 동명 대안 상품, 작중 갤러리, 약칭 질문에 대한 정답 댓글, 한 작품 내부의 에피소드 비교가 있었다. 82건과 무작위 30건은 3건 겹쳤고 참고 표본 10건을 포함해 고유 193건을 직접 판독했다. 운영 11/11, 613.469초, 2,934.1건/시였다.
+
+**기준선 승격 NO-GO, M4 Frozen 200 단회 개봉 NO-GO.** Strict 90.0%에 필요한 67/74까지 8건 부족하다. M4는 미노출 품질 통과와 fresh run spec·pair ID·arm·실행 모드 사전 결속 및 별도 단회 승인이 필요하다. 네 readback은 모두 `MEASUREMENT_NOT_BOUND_FRESH`이며 이번 감사에서 Frozen 200은 미개봉, 신규 LLM·외부 HTTP는 0회다. [37A 수선 재검](../../out/m3_wave37_20261211/WAVE37A_PRELIVE_REVIEW_ASTRA_KO.md) · [37B 라이브](../../out/m3_wave37_20261211/WAVE37B_LIVE_REPORT_KO.md) · [37C 독립 감사](../../out/m3_wave37_20261211/WAVE37_SHADOW500_AUDIT_KO.md) · [판독 원장](../../out/m3_wave37_20261211/shadow500_wave37_audit_rows.json)
+
+## 2026-12-11 Wave 36C 미노출 검산과 원장 재구성
+
+36A는 L2 v3 등록일과 구조·스토어·시간 가드로 기존 정답 631/631을 보존했다. 36B의 UEV v2.2는 Stress r1 TP 90·FP 3, r2 TP 88·FP 4로 중단했고, 36R은 가드를 유지한 채 UEV를 v2.1로 복원했다. 36B 반복 손실 세 게시글은 36R 세 회차 모두 TP로 복구됐다. 36R Stress는 매회 HARD 12/12였다. 3회 중앙값(최소–최대)은 TP 95(91–95), FP 1(1–2), 정밀도 98.91%(97.94–98.96%), F1 76.92%(75.21–77.24%)이고 상태·제목·URL이 모두 일치한 행은 194/200(97.00%)이다. [36R 회차 증거](../../out/m3_wave36_20261210/WAVE36R_LIVE_REPORT_KO.md)
+
+36C에서 파일 SHA-256 5,966/5,966, 프롬프트 4/4, SQLite 읽기 전용 무결성 4/4, Shadow ID·순서 500/500, 중복 0, 32개 제외 그룹의 교집합 카운터 171개가 모두 0임을 확인했다. 네 실행은 포트 18899로 포워딩했다. PID 순서는 runner/dashboard/expert_main이며 r1 94108/48160/100596, r2 86904/49280/64780, r3 85412/39248/6284, Shadow 84116/83676/89136이다. stderr 9·9·9·10행과 독립 종료 기록의 잔여 PID·리스너 각 0개를 확인했다. 원본 프레임 재구성은 4회 모두 저장 readback과 같았다. dispatch=terminal은 338·346·334·605이며 open 0, seal/link/WAL 일치 건수는 200·200·200·500이다.
+
+Shadow 운영 11/11, 발행 59·보류 410·거절 31, 기존 호출 605회, 593.016초, 3,035.3건/시였다. 발행 59건은 TP 45·경계 8·오발행 6, Strict 76.27%, Non-FP 89.83%였다. 비발행 무작위 30건은 양성 5·경계 6·음성 19로 상품 재현율은 35.86%(95% Wilson 환산 22.50–53.35%)다. 제목 정답은 50/59, L2·U6의 공식 URL 확인은 각각 59/59다. 오발행 97·298·306·392·411·496 중 306·411은 동일 제목의 상품이 게시 이후 등록된 경우다. 확대 차단 30건(정차단 19·과차단 4·경계 7)에서 161·259·365·378은 과차단이었다. 무작위 30건과 명시 차단의 교집합은 365 한 건이다.
+
+**승격 NO-GO, M4 NO-GO.** 미노출 Strict 기준 90%에 미달했고 네 원장에는 모두 `MEASUREMENT_NOT_BOUND_FRESH`가 남았다. 36C 신규 LLM·외부 HTTP 0회, Frozen 200 미개봉이다. [36C 감사 보고서](../../out/m3_wave36_20261210/WAVE36_SHADOW500_AUDIT_KO.md) · [행별 원장](../../out/m3_wave36_20261210/shadow500_wave36_audit_rows.json)
+
+## 2026-12-10 Wave 35A–35C 검증 결과
+
+35A 재생은 과거 정답 565건의 URL을 모두 보존했고 W34의 오발행 5건을 차단하고 1건의 스토어를 바로잡았다. 35B의 고정 구성을 35C에서 신규 추론·외부 웹 호출 없이 감사했다. 브리프 파일 SHA-256 6,029/6,029, 프롬프트 4/4, DB 무결성 3/3, Shadow 입력·출력 순번/ID 500/500, 31개 그룹의 교집합 카운터 166개 모두 0을 확인했다. [35A 재생](../../out/m3_wave35_20261210/WAVE35A_IMPL_REPORT_KO.md) · [35C 독립 감사](../../out/m3_wave35_20261210/WAVE35_SHADOW500_AUDIT_KO.md)
+
+| 실행 | HARD | TP / FP | 정밀도 / F1 | 포트 18899의 runner / dashboard / expert_main PID | 포워딩 stderr 행 | dispatch = terminal / seal = link |
+|---|---:|---:|---:|---|---:|---:|
+| Stress r1 | 12/12 | 96 / 3 | 96.97% / 77.11% | 69864 / 43864 / 53164 | 9 | 348 / 200 |
+| Stress r2 | 12/12 | 93 / 1 | 98.94% / 76.23% | 62192 / 37904 / 13128 | 9 | 342 / 200 |
+| Stress r3 | 12/12 | 93 / 2 | 97.89% / 75.92% | 69092 / 95608 / 92264 | 9 | 341 / 200 |
+| 미노출 Shadow 500 | 11/11 | 66 / 9 (경계 3) | Strict 84.62% / F1 미산출 | 67936 / 14640 / 14892 | 10 | 634 / 500 |
+
+Stress 중앙값과 범위는 TP 93(93–96), FP 2(1–3), 정밀도 97.89%(96.97–98.94%), F1 76.23%(75.92–77.11%)이다. 상태·제목·URL이 세 번 모두 같은 행은 190/200(95.00%)이다. 네 실행 모두 열린 호출·원장 오류 0, WAL 결정 ID 전수 일치, 독립 정리 `residual_pids=[]`·`listener_pids=[]`다. 별도 KPI 판정은 네 번 모두 `NO-GO / MEASUREMENT_NOT_BOUND_FRESH`였다. [35B 실행·정리 기록](../../out/m3_wave35_20261210/WAVE35B_LIVE_REPORT_KO.md)
+
+Shadow 발행 78·보류 381·거절 41. Strict 66/78 **84.62%**(95% Wilson 75.01–90.97%), Non-FP 69/78 **88.46%**(79.50–93.81%). 명시 스토어 1건, 전작·시점·삽화 오귀속 3건, 다작품 2건, 작가·커뮤니티·굿즈 3건을 오발행했다. 명시 차단 24건 중 정차단 11·과차단 7(U1 3, U2 2, UEV 2)·경계 6이다. 비발행 무작위 30건은 양성 3·경계 5·음성 22, 추정 상품 재현율은 **58.82%**(37.05–78.01%)다. Strict 90.0% 미달로 **기준선과 M4 모두 NO-GO**다. Frozen 200은 봉인했고 신선 측정 결속은 미해소다. [500행 판정 원장](../../out/m3_wave35_20261210/shadow500_wave35_audit_rows.json)
+
+## 2026-12-10 Wave 32–34C 검증 결과
+
+| 단계 | 검증 대상 | 결과 |
+|---|---|---|
+| Wave 32 | UEV v1.1·v2.0의 과거 감사 세트 반복 벤치, 브리지·T2 단위 검증 | UEV 입력·출력 계약을 검증하고 17.5초 총 검색 예산 안에서 1차 결과·부분 타임아웃 진단을 보존했다. [UEV 비교](../../out/m3_wave32_uev_20261210/WAVE32_UEV_V2_BENCH_RESULTS_KO.md) · [브리지·T2](../../out/m3_wave32_uev_20261210/WAVE32_BRIDGE_T2_REPORT_KO.md) |
+| Wave 33 / 33B | UEV v2.1 5슬롯·3조건 게이트, U6 작품 그래프와 파이프라인 연결 | Stress 200 HARD 12/12, TP 94·FP 6, F1 0.7520, 333호출·397.9초. FP 한도 4 초과로 이때는 Shadow를 실행하지 않았다. [UEV 구현](../../out/m3_wave33_v21_u6_20261210/WAVE33_UEV21_IMPL_REPORT_KO.md) · [U6](../../out/m3_wave33_v21_u6_20261210/WAVE33_U6_RUNTIME_REPORT_KO.md) · [실행](../../out/m3_wave33_v21_u6_20261210/WAVE33B_LIVE_REPORT_KO.md) |
+| Wave 34 Stress 200 | Policy B 조건부 U2 → UEV와 U6 SQL 조회 | HARD 12/12, TP 91·FP 4, P 95.79%, R 60.67%, F1 0.7429, 341호출·350.0초. TP ≥ 93·P ≥ 96% 미달, 코디네이터 예외 승인 후 Shadow 실행. [평가](../../out/m3_wave34_hybrid_routed_20261210/m35_wave34_stress200_165809_EVAL.json) |
+| Wave 34 Shadow 500 | 최초 실행, seed 20261231 | 운영 11/11, 발행 87·보류 383·거절 30, 642호출·1,929,509토큰·634.5초. 원장 자동 판정 NO-GO, MEASUREMENT_NOT_BOUND_FRESH. [실행 기록](../../out/m3_wave34_hybrid_routed_20261210/WAVE34_LIVE_REPORT_KO.md) |
+| Wave 34C | 29개 SHA-256, 3개 DB integrity_check, 500행 순서·ID, 30개 제외 그룹, 발행·명시 차단 전수 및 비발행 표본 | 발행 정답 74·경계 4·오발행 9, Strict 85.06%(95% Wilson 76.10–91.05%), Non-FP 89.66%(81.50–94.46%). 비발행 무작위 표본 6/30 양성, 추정 상품 재현율 45.79%(31.75–62.58%). [독립 감사](../../out/m3_wave34_hybrid_routed_20261210/WAVE34_SHADOW500_AUDIT_KO.md) · [행별 원장](../../out/m3_wave34_hybrid_routed_20261210/shadow500_wave34_audit_rows.json) |
+
+UEV 정차단은 11/12(91.67%, 95% Wilson 64.61–98.51%)다. Policy B 선행 U2는 승인 뒤 오발행 1·과차단 1이었다. U6 L1 근거 연결 5건은 모두 정답이었고 URL 전환은 0건이었다. 시리즈 구매 의사에 문피아를 발행한 미전환 반례가 1건 있다. 기준선 승격·M4 개봉은 모두 NO-GO다. Frozen 200은 미개봉이다.
+
+두 W34 실행은 포트 18899를 썼다. Stress runner/dashboard/expert PID 16692/47616/42360, stderr 9행, Shadow 37312/65644/31652, stderr 10행에서 대시보드 포워딩을 확인했다. 두 실행의 독립 정리 기록에서 잔류 PID와 리스너는 모두 빈 목록이다. [Stress 정리](../../out/m3_wave34_hybrid_routed_20261210/VERIFY_CLEANUP_wave34_stress200.json) · [Shadow 정리](../../out/m3_wave34_hybrid_routed_20261210/VERIFY_CLEANUP_wave34_shadow500.json)
+
+## 2026-12-09 Wave 30B Shadow 1,000 독립 감사와 Wave 31 U1 검증
+
+- `m3_wave30_shadow1000_202414` 발행 118건 전수 판독 결과는 정답 102·경계 4·오발행 12건이다. Strict 86.44%(95% Wilson 79.11–91.48%), Non-FP 89.83%, 동결 1,500건 합산 Strict 88.60%다. 비발행 무작위 60건 기반 Shadow 1,000 추정 재현율은 48.36%다. V1의 M4 즉시 개봉은 NO-GO로 결정하고 V1.5를 거쳐 V2에서 인증하는 Option A를 확정했다. [독립 감사](../../out/m3_wave30_shadow1000_20261209/SHADOW1000_AUDIT_KO.md)
+- 운영 게이트 11/11, 2,961.9건/시간, 후반 드리프트 없음. 포트 18899, 대시보드 PID 60176, expert PID 68248, stderr 10행의 외부 대시보드 포워딩을 확인했다. `--verify-cleanup` 결과는 `residual_pids=[]`, `listener_pids=[]`다. [실행·정리 기록](../../out/m3_wave30_shadow1000_20261209/SHADOW1000_LIVE_REPORT_KO.md)
+- L2 v2에서 상품 643,112개 중 소개 620,480개(96.48%), 태그 534,168개(83.06%), 조회수 643,069개(99.99%), 분류 495,027개(76.97%)를 확인했다. L1 v9는 작품 23행 복구, 인물 문서 2행 연결, 파생 경쟁작 7개 표기 정화, 잘못 등록된 인물 단서 2행 격리 결과다. 400개 홀드아웃 교집합은 0, 양쪽 `PRAGMA integrity_check`는 `ok`, 지정 pytest는 77 passed다. [플랫폼별 검증](../../out/m3_wave31_v15_20261209/official_platform_catalog_v2_manifest.json) · [행별 정화 내역](../../out/m3_wave31_v15_20261209/catalog_v25_clean_w31_manifest.json)
+- L2 v2 SHA-256은 `3e45191643d197449e8aae977a6ad1d913be06b77840c0a9514973f542ea3a3e`, L1 v9는 `e77734950a90ba3094ab48ccbccf4b4c803ecc99610abb4cba08676b0272b878`다. 기존 L2 v1·L1 v8·v7·원천 L1 해시는 작업 전후 일치했다. [대조 결과와 재현 명령](../../out/m3_wave31_v15_20261209/WAVE31_U1_REPORT_KO.md)
+
+## 2026-12-08 Wave 30C 미노출 Shadow 500과 M4 단회 평가
+
+- Wave 30A 26B 스팟체크 후 채택한 SF v2.5는 4,193자다. 리뷰 수정 5건(A1 주어·철수·의문, A2 문장/단서 전체, A3 동사형, A4 문장 경계, B 메모 전용)을 소스·합성 회귀와 대조했다. 지정 테스트 독립 재실행 199 passed. 과거 9개 스위트 실행 기록은 1,506 passed다.
+- Wave 30B Stress 12/12, TP 90/150·FP 3·정확 URL 45·F1 0.7407. W29 대비 2건 손실·2건 회복이다. Shadow 500 운영 11/11, 발행/보류/거절 75/381/44, 2,938.9건/시간. 두 런에서 A1·A2·A3·B 메모 0건, A4는 횟수 측정 불가다.
+- Wave 30C 입력·출력 순서 500/500, 파일 해시 14종·프롬프트 3종 일치, 제외 그룹 28개 및 교집합 집계 151개 전부 0, v8 integrity_check=ok. 발행 75건은 정답 69·경계 3·오발행 3, 빈 URL 0. Strict 92.00%(95% Wilson 83.63–96.28%), Non-FP 96.00%(88.89–98.63%). 비발행 무작위 30건은 미탐 5·정상 22·경계 3이며 추정 상품 재현율 48.65%(32.30–67.53%)다.
+- M4 단회 평가 조건부 GO 권고. Stress 하한 90에 여유가 없고 SHADOW 원장의 fresh 바인딩이 비어 MEASUREMENT_NOT_BOUND_FRESH다. 사용자·코디네이터 승인과 측정 바인딩 설정 전까지 Frozen 200 미개봉.
+- standalone 포트 18899. Stress 대시보드/expert/러너 PID 78108/14640/63180, stderr 9행 포워딩. Shadow PID 59564/101048/78172, stderr 10행 포워딩. 두 PROCESS의 --verify-cleanup에서 residual_pids=[] 및 listener_pids=[]를 확인했다.
+
+[독립 감사 보고서](../../out/m3_wave30_20261208/WAVE30_SHADOW500_AUDIT_KO.md) · [행별 판정](../../out/m3_wave30_20261208/shadow500_wave30_audit_rows.json) · [라이브 실행·정리 기록](../../out/m3_wave30_20261208/WAVE30_LIVE_REPORT_KO.md)
+
+## 2026-12-08 Wave 29 v2.4 신규 Shadow 500과 M4 결정
+
+산출물 SHA-256 12종과 두 실행의 프롬프트 해시 2종, 표본 시드 20261226, 제외 그룹 27개·교집합 키 146개 모두 0, ID·순서 500/500, v8 DB integrity_check=ok를 대조했다. 리뷰 6건은 U1 작가 크레딧, 채널별 검색, G′의 T2 복구 제외, 갤러리 괄호 별칭 보존, 비교 조사 경계, SF where/position 일치에 관한 수정이다. 사전 증적상 8개 스위트 1,307건 통과, 기존 표본 리플레이에서 TP 717건 손실 0이다.
+
+Stress 12/12(TP 90·FP 3·FN 60, P 96.77%, R 60.00%, F1 0.7407, 금지 발행 0), Shadow 운영 11/11(원장 662/662, HTTP peak 2, WARP 16/16, 2,993.20건/시간)이다. Stress 하한까지 여유 0, 두 원장 MEASUREMENT_NOT_BOUND_FRESH가 남았다. 미노출 발행 55정답·4경계·4오발행, Strict 87.30%(76.89–93.42%), Non-FP 93.65%(84.78–97.50%)로 **M4 NO-GO**다. Frozen 200 미개봉.
+
+포트 18899 단독 대시보드. Stress 022431은 runner 46712/84980, dashboard 76792/73976, expert 83196/78256, stderr 9행이다. Shadow 023125는 runner 94032/89796, dashboard 98984/94220, expert 93664/80488, stderr 10행이다(wrapper/actual, dashboard는 wrapper/service). 양쪽 모두 포트 18899 포워딩과 독립 정리 residual_pids=[], listener_pids=[]를 확인했다. [독립 감사](../../out/m3_wave29_20261208/WAVE29_SHADOW500_AUDIT_KO.md) · [행별 원장](../../out/m3_wave29_20261208/shadow500_wave29_audit_rows.json) · [라이브 검증](../../out/m3_wave29_20261208/WAVE29_LIVE_REPORT_KO.md)
+
+## 2026-12-07 Wave 28 v2.3 신규 Shadow 500과 M4 결정
+
+입·출력 ID와 순서 500/500, SHA-256 8/8 및 프롬프트 2종 일치. WARP 16/16, SHADOW 시도 674/674 종결·500/500 연결, HTTP limit=peak=2. Stress·Shadow에서 각 1회 재시도 성공. 원장 자체는 모델·사용량·측정 결합 사유로 NO-GO다.
+
+Stress 12/12 HARD PASS(TP 92·FP 3, P 96.84%, R 61.33%, F1 0.7510, 금지 0), Shadow 운영 11/11 PASS. v2.3 문구를 Stress 손실 글로 고쳐 Stress 점수에는 표본 내 보정이 포함된다. Strict가 필수선 90%에 미달해 M4 Frozen 200 단회 개봉은 **NO-GO**이며 봉인을 유지한다. 발행 78/500. 정답 67·경계 5·오발행 6, Strict 85.90% (76.49–91.94%), Non-FP 92.31% (84.22–96.43%), 표본 기반 상품 재현율 43.68% (29.59–61.41%).
+
+SF 승인 69건 중 정답 59·경계 5·오발행 5, 차단 4건 중 방어 1·과차단 3이었다. side_mention 오발행은 1/12였다. 뜻·정식 제목 질문 오발행 0건(해당 승인 0), 급완결 우려까지 포함한 탄식 0/1, 빈 경쟁 목록으로 재구성된 타작 오발행 1건이다.
+
+단독 포트 18899. Stress runner 41864/47936·대시보드 75524/56204·expert 83320/54328, stderr L9 포워딩·L20 병렬도 12. Shadow runner 61416/95408·대시보드 61840/82392·expert 3884/91020, stderr L10 포워딩·L21 병렬도 12(래퍼/실제 PID). 두 실행의 종료 후 리스너는 0개, Shadow 독립 확인에서 residual_pids와 listener_pids는 모두 빈 배열이었다.
+
+[독립 감사](../../out/m3_wave28_20261207/WAVE28_SHADOW500_AUDIT_KO.md) · [판정 원장](../../out/m3_wave28_20261207/shadow500_wave28_audit_rows.json) · [라이브 운영](../../out/m3_wave28_20261207/WAVE28_LIVE_REPORT_KO.md)
+
+## 2026-12-07 Wave 27 신규 Shadow 500과 M4 결정
+
+Stress m35_wave27_stress200_180023은 TP 90·FP 3, P 96.77%·R 60.00%·F1 0.7407, 금지 발행 0으로 12/12 HARD PASS다. Shadow m3_wave27_shadow500_180726은 운영 11/11, SHADOW 662/662·500/500 연결, WARP 16/16, 2,918.70건/시간이다. 4개 SHA-256과 입출력 500/500 ID·순서 일치를 확인했다. 빈 URL은 발행 0/62, 발행 행 후보 0/272다.
+
+발행 62/500건 중 정답 52·경계 3·오발행 7. Strict **83.87% (72.79–91.00%)**, Non-FP **88.71% (78.48–94.42%)**. 비발행 30건 중 미탐 4건으로 추정 상품 재현율은 **46.26% (28.26–67.31%)**다. SF 승인 정답/경계/오발행 47/3/7, 차단 방어/과차단/미확정 5/2/1. 명시 U1 5/4/1, 기타 근거 보류 15/18/6. M4 NO-GO.
+
+단독 포트 18899. Stress runner 69944/85240·dashboard 44468/33320·expert 61668/7788, stderr 9행 포워딩. Shadow runner 80924/69008·dashboard 87836/78200·expert 20628/66376, stderr 10행 포워딩(래퍼/실제). 종료 후 두 리스너 0개, Shadow 독립 확인 18:18:16 KST 잔여 PID·리스너 0개.
+
+[감사 보고서](../../out/m3_wave27_20261207/WAVE27_SHADOW500_AUDIT_KO.md) · [개별 원장](../../out/m3_wave27_20261207/shadow500_wave27_audit_rows.json) · [운영 증거](../../out/m3_wave27_20261207/WAVE27_LIVE_REPORT_KO.md)
+
 <!-- r5-resolution-current:start -->
+
+## 2026-12-07 Wave 26 Stress 200·Shadow 500 및 독립 감사
+
+Stress m35_wave26_stress200_153535는 200/200 정상, TP 92·FP 3·FN 58, P 96.84%, R 61.33%, F1 0.7510, 금지 발행 0으로 12/12 통과했다. Shadow m3_wave26_shadow500_154228은 70건 발행·394건 보류·36건 기각으로 운영 11/11을 통과했다. SHADOW는 각각 386/386·200행 및 660/660·500행 연결, open=0, HTTP limit=peak=2, WARP 16/16이다. Shadow는 2,926.00건/시간이고 보존 회귀 실행은 1,153 passed다. [Stress 집계](../../out/m3_wave26_20261207/m35_wave26_stress200_153535_SUMMARY.json) · [Shadow 운영 지표](../../out/m3_wave26_20261207/m3_wave26_shadow500_154228_METRICS.json)
+
+원장 재판독의 실제 성능 KPI는 MEASUREMENT_NOT_BOUND_FRESH로 NOT_ESTIMABLE이며, 발행 정밀도는 아래 수동 전수 판독에서 산출했다. 해시 4/4, 500개 고유 ID와 순서 일치, 1,928개 후보의 빈 URL 0건을 재검산했다. 발행 70건은 정답 55·경계 5·오발행 10으로 Strict 78.57% (95% Wilson 67.61–86.56%), Non-FP 85.71% (75.66–92.05%)였다. 비발행 표본 미탐 8/30, 추정 양성률 34.13% (23.40–49.43%), 상품 재현율 32.23% (22.26–47.01%)다. **M4 NO-GO**, Frozen 200 미개봉. [Wave 26 독립 감사](../../out/m3_wave26_20261207/WAVE26_SHADOW500_AUDIT_KO.md)
+
+U-A는 8건 중 정답 7, U-B는 4건 모두 정답, U-C/P-D′는 방어 1·과차단 1건이다. U2 재심은 0건, U2 최종 보류 13건은 방어/과차단/미확정 6/6/1, SF 차단은 3/1/0, 명시적 U1은 7/6/3이었다. R1–R3는 각각 결정론적 발동 0건이었다. [개별 판정 원장](../../out/m3_wave26_20261207/shadow500_wave26_audit_rows.json)
+
+포트 18899 standalone 포워딩을 Stress stderr 9행, Shadow stderr 10행에서 확인했다. 래퍼/실제 PID는 Stress가 runner 42004/62488, dashboard 63908/73872, expert 89044/73940이고 Shadow가 runner 86328/73828, dashboard 44876/87888, expert 62356/82272다. 두 실행의 종료 코드는 0이며, 15:53:28 KST 독립 검사에서 잔여 PID와 리스너는 모두 0개였다. [Stress 프로세스 기록](../../out/m3_wave26_20261207/PROCESS_m35_wave26_stress200_153535.json) · [Shadow 프로세스 기록](../../out/m3_wave26_20261207/PROCESS_m3_wave26_shadow500_154228.json)
+
+## 2026-12-07 Wave 25 Stress 200·Shadow 500 및 독립 감사
+
+Stress m35_wave25_stress200_134046은 TP 91/150·FP 3·FN 59, P 96.81%, R 60.67%, F1 0.7459, 금지 발행 0, 기준 URL까지 일치 46건으로 12/12를 통과했다. Shadow m3_wave25_shadow500_134739은 500/500 정상, 발행 52·보류 411·기각 37, 601.000초(2,995.01건/시간)로 운영 11/11을 통과했다. SHADOW는 Stress 401/401·200행 연결, Shadow 653/653·500행 연결, open=0, WARP 16/16, HTTP limit=peak=2였다. [Stress 집계](../../out/m3_wave25_20261207/m35_wave25_stress200_134046_SUMMARY.json) · [Shadow 운영 지표](../../out/m3_wave25_20261207/m3_wave25_shadow500_134739_METRICS.json)
+
+입출력 ID·순서 500/500, 인계 SHA-256 4/4, 발행 상품 URL·표제 52/52, detected_titles 빈 URL 0/1,937을 확인했다. 발행 48/2/2(정답/경계/오발행), Strict 92.31% (81.83–96.97%), Non-FP 96.15% (87.02–98.94%)였다. 미탐 6/30에서 추정한 상품 재현율은 34.88% (22.31–52.99%)다. **M4는 GO 권고, Frozen 200은 사용자 승인 전 미개봉**이다. [Wave 25 독립 감사](../../out/m3_wave25_20261207/WAVE25_SHADOW500_AUDIT_KO.md) · [개별 판정 원장](../../out/m3_wave25_20261207/shadow500_wave25_audit_rows.json)
+
+단독 대시보드 포트 18899에서 Stress의 런처·대시보드·expert 래퍼/실제 PID는 82192/58892, 28580/32804, 79692/33040이었다. Shadow는 각각 87084/33172, 67924/62620, 28512/74848이었다. stderr 9행(Stress)과 10행(Shadow)에서 포워딩을 확인했다. 두 실행 모두 리스너 0으로 종료했고 Shadow 독립 정리(13:58:18 KST)에서 잔여 PID·리스너 0이었다. [Stress PROCESS](../../out/m3_wave25_20261207/PROCESS_m35_wave25_stress200_134046.json) · [Shadow PROCESS](../../out/m3_wave25_20261207/PROCESS_m3_wave25_shadow500_134739.json)
+
+## 2026-12-07 Wave 24 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave24_stress200_113614`는 200/200 종결, TP 93·FP 2·FN 57, P 97.89%, R 62.00%, F1 0.7592, 금지 발행 0건, 기준 URL 동시 일치 48건으로 12/12를 통과했다. Shadow `m3_wave24_shadow500_114322`은 62건 발행·396건 보류·42건 기각, 623.687초(2,886.06건/시간)로 운영 11/11을 통과했다. SHADOW 원장은 Stress 401/401·200행 연결, Shadow 673/673·500행 연결, open=0이고 두 실행 모두 HTTP limit=peak=2, WARP 16/16이었다. [Stress 게이트](../../out/m3_wave24_20261207/m35_wave24_stress200_113614_SUMMARY.json) · [Shadow 운영 지표](../../out/m3_wave24_20261207/m3_wave24_shadow500_114322_METRICS.json) · [원장 readback](../../out/m3_wave24_20261207/m3_wave24_shadow500_114322_LEDGER_READBACK.json)
+
+인계 SHA-256 4개와 입력·출력 고유 ID 500개의 순서가 일치했다. 발행 URL은 공식 스냅샷 62/62, 사전 캐시 15/62, U1 영수증 45/62였고 영수증에만 있는 URL은 0건이다. detected_titles 1,962개 중 빈 URL은 0개다. 발행 62건은 정답 55건, 경계 2건, 오발행 5건이다. Strict Precision은 **88.71% (78.48–94.42%)**, Non-FP Precision은 **91.94% (82.47–96.51%)**다. [Wave 24 독립 감사](../../out/m3_wave24_20261207/WAVE24_SHADOW500_AUDIT_KO.md)
+
+SubjectFocus 승인 56건은 정답 49·경계 2·오발행 5건이고 이미지 캡션 약어 2건은 모두 정답이었다. 차단은 방어·과차단·미확정 순으로 SubjectFocus 3/0/0, U2 12/3/3, 앞단 전체 21/8/7, 그중 명시 U1 5/4/2, 기타 근거 보류 14/8/6건이다. 비발행 438건 중 무작위 30건에서 미탐 3건, 정당 비발행 22건, 경계 5건을 확인했다. 추정 전체 양성률은 20.16% (14.43–33.84%), 추정 상품 재현율은 54.56% (32.50–76.23%)다. [개별 판정 원장](../../out/m3_wave24_20261207/shadow500_wave24_audit_rows.json)
+
+포트 18899에서 runner·dashboard·expert 래퍼/실제 PID는 Stress 87808/81828, 76988/82492, 89628/71088, Shadow 82192/13748, 78544/81260, 70508/59992였다. 두 stderr 9행·10행에서 각각 포워딩을 확인했다. 두 실행 종료 후 리스너 0개, Shadow 11:54:21 KST 독립 사후 점검에서 잔여 PID·리스너 0개였다. [Stress PROCESS](../../out/m3_wave24_20261207/PROCESS_m35_wave24_stress200_113614.json) · [Shadow PROCESS](../../out/m3_wave24_20261207/PROCESS_m3_wave24_shadow500_114322.json)
+
+**M4 Frozen 200 단회 개봉은 NO-GO다.** Stress와 운영 게이트를 통과했으나 Shadow 필수선 90.0%에 정답 한 건이 부족하다(56/62 필요). Frozen 200은 미개봉 상태다.
+
+## 2026-12-06 Wave 23 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave23_stress200_185230`는 TP 91·FP 3·FN 59, P 96.81%, R 60.67%, F1 0.7459, 금지 발행 0건, 정답·기준 URL 동시 일치 45건이다. Shadow `m3_wave23_shadow500_185955`는 500건 중 59건 발행·398건 보류·43건 기각, 643.797초, 시간당 2,795.91건이다. SHADOW 원장은 Stress 401/401·200행 연결, Shadow 656/656·500행 연결이며 두 실행 모두 open=0, HTTP limit=peak=2, WARP 16/16이다. Stress 하드 게이트 12/12와 Shadow 운영 게이트 11/11을 통과했다. [Stress 게이트](../../out/m3_wave23_20261206/m35_wave23_stress200_185230_SUMMARY.json) · [Shadow 운영 지표](../../out/m3_wave23_20261206/m3_wave23_shadow500_185955_METRICS.json) · [SHADOW 읽기 검증](../../out/m3_wave23_20261206/m3_wave23_shadow500_185955_LEDGER_READBACK.json)
+
+표본·매니페스트·출력·v7 카탈로그의 SHA-256 4개와 입력·출력 500/500 ID·순서가 일치했다. 전체 detected_titles 1,933개에서 빈 URL은 0개였다. 발행 URL은 스냅샷 또는 사전 캐시에서 57/59건, 실행 당시 U1 영수증에서만 2건을 확인했다. 발행 59건은 정답 54건, 경계 2건, 오발행 3건이다. Strict Precision은 **91.53% (81.65–96.33%)**, Non-FP Precision은 **94.92% (86.08–98.26%)**다. [Wave 23 독립 감사](../../out/m3_wave23_20261206/WAVE23_SHADOW500_AUDIT_KO.md)
+
+SubjectFocus 승인 51건은 정답 46·경계 2·오발행 3건이다. 차단 판정은 방어·과차단·미확정 순으로 SubjectFocus 3·1·1건, U2 12·10·2건, U1·앞단 20·12·6건이다. 앞단에 포함된 명시적 U1 11건만 보면 3·6·2건이다. 비발행 441건에서 뽑은 30건 중 미탐 11건, 정당 비발행 14건, 경계 보류 5건이다. 추정 전체 양성률은 43.54% (30.49–59.26%), 추정 상품 재현율은 24.80% (18.23–35.42%)다. [개별 판정 원장](../../out/m3_wave23_20261206/shadow500_wave23_audit_rows.json)
+
+포트 18899의 runner·dashboard·expert 래퍼/실제 PID는 Stress 54536/73844, 20824/10644, 61336/70660이며 Shadow 75332/70484, 65980/36908, 65788/65428이다. stderr 9행·10행에 각각 독립 대시보드 포워딩이 기록됐다. 두 실행 종료 뒤 리스너 0개였고, Shadow 독립 점검(19:11:22 KST)에서도 잔여 PID와 리스너가 모두 0개였다. [Stress PROCESS](../../out/m3_wave23_20261206/PROCESS_m35_wave23_stress200_185230.json) · [Shadow PROCESS](../../out/m3_wave23_20261206/PROCESS_m3_wave23_shadow500_185955.json)
+
+**M4 Frozen 200 단회 개봉을 GO로 권고한다.** Stress 12/12, 운영 11/11, Shadow Strict 54/59로 필수 세 조건을 충족했다. 선호 기준 95%에는 못 미치며 Wilson 하한은 81.65%다. Frozen 200은 미개봉이며 단회 실행은 사용자 승인 대상이다.
+
+## 2026-12-06 Wave 22 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave22_stress200_045826`와 Shadow `m3_wave22_shadow500_050554`의 실행 증거를 대조했다. Stress는 200/200건, TP 90·FP 2·FN 60, P 97.83%, R 60.00%, F1 0.7438, 금지 발행 0건, 정답·기준 URL 동시 일치 45건으로 하드 게이트 12/12를 통과했다. Shadow는 500/500건을 종결했다. 발행 71건·보류 390건·기각 39건, 647.703초, 시간당 2,779.05건이다. 운영 게이트 11/11을 통과했다. Stress와 Shadow의 SHADOW는 각각 403/403와 701/701, sealed=linked는 200과 500이었다. 두 실행 모두 open=0, HTTP limit=peak=2, WARP 16/16이다. [Stress 게이트](../../out/m3_wave22_20261206/m35_wave22_stress200_045826_SUMMARY.json) · [Shadow 운영 지표](../../out/m3_wave22_20261206/m3_wave22_shadow500_050554_METRICS.json) · [SHADOW 읽기 검증](../../out/m3_wave22_20261206/m3_wave22_shadow500_050554_LEDGER_READBACK.json)
+
+입력 표본·매니페스트·출력·v7 카탈로그의 SHA-256 4개와 500/500 ID·순서를 확인했다. detected_titles 1,942개에서 빈 URL은 0개다. 발행 71건 중 70건은 공식 스냅샷에 있고 1건은 실행 영수증 단독이다. 발행 71건 중 정답 59건, 경계 4건, 오발행 8건이다. Strict Precision은 **83.10% (72.74–90.06%)**, Non-FP Precision은 **88.73% (79.31–94.18%)**다. [Wave 22 독립 감사](../../out/m3_wave22_20261206/WAVE22_SHADOW500_AUDIT_KO.md)
+
+주대상 검증은 66건을 승인해 정답 55·경계 3·오발행 8건이었고, 4건을 차단해 방어 3·과차단 0·미확정 1건이었다. U2 차단 28건은 11·14·3건, U1·앞단 차단 39건은 20·9·10건이었다(방어·과차단·미확정 순). 비발행 429건에서 시드 20261219로 추출한 30건은 미탐 9건, 정당 비발행 18건, 경계 보류 3건이다. 추정 전체 양성률은 37.94% (26.50–53.28%), 추정 상품 재현율은 31.10% (22.15–44.53%)다. **M4 NO-GO**이며 Frozen 200은 미개봉이다. [판정 원장](../../out/m3_wave22_20261206/shadow500_wave22_audit_rows.json)
+
+포트 18899에서 runner·dashboard·expert의 래퍼/실제 PID는 Stress 99384/36992, 23260/47472, 98756/174780이며 Shadow 41812/141280, 32804/159708, 150784/136424다. 각 stderr 9행·10행에서 포워딩을 확인했다. 두 실행 종료 후 리스너 0개, Shadow 독립 점검(05:17:19 KST)에서 잔여 PID·리스너 0개였다. [Stress PROCESS](../../out/m3_wave22_20261206/PROCESS_m35_wave22_stress200_045826.json) · [Shadow PROCESS](../../out/m3_wave22_20261206/PROCESS_m3_wave22_shadow500_050554.json)
+
+## 2026-12-05 Wave 21 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave21_stress200_141658`는 200/200건, TP 91·FP 2·FN 59, P 97.85%, R 60.67%, F1 0.7490, 정답·기준 URL 일치 45건, 금지 발행 0건으로 12/12 HARD PASS다. Shadow `m3_wave21_shadow500_142419`는 500/500건, 발행 63·보류 403·기각 34건으로 운영 11/11을 통과했다. 637.109초 동안 시간당 2,825.26건을 처리했다. Stress SHADOW 409/409, Shadow SHADOW 685/685·sealed=linked=500, 두 실행 모두 open=0, HTTP limit=peak=2, WARP 16/16이었다. 100건 구간은 149.6 / 118.6 / 122.6 / 119.5 / 124.8초였다. 포트 18899에서 Stress의 runner·dashboard·expert PID(래퍼/실제)는 156344/18088, 45660/41416, 198772/31704였고 stderr 9행에 포워딩이 기록됐다. Shadow는 141740/113972, 172836/106100, 67160/120560으로 stderr 10행에서 포워딩을 확인했다. 두 실행 종료 후 리스너 0개, Shadow의 14:35:33 KST 독립 정리 점검에서도 잔여 PID·리스너 0개였다. [Stress 프로세스](../../out/m3_wave21_20261205/PROCESS_m35_wave21_stress200_141658.json) · [Shadow 프로세스](../../out/m3_wave21_20261205/PROCESS_m3_wave21_shadow500_142419.json)
+
+인계 SHA-256 네 값과 500/500 ID·순서를 직접 대조했다. 발행 63건 중 정답 53건, 경계 5건, 오발행 5건이다. Strict Precision은 **84.13% (73.19–91.14%)**, Non-FP Precision은 **92.06% (82.73–96.56%)**다. 발행 상품 63건의 공식 스냅샷 URL·표시 제목이 모두 일치했다. 주대상 검증 승인 55건은 정답 46·경계 4·오발행 5건, 차단 3건은 방어·과차단·미확정 각 1건이었다. 비발행 437건 중 시드 20261218로 뽑은 30건은 미탐 8건, 정당 비발행 19건, 경계 3건이었다. 추정 전체 양성률은 34.51% (23.60–50.05%), 추정 상품 재현율은 30.72% (21.18–44.92%)다. 괄호는 95% 구간이다. **M4 NO-GO**로 미개봉을 유지한다. [독립 감사](../../out/m3_wave21_20261205/WAVE21_SHADOW500_AUDIT_KO.md) · [개별 판정 원장](../../out/m3_wave21_20261205/shadow500_wave21_audit_rows.json) · [라이브 보고서](../../out/m3_wave21_20261205/WAVE21_LIVE_REPORT_KO.md)
+
+## 2026-12-05 Wave 20 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave20_stress200_114526`는 200/200건, TP 91 / FP 2 / FN 59, P 97.85%, R 60.67%, F1 0.7490, 정답·기준 URL 일치 45건, 금지 발행 0건으로 12/12를 통과했다. Shadow `m3_wave20_shadow500_115152`는 500/500건, 발행 71·보류 400·기각 29건, 612.391초(2,939.30건/시간)로 운영 11/11을 통과했다. Stress SHADOW 357/357, Shadow SHADOW 637/637·sealed=linked=500, 두 실행 모두 HTTP limit=peak=2, WARP 16/16이었다. 100건 구간은 149.1 / 99.9 / 110.2 / 123.9 / 127.1초였다. 두 실행 모두 포트 18899를 사용했다. Stress의 runner·dashboard·expert PID(래퍼/실제)는 126752/174212, 185680/198280, 131924/148640이고 stderr 9행에서 포워딩을 확인했다. Shadow는 14004/94856, 56324/134244, 55928/113668이고 stderr 10행에서 확인했다. 두 실행의 종료 후 리스너와 Shadow 12:02:46 KST 독립 점검의 잔여 PID·리스너가 모두 0개였다. [Stress 프로세스](../../out/m3_wave20_20261205/PROCESS_m35_wave20_stress200_114526.json) · [Shadow 프로세스](../../out/m3_wave20_20261205/PROCESS_m3_wave20_shadow500_115152.json)
+
+입력·매니페스트·출력·카탈로그 SHA-256 네 값과 입력순서 500/500을 대조했다. 명시 코호트 210건과 비발행 표본 30건의 중복을 제거한 229건을 판독했다. 발행 71건 전수는 정답 63·경계 4·오발행 4건이다. Strict Precision은 **88.73% (79.31–94.18%)**, Non-FP Precision은 **94.37% (86.39–97.79%)**다. 발행 상품은 스냅샷 70건과 U1 영수증 단독 1건으로 71건 모두 확인했다. 비발행 429건의 무작위 30건에서 확정 미탐 8건, 정당 비발행 20건, 경계 2건이었다. 추정 전체 양성률은 35.88% (25.17–51.14%), 추정 상품 재현율은 35.12% (24.64–50.06%)다. 괄호는 95% 구간이다. Stress 및 운영 게이트를 통과했으나 Shadow Strict가 90%에 미달해 **M4 NO-GO**다. [라이브 보고서](../../out/m3_wave20_20261205/WAVE20_LIVE_REPORT_KO.md) · [독립 감사](../../out/m3_wave20_20261205/WAVE20_SHADOW500_AUDIT_KO.md) · [개별 판정 원장](../../out/m3_wave20_20261205/shadow500_wave20_audit_rows.json)
+
+## 2026-12-05 Wave 19 Stress 200·Shadow 500 및 독립 감사
+
+Stress `m35_wave19_stress200_030546`는 200/200건, TP 90 / FP 2 / FN 60, P 97.83%, R 60.00%, F1 0.7438, 정답·기준 URL 일치 46건, 금지 발행 0건으로 12/12 HARD PASS다. Shadow `m3_wave19_shadow500_031212`는 500/500건, 발행 78·보류 391·기각 31건, 606.89초(2,965.94건/시간), 운영 게이트 11/11 PASS다. [Stress 게이트](../../out/m3_wave19_20261205/m35_wave19_stress200_030546_SUMMARY.json) · [Shadow 게이트](../../out/m3_wave19_20261205/m3_wave19_shadow500_031212_METRICS.json)
+
+Stress 원장 360/360·sealed=linked=200, Shadow 원장 640/640·sealed=linked=500, HTTP limit=peak=2, WARP 16/16, 검색 오류 0건이다. Shadow 100건당 원장 연결은 143.284 / 113.692 / 113.055 / 115.999 / 119.002초였다. 두 실행은 포트 18899로 포워딩했다. Stress의 runner·dashboard·expert PID(래퍼/실제)는 각각 45588/198432, 184164/65972, 192844/188312이고 stderr 9행에서 연결을 확인했다. Shadow는 201604/185500, 100260/49212, 182096/4632이고 stderr 10행에서 확인했다. 두 실행 모두 종료 후 리스너가 0개였다. Shadow의 03:22:54 KST 독립 점검에서도 잔여 PID와 리스너가 모두 0개였다. [Stress 프로세스](../../out/m3_wave19_20261205/PROCESS_m35_wave19_stress200_030546.json) · [Shadow 프로세스](../../out/m3_wave19_20261205/PROCESS_m3_wave19_shadow500_031212.json)
+
+입력·출력·내부 ID와 순서 500/500, 인계 SHA-256 4종이 일치했다. 발행 78건 중 정답 67건, 경계 7건, 오발행 4건이다. Strict Precision은 **85.90% (76.49–91.94%)**, Non-FP Precision은 **94.87% (87.54–97.99%)**다. 웹 약어 해독 4건 중 정답 발행 3·과차단 1건, SubjectFocusVerifier 승인 17건 중 정답 13·경계 2·오발행 2건이었다. U2 차단 18건은 방어/과차단/미확정 7/8/3, U1·앞단 31건은 18/7/6, 기타 보류 39건은 18/10/11이다. T1 명시 음성 44건 중 1건은 미탐이었다. 비발행 422건 중 시드 20261216으로 뽑은 30건에서 미탐 5·정당 20·경계 5건을 확인했다. 추정 양성률은 28.07% (20.19–42.33%), 상품 재현율은 47.74% (31.66–66.36%)다. Strict 점추정이 90% 미만이므로 M4는 **NO-GO**다. [19B 라이브 보고서](../../out/m3_wave19_20261205/WAVE19_LIVE_REPORT_KO.md) · [19C 독립 감사](../../out/m3_wave19_20261205/WAVE19_SHADOW500_AUDIT_KO.md) · [개별 판정 원장](../../out/m3_wave19_20261205/shadow500_wave19_audit_rows.json)
+
+## 2026-12-05 Wave 18 Stress 200·Shadow 500 독립 검증
+
+Stress `m35_wave18_stress200_010955`는 200/200 종결, TP 91 / FP 3 / FN 59, P 96.81%, R 60.67%, F1 0.7459, 정답·기준 URL 일치 45건, 금지 발행 0건, SHADOW 354/354로 12/12 HARD PASS였다. [Stress 요약](../../out/m3_wave18_20261205/m35_wave18_stress200_010955_SUMMARY.json)
+
+표본·매니페스트·최종 출력·L1 해시 네 개와 고유 ID·순서 500/500건 일치를 확인했다. Shadow `m3_wave18_shadow500_011606`은 500/500 종결, 발행 63·보류 393·기각 44건, 590.781초(3,046.81건/시간), SHADOW 607/607·open=0·sealed=linked=500, HTTP limit=peak=2, WARP 16/16·검색 오류 0건, 운영 11/11 통과였다. [Shadow 계측](../../out/m3_wave18_20261205/m3_wave18_shadow500_011606_METRICS.json) · [원장 readback](../../out/m3_wave18_20261205/m3_wave18_shadow500_011606_LEDGER_READBACK.json)
+
+발행 63건 전수는 정답 52·경계 6·오발행 5건이다. Strict 82.54%(양측 95% Wilson 71.38–89.96%), Non-FP 92.06%(82.73–96.56%)였다. 웹 약칭 해독 2건은 정답 1·경계 1건이었다. 주대상 검증은 승인 15건 중 정답 9·경계 3·오발행 3건이었고 차단 1건은 방어였다. 비발행 무작위 30건 중 확정 미탐 4건으로 추정 상품 재현율은 44.34%(95% 구간 27.56–63.26%)였다. **M4 Frozen 200 단회 개봉은 NO-GO다.** Strict 점추정과 95% Wilson 상한이 모두 필수 90%에 미달해 미개봉을 유지한다. [Wave 18C 독립 감사](../../out/m3_wave18_20261205/WAVE18_SHADOW500_AUDIT_KO.md)
+
+방어/과차단/미확정은 U2 차단 3/6/8, 명시적 U1·앞단 15/4/6, 기타 근거 보류 18/10/12건이었다. 후보 표제 1,938개의 무URL 항목은 0개였다. [204개 글 판정 원장](../../out/m3_wave18_20261205/shadow500_wave18_audit_rows.json)
+
+포트 `18899`로 Stress stderr 9행, Shadow stderr 10행에서 포워딩을 확인했다. 래퍼/실제 PID는 Stress 러너 130412/150564·대시보드 128804/74404·expert 204020/38608, Shadow 러너 107972/104792·대시보드 87264/124692·expert 142080/158056이다. 종료 직후 리스너 0개, Shadow 독립 사후 검사(12월 5일 01:26:16 KST)의 잔여 PID·리스너도 0개였다. [Stress PROCESS](../../out/m3_wave18_20261205/PROCESS_m35_wave18_stress200_010955.json) · [Shadow PROCESS](../../out/m3_wave18_20261205/PROCESS_m3_wave18_shadow500_011606.json)
+
+## 2026-12-05 Wave 17 Stress 200·Shadow 500 독립 검증
+
+Stress `m35_wave17_stress200_232244`는 200/200 종결, TP 91 / FP 2 / FN 59, P 97.85%, R 60.67%, F1 0.7490, 기준 URL 일치 47건, 금지 발행 0건, SHADOW 354/354로 12/12 HARD PASS였다. [Stress 요약](../../out/m3_wave17_20261204/m35_wave17_stress200_232244_SUMMARY.json)
+
+표본·매니페스트·출력·L1 v6의 SHA-256 네 개와 고유 ID·입출력 순서 500/500건이 일치했다. Shadow `m3_wave17_shadow500_232858`는 500/500 종결, 발행 57·보류 406·기각 37건, 586.187초(3,070.69건/시간), SHADOW 622/622·open=0·sealed=linked=500, HTTP limit=peak=2, WARP 16/16·검색 오류 0건, 운영 11/11 통과였다. [Shadow 계측](../../out/m3_wave17_20261204/m3_wave17_shadow500_232858_METRICS.json) · [원장 readback](../../out/m3_wave17_20261204/m3_wave17_shadow500_232858_LEDGER_READBACK.json)
+
+발행 57건은 정답 48·경계 5·오발행 4건이다. Strict 84.21%(양측 95% Wilson 72.64–91.46%), Non-FP 92.98%(83.30–97.24%)였다. 웹 약칭 해독 6건은 승인 정답 4·경계 1, U2 방어 1건이었다. 주대상 검증은 승인 14건 중 정답 12·경계 1·오발행 1건, 차단은 방어 1·과차단 1건이었다. 비발행 무작위 30건 중 미탐 5건으로 추정 상품 재현율은 38.45%(95% 구간 24.04–57.48%)다. **M4 Frozen 200 단회 개봉은 NO-GO다.** Strict 점추정이 필수 90%(선호 95%)에 미달해 미개봉 상태를 유지한다. [Wave 17C 독립 감사](../../out/m3_wave17_20261204/WAVE17_SHADOW500_AUDIT_KO.md) · [214개 글의 판정 원장](../../out/m3_wave17_20261204/shadow500_wave17_audit_rows.json)
+
+차단한 상품의 방어/과차단/미확정은 U2 5/4/3, 명시적 U1·앞단 20/9/9, 기타 근거 보류 18/9/10건이었다. 별도 T1 음성 48건도 점검했다. [214개 글의 판정 원장](../../out/m3_wave17_20261204/shadow500_wave17_audit_rows.json)
+
+포트 `18899`로 Stress stderr 9행, Shadow stderr 10행에서 포워딩을 확인했다. 래퍼/실제 PID는 Stress 러너 78460/42884·대시보드 160216/125436·expert 78744/202904, Shadow 러너 84872/154664·대시보드 53484/15040·expert 17460/58232였다. 두 실행 모두 종료 후 리스너 0개였고 Shadow 독립 사후 검사(12월 4일 23:39:04 KST)에서도 잔여 PID·리스너가 모두 0개였다. [Stress PROCESS](../../out/m3_wave17_20261204/PROCESS_m35_wave17_stress200_232244.json) · [Shadow PROCESS](../../out/m3_wave17_20261204/PROCESS_m3_wave17_shadow500_232858.json)
+
+## 2026-12-04 Wave 16 Stress 200·Shadow 500 독립 검증
+
+Stress `m35_wave16_stress200_182403`은 200/200 종결, TP 91 / FP 2 / FN 59, P 97.85%, R 60.67%, F1 0.7490, 정답+기준 URL 48건, 금지 0건, SHADOW 338/338로 12/12 HARD PASS다. 인계 시점 통합 회귀는 983 passed + 34 subtests였다. [Stress 요약](../../out/m3_wave16_20261204/m35_wave16_stress200_182403_SUMMARY.json) · [Wave 16 라이브 보고서](../../out/m3_wave16_20261204/WAVE16_LIVE_REPORT_KO.md)
+
+최종 단독 실행 `m3_wave16_shadow500_183802`에서 표본·매니페스트·출력·L1 해시 및 500개 고유 ID·순서가 일치했다. 발행/보류/기각 58/415/27, 2,975.51건/시간, SHADOW 632/632·open=0·sealed=linked=500, limit=peak=2, WARP 16/16·검색 오류 0건, 운영 11/11 통과였다. 중단된 183006은 집계에서 제외했다. [METRICS](../../out/m3_wave16_20261204/m3_wave16_shadow500_183802_METRICS.json) · [원장 readback](../../out/m3_wave16_20261204/m3_wave16_shadow500_183802_LEDGER_READBACK.json)
+
+58건 전수 정답/경계/오발행 49/5/4, Strict 84.48%(95% Wilson 73.07–91.62%), Non-FP 93.10%(83.57–97.29%), **M4 NO-GO**다. 주대상 승인 12건은 정답 7·경계 2·오발행 3, 차단 3건은 방어였다. 방어/과차단/미확정은 U2 14/8/3, 명시적 U1·앞단 22/5/8, 기타 근거 보류 16/11/8이다. 비발행 표본 30건에서 미탐 5건, 추정 재현율 38.68%(24.34–57.36%)였다. [독립 감사 보고서](../../out/m3_wave16_20261204/WAVE16_SHADOW500_AUDIT_KO.md) · [177개 글 판정 원장](../../out/m3_wave16_20261204/shadow500_wave16_audit_rows.json)
+
+포트 `18899`로 Stress stderr L9, Shadow stderr L10에서 포워딩했다. PID는 래퍼/실제 순서로 Stress 러너 98284/128612·대시보드 139820/83796·expert 204740/52736, Shadow 러너 189700/173024·대시보드 124268/182812·expert 58456/151444였다. Stress 종료 후 리스너 0개, Shadow 독립 사후 검사(18:48:27 +0900)에서 잔여 PID·리스너 모두 0개였다. [Stress PROCESS](../../out/m3_wave16_20261204/PROCESS_m35_wave16_stress200_182403.json) · [Shadow PROCESS](../../out/m3_wave16_20261204/PROCESS_m3_wave16_shadow500_183802.json)
+
+## 2026-12-04 Wave 15 Stress 3차·Shadow 500 독립 검증
+
+Stress 3차 `m35_wave15_stress200_114351`은 200/200 종결, TP 88 / FP 2 / FN 62, P 97.78%, R 58.67%, F1 0.7333, 금지 0, SHADOW 335/335였다. TP 90 게이트에서 2건 부족해 Shadow 측정에만 예외를 적용했다. 라이브 보고서에는 통합 946 passed + 34 subtests와 후속 세 파일 834 passed가 기록됐다. [라이브 보고서](../../out/m3_wave15_20261204/WAVE15_LIVE_REPORT_KO.md)
+
+Shadow `m3_wave15_shadow500_154709`의 표본·매니페스트·출력·L1 SHA-256이 인계값과 일치했다. 입력과 출력의 고유 ID·순서 500/500 일치, 발행/보류/기각 65/409/26, 처리량 2,968.00건/시간, SHADOW 630/630, sealed=linked=500, open=0, WARP 16/16, 검색 오류 0, limit=peak=2였다. [METRICS](../../out/m3_wave15_20261204/m3_wave15_shadow500_154709_METRICS.json) · [원장 readback](../../out/m3_wave15_20261204/m3_wave15_shadow500_154709_LEDGER_READBACK.json)
+
+전수 정답/경계/오발행 53/6/6. Strict 81.54%(양측 95% Wilson 70.45–89.11%), Non-FP 90.77%(81.29–95.70%)로 **M4 NO-GO**다. 방어/과차단/미확정은 U2 10/10/5, 명시적 U1·앞단 21/4/5, 기타 근거 보류 21/12/16이다. 공유 접두어 #10546182는 정답 과차단이었다. 주대상 검증의 승인 9건은 정답 6·경계 2·오발행 1, 차단 1건은 방어였다. 비발행 30건에서 미탐 10건, 추정 재현율 26.24%(18.94–37.68%)다. [Wave 15C 독립 감사](../../out/m3_wave15_20261204/WAVE15_SHADOW500_AUDIT_KO.md) · [189건 판정 원장](../../out/m3_wave15_20261204/shadow500_wave15_audit_rows.json)
+
+대시보드 포트는 두 실행 모두 `18899`였다. PID는 래퍼/실제 순서로 Stress 러너 189804/197828·대시보드 2724/186640·expert 138776/102736, Shadow 러너 130052/153108·대시보드 133012/132124·expert 47936/172832였다. Stress stderr L9·Shadow stderr L10에서 같은 포트로의 포워딩을 확인했다. Stress 종료 후 리스너 0개, Shadow 독립 사후 검사(15:58:01 +0900)에서 잔여 PID·리스너 모두 0개였다. [Stress PROCESS](../../out/m3_wave15_20261204/PROCESS_m35_wave15_stress200_114351.json) · [Shadow PROCESS](../../out/m3_wave15_20261204/PROCESS_m3_wave15_shadow500_154709.json)
+
+## 2026-12-04 Wave 14 v2 Stress 200·Shadow 500 검증 및 독립 감사
+
+- `m35_wave14_stress200_094450`는 200/200 정상, TP 90·FP 2·FN 60, P 97.83%·R 60.00%·F1 0.7438, 금지 발행 0건, 기준 URL 일치 46건으로 HARD PASS였다. 회귀 8개 스위트 925개 테스트·34개 하위 테스트 통과, SHADOW 334/334.
+- `m3_wave14_shadow500_095109`는 500/500 정상, 63건 발행(12.60%), 572.984초에 3,141.45건/시간, SHADOW 609/609였다. 두 실행 모두 limit=peak=2, WARP 16/16, 검색은 각각 58/58·71/71 HTTP 200이었다. 원장 sealed=linked는 각각 200·500, 양쪽 모두 open=0, errors=[]였다. Shadow 100건당 132.6 / 107.8 / 109.8 / 108.5 / 112.5초였다.
+
+입출력 해시와 500행의 고유 ID·순서가 일치했다. 발행 63건은 정답 51·경계 7·오발행 5건, Strict **80.95%**(양측 95% Wilson 69.59–88.75%), Non-FP **92.06%**(82.73–96.56%)였다. 비발행 30건에서 미탐 6건을 확인했고 정답 상품 재현율은 35.32%(95% 구간 23.18–51.76%)로 추정했다. 주대상 검증 11건 중 승인 10건은 정답 7·경계 1·오발행 2건이었고, 차단 1건은 장르 예시의 오발행을 막았다. 방어/과차단/미확정은 U2 차단 12건에서 6/1/5, U1 및 앞단 결정 규칙 28건에서 14/7/7, 추가 근거 보류 58건에서 22/23/13이었다. **M4 NO-GO**, Frozen 200 미개봉. [독립 감사](../../out/m3_wave14_20261204/WAVE14_SHADOW500_AUDIT_KO.md) · [184건 판정 원장](../../out/m3_wave14_20261204/shadow500_wave14_audit_rows.json) · [라이브 검증](../../out/m3_wave14_20261204/WAVE14_LIVE_REPORT_KO.md)
+
+포트 `18899` 포워딩은 Stress stderr 9행과 Shadow stderr 10행에서 확인했다. 래퍼/실제 PID는 런처·대시보드·엔진 순으로 Stress `149308/193124 · 72048/72584 · 111580/127676`, Shadow `24880/186120 · 83440/102224 · 128480/42496`였다. 두 실행 모두 종료 후 잔여 PID·리스너가 0개였다. [Stress PROCESS](../../out/m3_wave14_20261204/PROCESS_m35_wave14_stress200_094450.json) · [Shadow PROCESS](../../out/m3_wave14_20261204/PROCESS_m3_wave14_shadow500_095109.json)
+
+## 2026-12-04 Wave 13 v2 Stress 200·Shadow 500 검증 및 독립 감사
+
+- **Stress HARD PASS.** `m35_wave13_stress200_010324` 200/200 정상, TP 90·FP 2·FN 60, P 97.83%·R 60.00%·F1 0.7438, 금지 발행 0, 정답·기준 URL 일치 49건, 8개 스위트 855 passed·34 subtests passed. SHADOW 312/312, sealed=linked=200, WARP 검색 59/59 HTTP 200.
+- **Shadow 운영 PASS.** `m3_wave13_shadow500_010859` 500/500 정상, 발행 67건(13.40%), SHADOW 622/622, sealed=linked=500, WARP 검색 106/106 HTTP 200. 두 실행 모두 open=0, errors=[], WARP 16/16, limit=peak=2. 589.562초(3,053.11건/시간)이며 100건 구간은 147.6 / 106.8 / 116.5 / 109.5 / 107.2초였다.
+- **M4 NO-GO.** 입력·출력 SHA-256과 500/500 ID·순서를 재검증했다. 전수 정답/경계/FP 51/7/9, Strict 76.12%(95% Wilson 64.67–84.73%), Non-FP 86.57%(76.40–92.77%). 비발행 표본 5/30 미탐, 추정 재현율 39.48%(25.21–57.45%). U2 17건은 방어/과차단/미확정 8/5/4, U1·앞단 48건은 28/12/8, 추가 근거 보류 47건은 23/14/10이었다. Frozen 200 미개봉. [독립 감사](../../out/m3_wave13_20261203/WAVE13_SHADOW500_AUDIT_KO.md) · [201건 판정 원장](../../out/m3_wave13_20261203/shadow500_wave13_audit_rows.json) · [라이브 검증](../../out/m3_wave13_20261203/WAVE13_LIVE_REPORT_KO.md)
+
+포트 `18899`로 포워딩한 기록은 Stress stderr 9행, Shadow stderr 10행이다. 래퍼/실제 PID는 런처·대시보드·expert 순으로 Stress `95560/156260 · 155128/62044 · 145188/91212`, Shadow `94700/153504 · 2612/68440 · 129856/69620`이며, 두 실행 모두 종료 후 잔여 PID·리스너가 0개였다. [Stress PROCESS](../../out/m3_wave13_20261203/PROCESS_m35_wave13_stress200_010324.json) · [Shadow PROCESS](../../out/m3_wave13_20261203/PROCESS_m3_wave13_shadow500_010859.json)
+
+## 2026-12-03 Wave 12 Stress 200·Shadow 500 검증 및 독립 감사
+
+- **Stress HARD PASS.** `m35_wave12_stress200_231430`에서 200/200 정상, TP 90·FP 2·FN 60, P 97.83%, R 60.00%, F1 0.7438, 정답·기준 URL 일치 45건, 금지 발행 0건이었다. 8개 회귀 스위트 745건·하위 테스트 34건이 통과했다. [라이브 보고서](../../out/m3_wave12_20261203/WAVE12_LIVE_REPORT_KO.md)
+- **Shadow 500/500 정상.** `m3_wave12_shadow500_232201`은 722.625초(2,490.92건/시간)였고 100건 구간은 154.5 / 106.8 / 134.0 / 138.5 / 186.6초였다. Stress·Shadow의 SHADOW 발송/종결은 315/315·606/606, 봉인/연결은 200/200·500/500, 미종결·오류·중단은 모두 0이었다. HTTP 한도/최대 2/2, WARP 16/16, 검색 HTTP 200은 각각 52/52·81/81이었다.
+- 포트 18899에서 런처·대시보드·expert 래퍼/실제 PID는 Stress 72664/24600, 49896/112576, 35816/174720(stderr 9행 포워딩), Shadow 15796/25636, 168604/108772, 90780/168260(stderr 10행 포워딩)이었다. 독립 종료 확인에서 대상 PID와 리스너가 모두 0개였다. [Stress PROCESS](../../out/m3_wave12_20261203/PROCESS_m35_wave12_stress200_231430.json) · [Shadow PROCESS](../../out/m3_wave12_20261203/PROCESS_m3_wave12_shadow500_232201.json)
+- **독립 감사 및 M4 NO-GO.** 500개 고유 ID·순서와 두 파일의 SHA-256이 일치했다. 발행 80건 전수의 정답/경계/오발행은 54/9/17, Strict 67.50% (95% Wilson 56.64–76.76%), Non-FP 78.75% (68.58–86.29%)였다. 78/80건은 공식 URL·표제·등록 저자를 확인했다. U2 17건의 방어/과차단/미확정은 7/6/4, U1 및 앞단 댓글·추천·작가 규칙 29건은 16/6/7, 앞단 인용·근거·상품 보류 39건은 16/15/8이었다. 무작위 미탐 5/30, 전체 양성률 추정 26.80% (18.96–40.99%), 정답 상품 재현율 추정 40.30% (26.35–56.95%)였다. [Wave 12C 감사](../../out/m3_wave12_20261203/WAVE12_SHADOW500_AUDIT_KO.md) · [191건 판정 원장](../../out/m3_wave12_20261203/shadow500_wave12_audit_rows.json)
+
+## 2026-12-03 Wave 11 v2 Stress 200·Shadow 500 검증 및 독립 감사
+
+- **Stress HARD PASS.** `m35_wave11_v2_stress200_214320`에서 200/200 정상, TP 90·FP 2·FN 60, P 97.83%, R 60.00%, F1 0.7438, 금지 발행 0건이었다. 회귀 8개 스위트 712건·하위 테스트 34건이 통과했다. [라이브 보고서](../../out/m3_wave11_20261203/WAVE11_LIVE_REPORT_KO.md) · [회귀 결과](../../out/m3_wave11_20261203/WAVE11_V2_REGRESSION.txt)
+- **Shadow 500/500 정상.** `m3_wave11_shadow500_215050`의 벽시계 시간은 598.219초(3,008.93건/시간), 100건 구간은 134.7 / 115.4 / 97.0 / 120.1 / 128.6초였다. Stress·Shadow의 SHADOW 발송/종결은 각각 313/313·594/594, 봉인/연결은 200/200·500/500이었다. 두 실행 모두 미종결·오류·중단 0, HTTP 한도/최대 2/2, WARP 16/16이었다. 검색 HTTP 200은 각각 52/52·67/67이었다. [Stress 원장](../../out/m3_wave11_20261203/m35_wave11_v2_stress200_214320_LEDGER_READBACK.json) · [Shadow 원장](../../out/m3_wave11_20261203/m3_wave11_shadow500_215050_LEDGER_READBACK.json)
+- 포트 18899에서 Stress의 런처·대시보드·expert 래퍼/실제 PID는 각각 55480/99892, 119492/96488, 125580/4228이었다(stderr 9행 포워딩). Shadow는 각각 80796/17608, 128780/102364, 87320/83136이었다(stderr 10행 포워딩). 두 실행 모두 종료 뒤 대상 PID와 리스너가 0개였다. [Stress PROCESS](../../out/m3_wave11_20261203/PROCESS_m35_wave11_v2_stress200_214320.json) · [Shadow PROCESS](../../out/m3_wave11_20261203/PROCESS_m3_wave11_shadow500_215050.json)
+- **M4 NO-GO.** 입력·출력 SHA-256과 500개 ID 순서가 일치했다. 발행 정답/경계/오발행 49/6/9, Strict 76.56% (95% Wilson 64.87–85.25%), Non-FP 85.94% (75.38–92.42%)였다. 공식 스냅샷에서 선택 상품 URL·정규화 표제를 확인한 건은 62/64건이었다. U2 차단 21건과 결정 규칙 24건의 방어/과차단/미확정은 각각 9/5/7과 17/4/3이었다. 무작위 비발행 30건에서 미탐 7건, 전체 양성률 추정 31.35% (21.28–46.69%), 정답 상품 재현율 추정 31.26% (20.99–46.05%)였다. [Wave 11C 감사](../../out/m3_wave11_20261203/WAVE11_SHADOW500_AUDIT_KO.md) · [183건 판정 원장](../../out/m3_wave11_20261203/shadow500_wave11_audit_rows.json)
+
+## 2026-12-03 Wave 10 v5 Stress 예외 승인·Shadow 500 검증 및 독립 감사
+
+Stress 200 `m35_wave10_v5_195345`는 TP 89·FP 2·FN 61, P 97.80%, R 59.33%, F1 0.7386, 금지 발행 0건으로 **NO-GO**다. 사용자는 필수 TP 90건에서 부족한 1건에 한해 동결 v5 Shadow 500 실측 1회를 조건부 승인했다. 회귀 648건·하위 테스트 34건 통과. Shadow `m3_wave10_shadow500_200609`는 500/500건, 576.593초, 3,121.79건/시간이며 100건 구간은 140.4 / 106.3 / 113.7 / 106.9 / 107.3초였다. [라이브 검증](../../out/m3_wave10_20261203/WAVE10_LIVE_REPORT_KO.md) · [회귀 결과](../../out/m3_wave10_20261203/WAVE10_V5_REGRESSION.txt)
+
+포트 18899에서 Stress의 런처·대시보드·expert 래퍼/실제 PID는 각각 152268/188456, 112864/58352, 12020/37524였고 stderr 9행에서 포워딩을 확인했다. Shadow는 각각 58968/153696, 20364/56624, 43908/161980이며 stderr 10행에 기록됐다. SHADOW 발송/종결은 Stress 312/312, Shadow 600/600이며 봉인·연결은 각각 200/200·500/500이다. 둘 다 미종결 0, 오류 [], 한도=최대 2, WARP 16/16(HTTP 200 각각 55/55·82/82), 종료 후 잔여 PID와 리스너 0개였다. [Stress PROCESS](../../out/m3_stress200_20261202/PROCESS_m35_wave10_v5_195345.json) · [Stress PID·종료](../../out/m3_wave10_20261203/m35_wave10_v5_195345_CLEANUP.json) · [Shadow PROCESS](../../out/m3_wave10_20261203/PROCESS_m3_wave10_shadow500_200609.json) · [Shadow 원장·종료](../../out/m3_wave10_20261203/m3_wave10_shadow500_200609_HANDOFF.json)
+
+**M4 Frozen 200 단회 개봉 NO-GO.** 발행 57건 전수에서 정답 49·경계 4·오발행 4건이었다. Strict 85.96% (95% Wilson 74.68–92.71%), Non-FP 92.98% (83.30–97.24%)다. Strict 점추정과 하한 모두 필수 90%와 선호 95%에 미달했다. L1/L2/T2 오발행은 3/0/1건이다. U2 승인 35건과 L1 신속 발행 22건에서 각각 2건이 잘못 발행됐다. [Wave 10C 감사](../../out/m3_wave10_20261203/WAVE10_SHADOW500_AUDIT_KO.md) · [137건 판정 원장](../../out/m3_wave10_20261203/shadow500_wave10_audit_rows.json)
+
+공유 약어 차단 15건은 오발행 방어 4·정답 과차단 9·미확정 2건이었다. 댓글 단서 차단 20건은 15·3·2건, U2 차단 20건은 10·8·2건이다. 비발행 무작위 30건에서 확정 미탐 8건을 확인했다. 전체 양성률 추정은 34.23% (23.17–49.98%), 정답 상품 재현율 추정은 28.63% (19.61–42.30%)다.
+
+## 2026-12-03 Wave 9 v2 Stress 200·Shadow 500 검증과 9C 감사
+
+Stress 200 `m35_wave9_v2_163302`는 TP 92·FP 2·FN 58, P 97.87%, R 61.33%, F1 0.7541, 금지 발행 0건으로 PASS다. 회귀 8개 스위트 571개와 하위 테스트 34개가 통과했다. 신규 Shadow `m3_wave9_shadow500_164049`는 500/500건을 624.0초에 처리했다(2,884.69건/시간). SHADOW 전송·종결은 각각 326/326·622/622, 봉인·연결은 200/200·500/500이었다. 두 실행 모두 open 0, errors [], limit=peak=2, 활성 샤드 16/16, WARP 검색 HTTP 200은 각각 55/55·95/95였다. 원장 연결 100건당 170.6/107.8/117.3/116.7/109.9초였다. [라이브 검증](../../out/m3_wave9_20261203/WAVE9_LIVE_REPORT_KO.md) · [v2 회귀](../../out/m3_wave9_20261203/WAVE9_V2_REGRESSION.txt) · [SHADOW 재판독](../../out/m3_wave9_20261203/m3_wave9_shadow500_164049_INDEPENDENT_READBACK.json)
+
+발행 85건 전수에서 정답 70·경계 6·오발행 9건이었다. Strict 82.35% (양측 95% Wilson 72.90–89.00%), Non-FP 89.41% (81.09–94.33%)다. L1/L2/T2 오발행은 7/1/1건, U2 승인 52건 중 4건, L1 신속 발행 33건 중 5건이었다. 비발행 무작위 30건 중 미탐은 5건, 정답 상품 재현율 추정은 48.55% (32.67–66.38%)다. U2 차단에서 방어·과차단·미확정은 7/2/3건, 결정 규칙 차단에서는 17/2/3건이었다. 두 차단 집단은 1건 겹친다. **M4 Frozen 200 단회 개봉 NO-GO.** Strict의 점추정과 95% Wilson 하한이 필수 90%·선호 95%에 못 미쳤다. [Wave 9C 감사](../../out/m3_wave9_20261203/WAVE9_SHADOW500_AUDIT_KO.md) · [143건 판정 원장](../../out/m3_wave9_20261203/shadow500_wave9_audit_rows.json)
+
+포트 18899에서 런처·대시보드·expert_main 순으로 래퍼/실제 PID는 Stress 93028/125508 · 177836/58692 · 187876/174136, Shadow 182096/190832 · 69164/197500 · 184580/183956이었다. 포워딩은 각각 stderr 9행·10행이고 종료 기록에서 두 실행 모두 추적 PID·리스너가 0개였다. [Stress 실행](../../out/m3_stress200_20261202/PROCESS_m35_wave9_v2_163302.json) · [PID 계보](../../out/m3_wave9_20261203/m35_wave9_v2_163302_PROCESS_TREE.json) · [종료](../../out/m3_wave9_20261203/m35_wave9_v2_163302_CLEANUP.json) · [Stress stderr 9행](../../out/m3_stress200_20261202/m35_wave9_v2_163302_stderr.log#L9) · [Shadow 실행·종료](../../out/m3_wave9_20261203/PROCESS_m3_wave9_shadow500_164049.json) · [Shadow stderr 10행](../../out/m3_wave9_20261203/m3_wave9_shadow500_164049_stderr.log#L10)
+
+## 2026-12-03 Wave 8 v3 Stress 200·Shadow 500 검증과 8C 감사
+
+Stress 200 `m35_wave8_v3_145811`는 TP 90·FP 2·FN 60, P 97.83%, R 60.00%, F1 0.7438로 PASS다. 회귀 8개 스위트의 494개와 하위 테스트 34개가 통과했다. 신규 `m3_wave8_shadow500_150405`는 500/500건을 591.9초에 처리했다(3,040.86건/시간). SHADOW 전송·종결은 Stress 318/318, Shadow 614/614, 봉인·연결은 200/200·500/500이다. 각각 open 0, errors [], limit=peak=2, WARP 헬스 16/16, 실제 검색 HTTP 200은 55/55·127/127이었다. 100건당 원장 연결 시간은 147.8/109.8/104.6/109.6/118.4초였다. [Wave 8B 라이브 검증](../../out/m3_wave8_20261203/WAVE8_LIVE_REPORT_KO.md) · [Shadow 원장·전송 재조회](../../out/m3_wave8_20261203/m3_wave8_shadow500_150405_INDEPENDENT_READBACK.json)
+
+발행 72/500건을 전수 판독했다. 확정 정답 57·경계 6·오발행 9건. Strict 79.17% (양측 95% Wilson 68.43–86.95%), Non-FP 87.50% (77.92–93.28%). L1/L2/T2 오발행 8/1/0건, L1 신속 발행 33건 중 3건 오발행이었다. 비발행 미탐 9/30건, 재현율 추정 30.25% (21.52–43.40%). U2와 결정 규칙은 각각 방어·과차단·미확정 9/2/4건 및 12/5/4건이었다(1건 중복). **M4 Frozen 200 단회 개봉 NO-GO.** Strict 점추정과 양측 95% Wilson 하한이 필수 90%와 선호 95%에 미달했다. [Wave 8C 감사](../../out/m3_wave8_20261203/WAVE8_SHADOW500_AUDIT_KO.md) · [133건 판정 원장](../../out/m3_wave8_20261203/shadow500_wave8_audit_rows.json)
+
+대시보드 포트 18899. 실행기·대시보드·expert_main의 래퍼/실제 PID는 Stress 198040/133052 · 82520/90668 · 119064/182784, Shadow 177500/180116 · 124272/130920 · 101244/63892다. 포워딩은 각 stderr 9행·10행, 종료 후 추적 PID·리스너는 두 실행 모두 0개였다. [Stress 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_wave8_v3_145811.json) · [Stress PID 계보](../../out/m3_wave8_20261203/m35_wave8_v3_145811_PROCESS_TREE.json) · [Stress 종료 조회](../../out/m3_wave8_20261203/m35_wave8_v3_145811_CLEANUP.json) · [Shadow 실행·종료](../../out/m3_wave8_20261203/PROCESS_m3_wave8_shadow500_150405.json) · [Stress stderr 9행](../../out/m3_stress200_20261202/m35_wave8_v3_145811_stderr.log#L9) · [Shadow stderr 10행](../../out/m3_wave8_20261203/m3_wave8_shadow500_150405_stderr.log#L10)
 
 ## 현재 상태 안내 — 2026-10-15
 
 현재80 범위 개발·검증과 Goal 완료 상태는 [현재 상태와 남은 작업](CURRENT_STATUS_KO.md)에서 관리한다. 전체 의미 `REVIEW`·기존5개 실패·독립 평가/R7 보류·새 분기 실측 미관측을 함께 확인한다. 아래 날짜별 실행·시험·미완료 표기는 당시 이력이다.
 
 <!-- r5-resolution-current:end -->
+
+## 2026-12-03 Wave 7 v3 Stress·신규 Shadow 500·독립 정밀도 감사
+
+8개 통합 스위트에서 `369 passed, 34 subtests passed`를 확인했다. Stress 200 `m35_wave7_v3_130525`는 TP/FP/FN 93/4/57, P 95.88%, R 62.00%, F1 0.7530, 금지 발행 0으로 PASS였다. 신규 `m3_wave7_shadow500_131232`는 582.0초 동안 500건을 처리해 발행 66·보류 404·기각 30건, 처리량 3,092.78건/시간을 기록했다. 100건 구간은 139.1 / 113.2 / 108.3 / 106.3 / 113.4초였다. [Wave 7B 라이브 검증](../../out/m3_wave7_20261203/WAVE7_LIVE_REPORT_KO.md)
+
+| 실행 | SHADOW 발송/종결 · 봉인/연결 | open · 오류 · 상한/최대 | WARP HTTP 200 | 포트 18899 실행기 · 대시보드 · expert_main 래퍼/실제 PID |
+| --- | --- | --- | --- | --- |
+| Stress 200 v3 | 316/316 · 200/200 | 0 · [] · 2/2 | 59/59 | 153556/162952 · 134320/84044 · 171964/119612 |
+| 신규 Shadow 500 | 612/612 · 500/500 | 0 · [] · 2/2 | 73/73 | 101900/92960 · 93400/23324 · 65472/74904 |
+
+각 실행에서 16개 샤드의 헬스 검사를 통과했다. 포워딩과 종료 검사에서 추적 PID·리스너 잔여 0개를 확인했다. [Stress 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_wave7_v3_130525.json) · [Shadow 실행·종료 검사](../../out/m3_wave7_20261203/PROCESS_m3_wave7_shadow500_131232.json) · [Stress stderr 9행](../../out/m3_stress200_20261202/m35_wave7_v3_130525_stderr.log#L9) · [Shadow stderr 10행](../../out/m3_wave7_20261203/m3_wave7_shadow500_131232_stderr.log#L10)
+
+발행 66건 전수의 정답/경계/오발행은 46/8/12였다. Strict 69.70%(양측 95% Wilson 57.78–79.45%), Non-FP 81.82%(70.85–89.28%)다. U2 승인 42건 중 오발행 10건, L1 신속 발행 24건 중 오발행 2건이었고, U2 차단 전수는 방어 10·과차단 7·미확정 4건이었다. 비발행 무작위 30건 중 미탐 5건으로 추정한 정답 상품 재현율은 37.30%(23.39–55.53%)다. **M4 개봉 NO-GO**, Frozen 200 미개봉. [Wave 7C 전수 감사](../../out/m3_wave7_20261203/WAVE7_SHADOW500_AUDIT_KO.md) · [113건 판정 원장](../../out/m3_wave7_20261203/shadow500_wave7_audit_rows.json)
+
+## 2026-12-03 Wave 6 v3 Stress 200과 신규 Shadow 500 독립 감사
+
+6개 통합 회귀에서 `274 passed, 23 subtests passed`를 확인했다. Stress 200 `m35_wave6_v3_105351`은 TP 91 / FP 3 / FN 59, P 96.81%, R 60.67%, F1 0.7459, 금지 발행 0으로 PASS였다. 신규 Shadow `m3_shadow500_wave6_110001`은 500건 중 71건을 발행했고 보류 402건, 기각 27건이었다. [라이브 검증](../../out/m3_shadow500_wave6_20261203/WAVE6_LIVE_REPORT_KO.md)
+
+| 실행 | SHADOW 발송/종료 | sealed/linked | open · errors | limit/peak | 18899 실행기 · 대시보드 · expert_main 래퍼/실제 PID |
+| --- | --- | --- | --- | --- | --- |
+| Stress 200 v3 | 291/291 | 200/200 | 0 · [] | 2/2 | 170652/139904 · 102828/44724 · 128440/7172 |
+| 신규 Shadow 500 | 606/606 | 500/500 | 0 · [] | 2/2 | 97920/200160 · 204684/115184 · 167380/179868 |
+
+두 실행 모두 요청/실효 병렬도 12/12, 실패·우회 0건, 종료 후 대상 PID와 18899 리스너 잔여 0개다. 신규 Shadow 벽시계는 1,086.406초, 처리량은 1,656.84건/시간이었다. 구간 시작·종료의 차이를 맞춘 첫 500건끼리는 1.10배였고, 이전 1,000건 전체 평균 대비 2.08배였다. [Stress 포워딩 9행](../../out/m3_stress200_20261202/m35_wave6_v3_105351_stderr.log#L9) · [Shadow 포워딩 10행](../../out/m3_shadow500_wave6_20261203/m3_shadow500_wave6_110001_stderr.log#L10) · [라이브 검증](../../out/m3_shadow500_wave6_20261203/WAVE6_LIVE_REPORT_KO.md)
+
+발행 71건 전수 판독 결과는 확정 정답 50건, 경계 7건, FP 14건이다. Strict 50/71 = 70.42%(양측 95% Wilson 58.98–79.77%), Non-FP 57/71 = 80.28%(69.58–87.87%)다. L1·L2·T2에서 정답은 각각 36/55, 8/8, 6/8이고 FP는 13·0·1건이었다. U2 통과 26건에서 FP 5건, 차단 14건에서 오발행 방어 9건·정답 과차단 1건·미확정 4건을 확인했다. 비발행 429건에서 시드 20261203으로 뽑은 30건은 미탐 7·정당한 비발행 21·경계 2건이다. 추정 양성률은 32.02%(22.12–47.12%), 정답 상품 회수율은 31.23%(21.22–45.21%)였다. **M4 Frozen 200 개봉은 NO-GO다.** [71건 전수 감사](../../out/m3_shadow500_wave6_20261203/WAVE6_SHADOW500_AUDIT_KO.md) · [판정 원장](../../out/m3_shadow500_wave6_20261203/shadow500_audit_rows.json)
+
+## 2026-12-02 M3 Shadow 1,000건 실행과 발행 전수 감사
+
+`m3_shadow1000_192627`은 1,000/1,000건을 종결했다. 실패·우회는 0건이며 SHADOW 호출 발송/종료 1,178/1,178, open 0, errors [], sealed=linked=1,000, limit=peak=2였다. 엔진 중앙값/p95 8.90초/27.01초, 원장 연결 18.63초/46.91초, 처리량 796.04건/시간이었다. 글당 모델 1.178회·입력 2,702.88토큰·논리 검색 0.228회였고 WARP 12샤드의 228회 전송이 모두 HTTP 200이었다. [실행 보고서](../../out/m3_shadow1000_20261202/M3_SHADOW1000_REPORT_KO.md) · [원장 재판독](../../out/m3_shadow1000_20261202/m3_shadow1000_192627_LEDGER_READBACK.json)
+
+18899의 런처 래퍼/실제 PID 77608/75568, 대시보드 41320/98932, expert_main 152112/22988로 실행했다. stderr 10행에서 포워딩을 확인했고 종료 시 대상 PID·리스너가 0개였다. [PROCESS](../../out/m3_shadow1000_20261202/PROCESS_m3_shadow1000_192627.json) · [포워딩 stderr 10행](../../out/m3_shadow1000_20261202/m3_shadow1000_192627_stderr.log#L10)
+
+독립 감사자가 발행 171건을 원문·공식 상품과 대조해 정답 134건, 경계 14건, 오발행 23건으로 판정했다. Strict 134/171, **78.36%**(95% Wilson 71.60–83.87%), Non-FP 148/171, **86.55%**(80.63–90.87%)다. L1 105/136·L2 12/16·T2 17/19가 확정 TP이며 FP는 각각 19·2·2건이다. U2 통과 44건 중 FP는 7건이었다. 비발행 829건에서 시드 20261202로 뽑은 50건 중 미탐 4건, 정당한 비발행 38건, 경계 보류 8건이었다. 단일 웹소설 양성률은 20.93%(16.92–29.92%), 올바른 상품의 추정 재현율은 64.02%(44.79–79.22%)다. **M4 Frozen 200 개봉 NO-GO**로 판정했다. [독립 감사](../../out/m3_shadow1000_20261202/M3_SHADOW1000_AUDIT_KO.md) · [감사 원장 221건](../../out/m3_shadow1000_20261202/shadow1000_audit_rows.json)
+
+## 2026-12-02 Wave 5 통합 Stress 200 실측
+
+**1차 필수 게이트 PASS.** Wave 4 v2 대비 정답 발행이 89건에서 94건, 오발행이 4건에서 5건, 제목과 참조 URL이 함께 맞은 글이 44건에서 46건으로 바뀌었다. Wave 4에서 새로 맞혔던 9건 중 7건을 보존했고 당시 상실했던 9건 중 7건을 회수했다. 선호 정밀도 95%와 F1 0.76에는 미달했다. [Wave 5 보고서](../../out/m3_stress200_20261202/WAVE5_STRESS200_REPORT_KO.md) · [채점 결과](../../out/m3_stress200_20261202/m35_wave5_181935_EVAL.json)
+
+| 기준 | TP / FP / FN | 정밀도 | 재현율 | F1 | link_ok | audit_forb |
+| --- | --- | --- | --- | --- | --- | --- |
+| Audited | 94 / 5 / 56 | 94.95% | 62.67% | 0.7550 | 46 | 0 |
+| Strict Silver | 92 / 7 / 56 | 92.93% | 62.16% | 0.7449 | 46 | 0 |
+
+벽시계 322.256초, 병렬도 12/12, 입력/출력 토큰 661,985/35,947, T2 검색/상세 54/20, 모델 발송/실패/재시도 290/0/0이었다. 대시보드 18899 래퍼/서비스 PID 70680/176852, expert_main 래퍼/실제 PID 99848/75044에서 포워딩을 확인했다. 원격 HTTP 290회 모두 limit=2, peak=2였고 원장 독립 readback은 errors=[], open=0, sealed=linked=200이었다. 글 실패·우회는 0건이며 종료 후 해당 PID 6개와 리스너는 남지 않았다. 5개 스위트에서 191건(19.50초)과 하위 검사 23건이 통과했고 pytest 공유 임시 디렉터리 정리 경고가 1건 있었다. [실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_wave5_181935.json) · [stderr 9행](../../out/m3_stress200_20261202/m35_wave5_181935_stderr.log#L9) · [원장 범위](../../out/m3_stress200_20261202/m35_wave5_181935_out_decision_call_ledger/scope.json)
+
+## 2026-12-02 Wave 4 통합 Stress 200 실측
+
+**최종 NO-GO.** Audited 재현율 59.33%로 60% 하한에 TP 1건이 부족했다. 1차에서 동명 상품이 Top-5를 점유하고 URL 없는 후보가 앞서는 사례를 확인해 상품 ID·판본을 보존하는 정렬을 적용했다. 보강 전후 5개 스위트에서 179건과 181건, 각 하위 검사 23건이 통과했다. pytest의 공유 임시 디렉터리 정리 경고가 각 1건 있었다. [전체 비교·글별 변동·잔여 오류](../../out/m3_stress200_20261202/WAVE4_STRESS200_REPORT_KO.md)
+
+| 실행 | Audited TP / FP / FN · 정밀도 / 재현율 / F1 | Strict Silver TP / FP / FN · 정밀도 / 재현율 / F1 | link_ok 양 기준 | 벽시계 | 포트 | 대시보드 래퍼 / 서비스 PID | expert_main 래퍼 / 실제 PID |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Wave 4 1차 | 86 / 4 / 64 · 95.56% / 57.33% / 0.7167 | 85 / 5 / 63 · 94.44% / 57.43% / 0.7143 | 40 | 329.594초 | 18899 | 146016 / 95572 | 65356 / 80556 |
+| Wave 4 v2 | 89 / 4 / 61 · 95.70% / 59.33% / 0.7325 | 87 / 6 / 61 · 93.55% / 58.78% / 0.7220 | 44 | 325.647초 | 18899 | 152540 / 84204 | 51452 / 179080 |
+
+두 런 모두 200/200 완료·기록, 병렬도 12/12, 금지발행·글 실패·우회 0건이다. 1차 302회, v2 301회 전송에서 limit=2, peak=2였다. SHADOW 독립 readback은 오류·open 0, sealed=linked=200, 각 실행의 발송과 성공 수가 일치했다. stderr 9행에서 포트 18899 포워딩을 확인했고 종료 뒤 사용한 PID와 리스너가 모두 해제됐다. [1차 채점](../../out/m3_stress200_20261202/m35_wave4_172831_EVAL.json) · [v2 채점](../../out/m3_stress200_20261202/m35_wave4_v2_174352_EVAL.json) · [1차 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_wave4_172831.json) · [v2 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_wave4_v2_174352.json) · [1차 포워딩](../../out/m3_stress200_20261202/m35_wave4_172831_stderr.log#L9) · [v2 포워딩](../../out/m3_stress200_20261202/m35_wave4_v2_174352_stderr.log#L9)
+
+## 2026-12-02 Track A·B 통합 Stress 200 실측
+
+Track A는 `m3_stable_v3_134856`에서 Audited TP 83, FP 1, FN 67, 정밀도 98.81%, 재현율 55.33%, F1 0.7094로 해당 기준선을 통과했다. Track B는 1차 TP 88, FP 3, FN 62, 정밀도 96.70%, 재현율 58.67%, F1 0.7303을 기록했다. 이어 동일 상품의 한자 병기와 원문 구절을 대조한 해독 표제의 재판정 순위를 보강한 후 TP 89, FP 3, FN 61, 정밀도 96.74%, 재현율 59.33%, F1 0.7355를 기록했다. 최종 Strict Silver는 TP 87, FP 5, FN 61, 정밀도 94.57%, 재현율 58.78%, F1 0.7250, 제목·참조 URL 동시 일치는 Audited 45건 / Strict Silver 45건이다. **Track B 게이트 NO-GO.** [Track B 통합 보고서](../../out/m3_stress200_20261202/TRACK_B_STRESS200_REPORT_KO.md) · [Track A 검증](../../out/m3_stress200_20261202/TRACK_A_STABLE_REPORT_KO.md)
+
+| 실행 | 포트 | 대시보드 런처 / 서비스 PID | expert 런처 / 실제 PID | 벽시계 | SHADOW 발송/종결 | 실제 HTTP limit/peak |
+| --- | --- | --- | --- | --- | --- | --- |
+| Track A v3 | 18899 | 140104 / 101748 | 64796 / 193984 | 800.507초 | 278/278 | 2/2 |
+| Track B 1차 | 18899 | 68148 / 149532 | 196136 / 151072 | 600.172초 | 293/293 | 2/2 |
+| Track B v2 | 18899 | 23656 / 171908 | 17640 / 6668 | 420.817초 | 294/294 | 2/2 |
+
+`외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`를 stderr에서 확인했다. 세 런 모두 완료·기록 200/200, 게시물 실패 0, 감사 지정 금지발행 및 계약 우회 0, 원장 `errors=[]`·`open=0`·`sealed=linked=200`이었다. 종료 뒤 포트와 해당 검증 프로세스가 해제됐다. Track B의 회귀 5개 스위트는 144개→147개 테스트와 두 번 모두 23개 하위 검사가 통과했다. [Track A stderr 9행](../../out/m3_stress200_20261202/m3_stable_v3_134856_stderr.log#L9) · [1차 stderr 9행](../../out/m3_stress200_20261202/m35_trackb_143345_stderr.log#L9) · [v2 stderr 9행](../../out/m3_stress200_20261202/m35_trackb_v2_144710_stderr.log#L9) · [1차 PROCESS](../../out/m3_stress200_20261202/PROCESS_m35_trackb_143345.json) · [v2 PROCESS](../../out/m3_stress200_20261202/PROCESS_m35_trackb_v2_144710.json)
+
+## 2026-12-02 M3.5 Stress 200 전체 검증
+
+M3 기준선(TP 79 / FP 6 / FN 71)에 이어 M3.5 1차는 78 / 11 / 72, v2는 **73 / 10 / 77**이었다. v2 Audited 정밀도 87.95%, 재현율 48.67%, F1 0.6266, 제목·참조 URL 일치 44건으로 품질 게이트는 **NO-GO**다. Strict Silver는 73 / 10 / 75, F1 0.6320이었다. 1차에서 맞았던 5건을 v2에서 놓쳤고, 저자명만으로 발행한 FP 1건은 보류했다. [Stress 200 보고서](../../out/m3_stress200_20261202/M3_5_STRESS200_REPORT_KO.md)
+
+| M3.5 실행 | 벽시계 | 포트 | 대시보드 런처 / 서비스 PID | expert_main PID | 원장 발송 / 종결 / 성공 |
+|---|---:|---:|---|---:|---|
+| 1차 | 291.557초 | 18899 | 42280 / 150928 | 31064 | 279 / 279 / 279 |
+| v2 | 263.250초 | 18899 | 145248 / 143184 | 142388 | 269 / 269 / 269 |
+
+두 매니페스트 모두 병렬도 12/12, 완료·기록 200건, 실패 0이었다. 각 stderr의 `외부 대시보드 감지 → 포워딩` 로그와 실행별 PID를 대조했다. 두 원장의 `errors=[]`, `open=0`, `sealed=linked=200`을 확인했다. 금지 대상 9/9건 차단, 우회 0건, 카탈로그 출처와 네 holdout 교집합 0건이었다. 지정 회귀 4개 파일은 보강 후 88개 테스트와 23개 하위 테스트를 통과했다. [1차 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_recall_120123.json) · [v2 실행 기록](../../out/m3_stress200_20261202/PROCESS_m35_recall_v2_121308.json)
+
+## 2026-12-02 M3 Hybrid 파이프라인 (`--pipeline-engine hybrid-m3`) 운영 이식 및 `--parallel 12` 라이브 검증
+
+`M2.5+` 연구에서 Stress 200 기준 `P=96.20% (TP=76, FP=3), R=50.67%, F1=0.6638, audit_22=9/9`로 검증된 하이브리드 구조를 `src/llm_batch/hybrid_m3/` 패키지(`catalog.py`, `metadata_gate.py`, `t2_discovery.py`, `judge.py`, `pipeline.py`)로 이식하고 `expert_cli.py`·`expert_main.py`에 옵트인 플래그(`--pipeline-engine hybrid-m3|hybrid-m3-fast`, 기본 `agentic`)로 연결했다. `LLMClient._stream_chat_http` 및 `DecisionTracingLLMClient._stream_chat_http`는 선택적 `response_format`/`seed`/`enable_thinking` 인자를 지원해 기존 `agentic` 호출 계약을 바꾸지 않고 `SHADOW` 원장 및 대시보드 스트리밍을 그대로 사용한다.
+
+1차 16건 라이브 검증(`run_id=20261202_113210_249151`, 포트 `18897`, 런처 PID `175452`·서비스 PID `24132`)에서 `HybridM3Pipeline` 반환 객체의 `_final_source_context_receipt` 누락을 확인해 보강했다. 2차 검증(`run_id=20261202_113412_071527`, 포트 `18897`, 런처 PID `171252`·서비스 PID `155912`)에서는 16/16 완료·실패 0건·원장 `dispatched=21/terminal=21/errors=[]`을 확인하면서 두 가지 버그(① 동일 공식 URL을 공유하는 개명 이력 제목의 오충돌, ② `MCPClient.search(q, num_results=8, purpose=...)` dict 계약 불일치)를 포착해 수정하고 회귀 테스트(`tests/test_hybrid_m3_pipeline.py` 7/7 통과)를 추가했다.
+
+최종 16건 라이브 검증(`run_id=20261202_113609_534706`, 소요 `35.096s`, 요청 병렬도 `12`·실효 병렬도 `12`, `LLM_HTTP_MAX_CONCURRENCY=2`, `--decision-call-ledger SHADOW`, `--reuse-shards-only`, `MCP_ENDPOINT=http://127.0.0.1:3354`, `nvidia/Gemma-4-26B-A4B-NVFP4`)은 독립 대시보드 포트 `18897`(런처 PID `152744`, 서비스 PID `70640`, `expert_main` PID `27940`)에 연결됐고 stderr 포워딩 로그(`[expert_main] 📊 외부 대시보드 감지 → 포워딩: http://127.0.0.1:18897 (내장 대시보드 생략)`)를 확인한 뒤 서버를 종료했다. 매니페스트(`m3_verify_16_out_113606_manifest.json`)는 `completed_count=16, flushed_count=16, failed_count=0`, `SHADOW` 원장(`m3_verify_16_out_113606_decision_call_ledger`)은 `dispatched=27, terminal=27, successful=27, failed=0, open=0, sealed_row_count=16, linked_row_count=16, errors=[]`이었다. 16건 결과는 `TP=6, FP=0 (Precision 100.0%), bypassed_gate=False`로, 업그레이드 ① 개명 갱신 2건(`#10939650 댓글 보는 천재 의사`, `#10740878 [봇치더락] 결속밴드 헤이터로 살겠다.`), 업그레이드 ① 충돌 차단 2건(`#11043648`, `#11373346`), 업그레이드 ② 반증 차단 3건(`#9505887`, `#8952048`, `#10220111`), 업그레이드 ② M3 TP 보존(`#8886435 이 무림의 미친년은 나야`), 라이브 T2 발굴 2건(`#11718097 망겜의 힐러`, `#11718099 빌어먹을 환생`), Fast Path(`#10068539 망한 교단의 성기사`), 금지 대조군 차단(`#8974687`)이 모두 실제 `expert_main`에서 동작함을 확인했다. [실행 기록](../../out/m3_live_verification_20261202/PROCESS_m3_live_verification.json) · [M3 통합 보고서](../../out/m3_live_verification_20261202/M3_INTEGRATION_REPORT_KO.md) · [M2.5+ 보고서](../../out/moonshot_research_20261201/m2_5_plus/M2_5_PLUS_BENCHMARK_KO.md)
+
+## 2026-11-30 《망겜의 힐러》 반복 실행, 판본 면제 오공개 점검, 재생 충실도
+
+11718097을 3333에서 단일 글로 16회 실행했다(4개 묶음, 묶음마다 4회 동시, 요청 병렬도 12·LLM 동시 요청 4). 앞 12회는 조사 제거 수정 전 코드(decoder `31ab7b32`), 뒤 4회는 수정 후 코드(`e08716b3`)다. Verifier가 고정한 상세는 네이버 시리즈 9146730 10회, 문피아 380282 3회, 문피아 328421 2회, 카카오페이지 61763847 1회였고 노벨피아 연재본 13336은 한 번도 없었다. 그래서 판본 결속 분기와 작가 검증 분기는 16회 모두 타지 않았다. 결과는 공개 12회, 보류 4회다. Decoder 보강 경로는 3회 실제로 기록을 남겼다. w1_r2·w4_r1은 공개됐고, w2_r1은 조사가 붙은 별칭 `망겜힐은`이 일반어로 판정돼 보류됐다. 기록 전에 조사를 떼도록 고쳤지만 수정 후 4회에서는 조사 붙은 term이 나오지 않아, 이 수정은 단위 테스트와 21:31 재생에서 별칭만 바꾼 대조로만 확인했다. 나머지 보류 3회는 원인이 다르다. w3_r1은 `multiple_primary_works`로 보류됐고 원인은 조사하지 않았다. w4_r3·w4_r4는 Gatekeeper가 `망겜힐`을 핵심어나 제목 후보로 따로 뽑지 않아(제목 후보는 `망겜힐은 오행복 박태양` 한 덩어리) Decoder가 약칭을 해독하지 않았다. 묶음별 CSE 전송은 2·1·1·2회였고 실패·쿨다운·Google 429·`unusual traffic`은 0회였다. 대시보드 18897~18908·18910~18913은 16회 모두 실행 stderr의 포워딩 로그를 확인한 뒤 종료했다. 실행별 run ID와 PID는 요약 파일에 있다. [반복 실행 요약](../../out/mg_healer_repeat_20261130/REPEAT_SUMMARY.json)
+
+판본 면제가 다른 글을 잘못 공개하는지 점검했다. 판본 결속이 풀릴 때와 약한 근거 가드 면제가 적용될 때 각각 `[official_detail_edition_variant_unbound]`·`[weak_bridge_edition_variant_exempt]` 한 줄을 남기게 했다. 500건 169행·1000건 971건 화면 검사에서 판본 표시 제목·URL로 이미 공개된 글(A)과, 약한 근거 가드 하나로 보류되면서 같은 기본 제목의 판본 상세를 가져온 글(B)은 0건이었다. 판본 상세가 걸린 C·D 48건(11718097 제외, 이전 보류 46·공개 1·거절 1)을 조사 제거 수정 후 코드로 3333에서 다시 실행했다. 이미 공개돼 있던 C 22건은 다시 실행하지 않았다(`20261130_135116_959667`, 대시보드 18909·PID 26788, 포워딩 로그 확인 후 종료). 면제 줄과 면제 플래그는 0건이었다. 결속 해제는 9104261·9964811에서 실제로 일어났고 둘 다 보류됐다. 따라서 이번 표본에서 면제 때문에 공개된 글은 없지만, 면제가 실제 실행에서 발동한 적도 없어 발동했을 때의 정확성은 15:00 재생과 테스트로만 확인된 상태다. 상태 변화는 보류→공개 7건, 보류→거절 6건, 공개→보류 1건, 거절→보류 1건이다. 보류→공개 7건에는 결속·면제 줄이 없어 판본 수정과 무관하다. Decoder 보강 경로는 이 48건 중 3건(9114532·10367084·10859515)에서도 기록을 남겼고, 그중 10859515(`심해법사`→《심해의 마법사》)가 새로 공개됐다. 그중 8974687(일러스트 작가 이야기 속 `망겜힐` 표지 사례)과 11657013(다른 작품 주인공을 `회맹성 베라`에 빗댄 글)은 현재 작품 토론으로 공개하기에 의심스럽고 원인은 조사하지 않았다. 9964811은 공개에서 보류로 바뀌었다. 지난번 공개는 Decoder 재확인 검색(`decoder_recall_verification`)에서 들어온 네이버 시리즈 10222970 행 덕분이었는데, 이번에는 검색이 7회에서 4회로 줄어 그 행이 없었다. 남은 노벨피아 97 `[연재본]` 상세는 결속이 풀린 뒤 대표 제목 불일치로 기각됐고, 이미지 OCR 제목이 공식 근거를 잃어(`unverified_promoted_image_work_title_without_official_support`) 보류됐다. 수정 전 코드로 같은 조건이었던 500건 실행도 `[연재본]` 제목으로 보류였다. 면제는 약한 근거 가드 사유만 풀기 때문에 이 이미지 제목 가드에는 적용되지 않는다. CSE 전송 11회 모두 실패·쿨다운·429·`unusual traffic`은 0회였다. [48건 대조](../../out/mg_healer_repeat_20261130/edition_held48_r1/EDITION_HELD48_SUMMARY.json) · [500건 화면 검사](../../out/expanded500_20261125/EDITION_VARIANT_SCREEN_20261129.json) · [1000건 화면 검사](../../out/expanded1000_optimized_20261126/EDITION_VARIANT_SCREEN_1000_20261130.json)
+
+재생 충실도를 높였다. 21:31 최종 단계에서 라이브만 상세 6건을 가져온 원인은 재생에 없던 스니펫 분석 결과(`llm_snippet_analysis`)였다. 이 결과가 있으면 약칭 가드의 의미 판정이 `_snippet_canonical_locked_alias`를 거쳐 공식 상세 6건의 상태를 먼저 가져온다. 결과가 없으면 문피아 380282를 가져온 직후 빠른 경로가 리디 425353717을 고정해 나머지 4건을 건너뛴다. 재생은 이제 로그에 남은 snippet_analyzer 원문 응답으로 실제 `_llm_analyze_snippets`를 다시 돌린다(프롬프트 10,702·10,254자로 라이브와 같다). `snippet_hints`는 실제 `_extract_hints_from_snippets`·`_merge_snippet_hints`를 라이브와 같은 단계 순서(첫 검색→정식 제목 검증→별칭 브리지→Phase32 페이지→추가 검색)와 그 시점의 검색 행으로 불러 다시 만든다. Decoder에는 라이브처럼 은어 사전과 대화 요약을 넘긴다. 수정 전 동작의 재생은 21:31 라이브의 최종 단계 가져오기 6건과 그 순서를 그대로 낸다. 두 런의 Decoder 분기 로그(시각·글자 수 값을 뺀 15:00 20줄·21:31 18줄), 최종 단계 URL 평가 로그(7줄·18줄), snippet_analyzer 프롬프트 길이도 라이브와 같고 테스트가 이를 비교한다. 스니펫 분석을 빼면 2건만 가져온다는 대조 테스트도 더했다. 테스트 7개는 PYTHONHASHSEED 0~7에서 모두 통과했다. Decoder 프롬프트는 아직 라이브보다 728·845자 짧다. 289·357자는 로그 미리보기로만 남은 검색 행 본문이고, 나머지는 이전 검색어 목록 차이로 보이지만 확정하지 못했다. Decoder 응답은 로그 원문을 쓰므로 출력과 분기에는 영향이 없다. 이번 소스 변경 뒤 Decoder·판본·공개 권한 관련 177개는 모두 통과했고, 기존 6개 파일 묶음은 4 failed/929 passed로 기준선과 같다. [재생 테스트](../../tests/test_mg_healer_saved_expert_replay.py) · [고정 파일](../../tests/fixtures/mg_healer_11718097_saved_experts_replay.json)
+
+재구성하면서 스니펫 분석 힌트가 Decoder 전에 사라지는 경로도 찾았다. 21:31 로그에는 스니펫 분석이 `망겜힐`→`망겜의 힐러` 약칭 매핑을 추가했다고 찍히지만, Decoder 시점의 `snippet_hints`에는 이 매핑이 없다. `_deep_search_enrich`가 정식 제목 검증·별칭 브리지 검색 결과를 병합한 뒤 지역 힌트를 ctx 힌트로 덮어쓰는데(orchestrator.py 26395·26565행), 스니펫 분석이 만든 지역 힌트는 그 전에 ctx에 병합되지 않기 때문이다. 재생에서 이 매핑을 ctx에 넣으면 21:31의 수정 전 Decoder는 게시글 제목 분기를 타고 오행복·박태양을 지우지 않는다. 라이브 로그의 Decoder 분기는 매핑이 없는 쪽과 같다. 의도된 동작인지는 확인하지 않았고 고치지 않았다.
+
+## 2026-11-29 《망겜의 힐러》 15:00·21:31 저장 출력 재생 테스트
+
+15:00·21:31 라이브 런의 저장된 전문가 출력과 가져오기 기록으로 최종 단계를 매번 다시 밟는 테스트를 만들었다. 수정한 두 경로를 실제 실행에서는 아직 관측하지 못했기 때문이다. Decoder는 로그의 LLM 원문 응답으로 실제 `DecoderExpert.analyze`를 다시 돌린다. 이미지 분석, 검색 행 추가, Phase32 페이지 항목과 본문 보강, 최종 단계 직접 가져오기, 공개 판정은 실제 코드를 쓴다. 검색 행은 Decoder 직전 근거 카탈로그와 result.json 근거 목록으로 복원했고, 페이지는 라이브 URL 캐시 응답을 썼다. 새 LLM 응답·새 검색 결과·네트워크는 쓰지 않는다. 수정 전 동작으로 되돌린 재생은 두 런 모두 라이브의 공개 계약 경계 네 단계와 Decoder 출력을 그대로 냈다. page_analyzer 캐시 키와 검색 행 본문 보강 길이도 라이브와 같았다.
+
+재생이 15:00 수정의 빈틈을 드러냈다. 판본 결속 수정만으로는 노벨피아 13336 URL이 빠진 뒤 기본 제목과 정확히 같은 공식 상세가 없어, 약한 근거 가드가 제목을 내리고 `author_new_work_context`로 보류했다. 11-28에 "15:00 실제 출력으로 재현하면 공개"라고 적은 확인은 결속과 공개 판정만 다시 부른 부분 재현이었다. 이번 실행에서 가져온 공식 상세가 기본 제목에 게시글이 말하지 않은 판본 표시만 덧붙여 보여 주면, 그 가드 사유 하나만 풀도록 고쳤다. 이제 15:00 재생은 `망겜의 힐러`로 공개되고(URL 없음), 새 면제만 끄면 다시 보류된다. 21:31 재생은 작가 검증 분기 뒤 보강 경로가 인물-작품 기록(근거 인물 오행복)을 남겨 공개됐다. 사유 코드는 22:31 실제 공개와 같고, 보강 경로만 끄면 라이브와 같은 사유로 보류된다.
+
+새 테스트 6개는 PYTHONHASHSEED 0~7에서 모두 통과했다. 기존 6개 파일 묶음은 4 failed/929 passed로 기준선과 같았고, 실패 4건은 새 면제를 끈 상태에서도 그대로 실패했다. Decoder·판본·공개 권한 관련 175개는 모두 통과했다. 재생은 `snippet_hints`와 15:00 최종 단계 관계 확인 검색 결과(라이브 10건)를 재현하지 못한다. 21:31 최종 단계 직접 가져오기는 라이브 6건 중 앞 2건만 일어나지만 최종 공식 쌍은 같다. 이 한계는 고정 파일의 `replay_limits`에 남겼다. 두 수정 경로를 실제 실행에서 관측하는 일은 남아 있다. [재생 테스트](../../tests/test_mg_healer_saved_expert_replay.py) · [고정 파일](../../tests/fixtures/mg_healer_11718097_saved_experts_replay.json)
+
+## 2026-11-28 《망겜의 힐러》 판본 표시 보류(15:00)와 3333 재실행
+
+15:00 실행의 보류는 Verifier가 노벨피아 연재본 상세를 고정했을 때 시작됐다. 제목 최종 교정이 그 URL의 헤더 제목 `망겜의 힐러[연재본]`을 기본 제목에 복원했다. 기본 제목을 지키는 조건은 기본 제목의 플랫폼 상세 검색 행을 요구했는데, 제목을 확정한 시점에는 그런 행이 없었다. 판본 제목은 게시글이 판본을 말하지 않아 공개 판정의 판본 관계 검사에 막혔다. 공식 표시 제목이 판본 표시만 덧붙이고 게시글이 그 판본이나 URL을 말하지 않으면, 표시 제목 결속이 판본을 복원하지 않도록 고쳤다. 새 테스트 14개가 통과했다. 15:00 실제 출력과 당시 검색 행으로 결속과 공개 판정을 다시 부르면 수정 전 보류가 수정 후 제목 공개로 바뀌었다. 다만 11-29 최종 단계 전체 재생에서는 이 수정만으로 공개되지 않아 약한 근거 가드 면제를 더했다(위 11-29 항목). 기존 회귀 묶음은 기존 실패만 재현됐다.
+
+같은 8건을 3333에서 다시 실행했다(`20261128_230746_570368`, 요청 병렬도 12·적용 8). 기존 확정 4건이 모두 같은 제목으로 공개됐고 대조군 2건은 공개되지 않았다. 검색 68회 가운데 CSE 전송은 2회로 모두 결과를 받았으며 Google 429·새 쿨다운·`unusual traffic`은 0회였다. 대시보드 `127.0.0.1:18896`(PID 78240)은 실행 stderr의 포워딩 로그로 연결을 확인한 뒤 종료했다. 이번 실행의 《망겜의 힐러》는 Verifier가 판본 표시 없는 네이버 시리즈 상세를 골라 새 분기를 타지 않았다. 그 분기는 로그 재현과 테스트로만 검증됐다. [동일 8건 대조](../../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/BATCH_EDITION_DISPLAY_FIX_COMPARISON.json) · [실행 기록](../../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/live_edition_display_fix/PROCESS_run.json)
+
+## 2026-11-28 《망겜의 힐러》 공개 판정 흔들림과 3333 재실행
+
+11718097은 같은 코드의 실행에서 공개와 보류를 오갔다. 21:31 보류 실행을 공개된 14:42·15:17과 대조해 보니 리디북스 후보는 원인이 아니었다. 결정 요인은 Decoder 본문증거 가드가 남기는 본문 인물-작품 검증 기록이었다. 이 기록은 인물 검증 분기에서만 남는다. 그런데 작가 검증 같은 앞 분기가 먼저 통과시키거나, 길이가 같은 핵심어 중 set 해시 순서로 인물명이 제목 앵커로 잡혀 인물 term이 제거되면 기록이 빠졌다. 제목 앵커는 인물·작가명을 뒤로 미루고 게시글 제목 순서로 고르게 했다. 가드 뒤에는 통과 분기와 무관하게, 본문 인물이 작품명을 제목으로 가진 검색 행에 함께 나오면 기록하도록 고쳤다. 새 테스트 7개가 통과했다. 21:31 형태 입력은 해시 시드 8개 모두에서 기록과 작품 근거가 생겼고, 실제 21:31 로그 재현에서도 리디북스 후보 그대로 공개 판정이 나왔다. 기존 회귀 묶음은 수정 전후 같은 기존 실패만 재현됐다.
+
+같은 8건을 3333에서 다시 실행했다(`20261128_223104_575650`, 요청 병렬도 12·적용 8). 기존 확정 4건(《후회 안 하는 프로듀서》·《회귀자의 메모장》·《즉사기 들고 무림에 떨어지다》·《망겜의 힐러》)이 모두 같은 제목으로 공개됐고 대조군 2건은 공개되지 않았다. 검색 74회 가운데 CSE 전송은 2회로 모두 결과를 받았으며 Google 429·새 쿨다운·`unusual traffic`은 0회였다. 대시보드 `127.0.0.1:18895`(PID 138624)는 실행 stderr의 포워딩 로그로 연결을 확인한 뒤 종료했다. 이번 실행의 《망겜의 힐러》는 기존 인물 검증 분기로 기록이 남은 경로여서, 새 보강 경로는 로그 재현과 테스트로만 검증됐다. 15:00의 판본 제목(`[연재본]`) 보류는 별도 원인이었고 위 항목에서 이어서 고쳤다. [동일 8건 대조](../../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/BATCH_MG_BRIDGE_FIX_COMPARISON.json) · [실행 기록](../../out/expanded1000_optimized_20261126/recovery_20261127/cse_parallel_20261128/live_mg_bridge_fix/PROCESS_run.json)
+
+## 2026-11-27 WARP shard 검증 배치의 검색 실패 원인 기록
+
+사용자 결정(A안)에 따라 배치를 WARP shard로 보내는 첫 검증을 했다. 500건 실행에서 저하 검색이나 새 결과 0건이 많았던 텍스트 글 8건을 작업 트리 코드 스냅샷으로 실행했다(실행 `20261127_020734_932671`, 요청 병렬도 12·적용 8, shard 3333~3344, LLM 동시 요청 2). 8/8 저장, 실패 0건이다. 검색 100회가 모두 shard로 나갔고 요청 기록 100줄 모두 `search_request_id`를 남겼다. 결과가 빈 검색 26건의 작업자 로그 줄은 모두 `id=`와 `cause=`를 남겼고, 26건 모두 shard bridge의 `search_diagnostic` 기록과 ID·필터 사유가 일치했다. 저하 경고(⚠️)와 호출 오류(🔎) 줄은 이번 실행에서 나오지 않았다. 글 3건의 `search_health.failure_causes`에는 결과가 있었지만 Bing이 `구문 분석 오류`로 응답하지 않은 검색 6회가 남았다. 대시보드 `127.0.0.1:18881`(PID 86572)은 실행 stderr 9행에서 포워딩을 확인한 뒤 종료했다. 첫 시도(`20261127_020424_360490`)는 입력에서 댓글 줄만 추출해 중단했고 결과로 쓰지 않는다. 이 실행은 다른 작업의 복구 실행과 vLLM을 함께 썼다(02:04~02:24). [검증 기록](../../out/search_diag_shard_batch_20261127/VERIFY.json) · [실행 요약](../../out/search_diag_shard_batch_20261127/RUN_SUMMARY.json)
+
+## 2026-11-25 재보류 3건과 OCR 오독 1건
+
+#10683856과 #8986777은 공식 제목이 선택된 뒤 제목 드리프트에서 다시 빠졌다. #9194277은 Decoder가 약칭을 다른 작품으로 해석했고 공식 문피아 응답에서 구조화된 작가명이 비어 있었다. 원문 속 약칭·인물·댓글을 대조하고 문피아 제목 바로 아래의 작가명 `사람살려.`를 기존 검증기로 확인했다. #11077600은 실제 이미지 판독에 나온 ‘풀다’를 같은 작가·회차·본문 단서와 함께 확인하도록 수정했다. 보관된 원문과 OCR 및 실제 공식 상세 응답을 사용한 공개 경계 검증에서 4건 모두 정식 작품과 URL을 확정했다. 관련 시험 73개가 통과했다. [4건 검증 기록](../../out/expanded500_20261125/FOCUSED_REPLAY.json)
+
+기존 160건의 입력을 그대로 두고 같은 게시판 보관 데이터에서 340건을 고정 시드로 추가했다. 실행 `20261125_011431_371158`의 요청·적용 병렬도는 32다. 일반 프로필로 실행해 CPU를 한 코어에 제한하지 않았다. 대시보드 포트는 18873(PID 68744)이며, 실행 stderr 9행에 포워딩이 기록됐다. [표본 및 해시](../../out/expanded500_20261125/SAMPLE.json) · [실행 기록](../../out/expanded500_20261125/run/PROCESS_run.json)
+
+## 2026-11-25 병렬 32로 같은 160건 재실행
+
+실행 `20261124_152146_420120`에서 수정한 파이프라인으로 같은 160건을 요청·적용 병렬도 32로 다시 처리했다. 추가 80건에서 기존 확정 6/9건이 같은 제목으로 유지됐고 나머지 3건은 보류됐다. 누락 사례는 14/15건을 같은 작품으로 확정했다. 남은 #11077600은 첨부 이미지에서 원제의 ‘푼다’를 ‘풀다’로 읽어 보강 조건을 통과하지 못했다. 경계 사례 6건의 공개는 0건이었다. 기존 80건은 확정 18→17건, 추가 80건은 9→20건, 전체는 27→37건이다. [160건 행별 판정](../../out/expanded160_after_20261124/COMPARISON_160.json) · [HTML 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#parallel32-replay)
+
+저장 무결성과 공개 계약은 `GO`, 검색 근거는 일부 저하가 관측돼 `REVIEW`였다. 대시보드 `127.0.0.1:18872`(PID 38572)는 포워딩 로그와 최종 160/160 및 글별 제목을 대조했다. 실행 중 사용자 요청으로 Expert 프로세스의 CPU 허용 범위를 논리 CPU 1개에서 56개로 넓혔다. [실행 감사](../../out/expanded160_after_20261124/RUN_AUDIT.json) · [대시보드 기록](../../out/expanded160_after_20261124/PROCESS_dashboard.json) · [CPU 설정 변경 기록](../../out/expanded160_after_20261124/PROCESS_AFFINITY_OVERRIDE.json)
+
+## 2026-11-24 신규 80건에서 놓친 작품의 공개 경계 검증
+
+Antigravity Gemini 4 Neon이 검토한 미공개 71건을 출발점으로 삼았다. 제목·작가를 확인한 공식 상세 12곳을 MCP로 실제 조회했다. 보관 입력과 이미지 2건의 VLM/OCR 기록을 수정한 공개 단계에 넣자 누락 15건 모두 작품 제목과 공식 URL을 공개했다. 연재 메타·낚시·복수 추천·근거 부족 사례 6건의 공개는 0건이었다. [글별 재생 결과](../../out/expanded160_20261122/new80_review_20261123/RECOVERY_REPLAY_20261124.json) · [HTML 감사 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#new80-review)
+
+원문이 가리키는 작품의 정식 제목·작가를 검색 단계에 전달했다. 대표 검색 3개는 모두 결과를 반환했고, 2개가 예상한 공식 URL을 포함했다. ‘마조 도사는 패배하지 않는다’는 공식 상세 직접 조회로 확인했다. 새 회귀시험은 잡담으로 분류된 글이 원문 근거를 갖췄을 때 검색으로 이어지는지, OCR 속 작품과 비슷한 후속작이 나왔을 때 원문에 연결된 제목을 확인하는지 검사한다. 실제 80건 전체 모델·검색 재실행과 공개 건수 집계는 남아 있다.
+
+관련 회귀시험 166개가 통과했다. `test_title_led_alias_public_title_records_current_scope_gate` 한 건은 변경 전 보존 소스에서도 `candidate_only`를 반환했다. 해당 테스트는 캐시에서 403 응답을 읽거나, 캐시를 끄면 테스트용 MCP 객체에 `fetch`가 없어 공식 상세를 확인할 수 없었다.
+
+## 2026-11-22 다시 보류된 두 글과 놓친 여섯 글
+
+Antigravity Gemini 4 Neon과 원문·댓글을 공식 자료에 대조했다. ‘빌어먹을 환생’은 OCR과 별도로 작성자가 적은 인물명 두 개를 공식 목차에서 확인했다. ‘괴담 동아리’는 약칭·연참·작가명을 카카오페이지 웹소설 상세에서 대조했다. 기존 캐시에 접속 근거가 없거나 작가가 잘못 추출된 사례가 있어 등록된 약칭과 원문 단서가 일치할 때 공식 작품 상세를 한 번 직접 조회하도록 수정했다. [사례와 공식 자료](../../out/debate_evidence_pair_20261121/REPORT_KO.html#reviewed-recovery)
+
+실행 `20261122_141057_473075`에서 이전과 같은 입력 해시·순서의 80건을 요청·적용 병렬도 12로 모두 저장했다. 확정 13건, 보류 30건, 제외 37건이다. Docker 복구 직후 확정한 11건 중 9건과 ‘망겜의 성기사’가 유지됐다. ‘빌어먹을 환생’과 ‘괴담 동아리’는 재확정됐다. 지목한 6건 중 ‘이세계 TRPG 게임마스터’, ‘아카데미 악당영애 교정하기’, ‘마법 좋아좋아좋아’가 추가 확정됐다. [행별 대조](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/COMPARISON_80.json)
+
+대시보드 `127.0.0.1:18872`(PID 193212)로 포워딩했고, 대시보드의 80/80과 글별 제목이 저장 결과와 일치했다. 포워딩은 `stderr.log` 9행에 기록됐다. 실패·미저장 0건, 검색 채택 2,169개, 저장 무결성·공개 계약·검색 근거 `GO`다. [대시보드 기록](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/PROCESS_dashboard.json) · [실행 감사](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/RUN_AUDIT.json)
+
+80건에서 보류된 ‘세종파딱’과 ‘마왕의 게임’은 게시글 제목 복제, 미확정 판본 대체, 새 근거를 반영하지 못한 근거 부족 상태를 바로잡은 뒤 원본 두 글을 다시 실행했다. 최종 실행 `20261122_160916_951616`에서 제목과 공식 URL 2/2를 저장했고 대시보드와 일치했다. ‘무친년’ 글은 80건 실행에서 보류됐다. 새 회귀시험 29개가 통과했다. [별도 두 글 실행](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/remaining_rechecked/PROCESS_run.json) · [저장 결과](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/remaining_rechecked/result.json)
+
+확장 시험은 475개 통과, 기존 실패 1개다. 실패한 `test_title_led_alias_public_title_records_current_scope_gate`는 노벨피아 상세에서 받은 `403 Forbidden` 캐시를 읽고 `candidate_only`를 반환했다. 대시보드는 결과 대조를 마치고 종료했다. [회귀시험 결과](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/PYTEST_FINAL.log) · [대시보드 종료 기록](../../out/debate_evidence_pair_20261121/focused_recovery_20261122/PROCESS_dashboard.json)
+
+## 2026-11-22 노벨피아 댓글 회차와 공식 작품 상세 분리
+
+댓글 회차 `5134451`의 공개 메타데이터에는 ‘고속도루 단편선’이 표시됐다. ‘망겜의 성기사’ 원연재는 문피아 작품 상세 `132527`, 제휴 연재본은 앤드북스 `7494`에서 확인했다. Antigravity의 Gemini 4 Neon이 공개 작품 후보를 독립 조사했고, Codex가 보관 원문·댓글과 공식 페이지를 대조했다. [공식 URL과 실제 검색](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/OFFICIAL_WEB_CHECK.json) · [Neon 응답](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/NEON_REPLY.json)
+
+기존 늦은 검색은 작품 URL을 찾더라도 이미 해제된 제목을 다시 확정하지 못했다. 원문 약칭과 질문 단서를 서로 다른 URL의 검색 자료로 연결한 단일 후보는 위키 근거로 제목을 해제하기 전에 공식 상세를 검증한다. 사이트 제한 검색이 비면 연재본 질의로 찾고 실제 상세 제목이 정확히 일치해야 후보 URL을 교체한다. 원본 1건과 동일 80건에서 모두 `11718101`의 문피아 상세를 확정했다. [원본 1건 실행](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/canary_precision/PROCESS_run.json) · [Neon 수정안 검토](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/NEON_PATCH_REPLY.json)
+
+실행 `20261122_024030_304994`은 검색 `3354`, 병렬도 12로 80건을 모두 저장했다. 실패·미저장 0건, 확정·보류·제외는 10/28/42건이다. 대시보드 `127.0.0.1:18872`(PID 45040)의 완료 80/80과 확정 10건은 저장 결과와 일치했고 포워딩은 `stderr.log` 9행에서 확인했다. 직전 확정 11건 중 9건이 유지됐다. ‘빌어먹을 환생’은 OCR 작가명이 달라졌고 위키 URL만 후보에 남았다. ‘괴담 동아리’는 공식 후보가 있었으나 공개 제목을 선택하지 못했다. [실행·포워딩 기록](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/PROCESS_dashboard.json) · [80건 결과와 보류 로그](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/compare_followup_80.json)
+
+완료 상태와 입력 해시·순서가 일치하는 과거 24개 실행에서, 지목된 추가 6건 중 ‘마법 좋아좋아좋아’만 확정 이력이 있었다(10월 5회). 최신 실행에서는 6건 모두 보류됐다. 10월 10일 기준 10건 중 8건, 최초 Debate 개선 전 기준 9건 중 8건이 최신 실행에서 같은 제목으로 유지됐다. [과거 24개 실행](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/historic_focus_outcomes.json) · [HTML 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#episode-link)
+
+관련 시험은 10개 통과했다. 확장 검증은 396개 통과와 기존 공개 계약 실패 1개였다. 동일 실패를 수정 전 런타임과 SHA-256이 일치하는 소스에서 재현했다. 실행 완료·저장 무결성·공개 계약은 `GO`, 검색 근거는 부분 저하로 `REVIEW`, 의미 승인은 `NOT_EVALUATED`였다. [실행 감사](../../out/debate_evidence_pair_20261121/novelpia_viewer_20261122/RUN_AUDIT.json)
+
+## 2026-11-22 기존 Docker 검색 경로 복구
+
+Docker Desktop API가 HTTP 500을 반환했고 `dockerd` 로그에서 `containerd.sock` 연결 거부를 확인했다. Docker Desktop을 재시작한 뒤 기존 MCP bridge·SearXNG·Crawl4AI 컨테이너를 시작했다. Docker Engine 27.3.1을 조회했고, 재시작 전 실행 중이던 컨테이너 76개가 다시 실행 중이었다. Open WebUI와 철도 예약 API의 컨테이너 헬스는 `healthy`였다. [재시작 기록](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/DOCKER_RESTART.json) · [컨테이너 확인](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/DOCKER_AFTER.json)
+
+기존 `127.0.0.1:3354`의 `/mcp/search`에서 대표 질의 6개 모두 SearXNG를 통해 기대한 공식 상세 URL을 받았다. 검색 결과의 노벨피아 URL로 `/mcp/fetch`를 호출해 Crawl4AI가 ‘죽었다 깨어도 수선’의 제목과 본문을 반환하는 것을 확인했다. 두 경로 모두 실행 전후에 확인했다. [검색 사전 검증](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/SEARCH_PREFLIGHT.json) · [검색 사후 검증](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/SEARCH_POSTFLIGHT.json)
+
+이 검색 경로로 실행한 `20261122_001419_435017`은 같은 입력 해시·순서의 80건을 병렬도 12로 모두 저장했다. 실패·미저장 0건이고 실행 완료·저장 무결성·검색 근거·공개 계약 검증은 `GO`였다. 의미 품질은 이번 실행에서 새로 평가하지 않았다. 대시보드 `127.0.0.1:18872`(PID 160016)의 완료 80/80과 작품 확정 11건을 저장 결과와 대조한 뒤 대시보드를 종료했다. `stderr.log` 9행에 포워딩이 기록됐다. Docker 검색은 계속 실행한다. [실행 기록](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/PROCESS_run.json) · [실행 검증](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/RUN_AUDIT.json) · [대시보드 확인](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/PROCESS_dashboard.json)
+
+작품 확정 글은 이전 기준 11건, 검색 장애 0건, Windows 우회 4건, Docker 복구 11건이다. 복구 후 확정·보류·제외는 11/29/40건이다. 기존 확정 11건의 글과 정식 제목이 모두 일치했고 작업자 로그의 저장 적용 판정도 모두 `publish`였다. 채택 검색 결과는 1,963→0→2,103→2,145개다. [80건 비교 및 기존 확정 11건의 로그](../../out/debate_evidence_pair_20261121/docker_recovery_20261122/compare_docker_80.json) · [HTML 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#docker-recovery)
+
+## 2026-11-21 Debate 근거 전달 수정 전후 80건 비교
+
+Gemini 4 Neon Medium의 독립 검토와 수정안 검토를 반영했다. Debate 세 역할에 작성자 본문·이미지 OCR·시각 요약을 별도 필드로 전달하고, Gatekeeper의 현재 판정과 이전 노이즈 판정의 해제 이력을 구분했다. [검토와 구현 요약](../../out/debate_evidence_pair_20261121/REPORT_KO.md)
+
+수정 전 `20261121_013526_509743`과 수정 후 `20261121_034953_828222`가 같은 순서와 입력 해시의 80건을 각각 저장했다. 요청·적용 병렬도는 12였고 두 실행 모두 실패·미저장 0건, 실행 완료 게이트 `GO`, 의미 승인 `NOT_EVALUATED`였다. Debate 진입은 10건에서 13건으로 바뀌었고 공통 7건이었다. 모든 토론에서 세 역할의 응답을 확인했다. 수정 후 토론 13건 모두 출처 로그를 남겼다.
+
+사전에 정한 OCR 대조 사례 3건에서 작성자 본문을 OCR로 인용한 글은 1건에서 0건으로 줄었다. `8933008`의 세 역할 모두 수정 후 본문에서 ‘좀비수선전’을 읽었다. 수정 후 노이즈 해제 이력 4건 중 3건은 모델 응답이 파이프라인의 해제를 Gatekeeper의 자체 번복으로 설명했다. [토론과 80건 행별 결과](../../out/debate_evidence_pair_20261121/compare_debate_before_after.json)
+
+공개·보류·제외 건수는 `9/30/41`에서 `11/26/43`으로 바뀌었다. 최종 비교 필드가 달라진 17건에는 모두 Debate 이전 전문가 출력의 차이가 있었다. 독립 검토에서 작품이 확인된 12건의 제목 일치는 10건에서 11건으로 늘었다. `8608886`이 제목 없는 보류에서 ‘괴담 동아리’ 공개로 바뀌었다. [확인된 12건의 제목 대조](../../out/debate_evidence_pair_20261121/compare_confirmed_title_sample.json)
+
+대시보드는 `127.0.0.1:18872`(PID 182740)에서 두 실행을 수신했다. 각 `stderr.log` 9행의 포워딩과 수정 후 대시보드 `COMPLETED` 80/80을 확인한 뒤 종료했다. 관련 회귀시험은 40개가 통과했다. 확장 시험은 182개 통과, 기존 인용 경계 실패 1개였고, 같은 실패를 수정 전 소스에서 확인했다. [대시보드 기록](../../out/debate_evidence_pair_20261121/PROCESS_dashboard.json)
+
+### 노이즈 해제 주체 후속 검증
+
+Neon과 검토해 Debate 세 역할에 `actor=pipeline`이 있는 별도 해제 이벤트를 전달했다. 저장 기준 실행 `20261121_034953_828222`와 후속 `20261121_151555_780198`은 동일 입력 80건을 각각 모두 저장했다. 실패·미저장 0건, 병렬도 12, 실행 게이트 `GO`였다. 해제 후 Debate가 실행된 글에서 Gatekeeper에 해제를 귀속한 경우는 3/4→0/3, Debate 전체 진입은 13→18건이었다. 원래 문제였던 `11226413`은 후속 전체 실행의 Debate에 진입하지 않았다. 보관 근거를 고정한 4건 재토론에서는 수정 후 응답 12개 모두 파이프라인에 해제를 귀속했다. [HTML 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#override-actor) · [행별 비교](../../out/debate_evidence_pair_20261121/override_actor_followup/compare_override_actor_80.json)
+
+후속 검색 요청 414건이 모두 저하 상태였고 대시보드와 저장 결과에서 공개 작품과 해결은 0건이었다. 대시보드 `127.0.0.1:18872`(PID 135288)에서 포워딩과 완료 80/80을 확인했다. 관련 회귀시험은 72개 통과, 확장 시험은 92개 통과와 기존 인용 경계 실패 1개였다. [후속 대시보드 기록](../../out/debate_evidence_pair_20261121/override_actor_followup/PROCESS_dashboard.json)
+
+### 검색 복구 후 동일 80건
+
+Docker의 API 500, 기존 브리지 포트 시간 초과와 컨테이너 DNS 오류를 확인했다. Windows 네이버 직접 검색 경로 `3356`에서 실제 작품 검색 6/6과 노벨피아 상세 제목 확인을 통과했다. 시작 점검에도 실제 검색을 포함했다. 복구 실행 `20261121_210550_971917`은 장애 실행과 입력 ID·해시와 파이프라인 소스 280개가 동일했다. 병렬도 12에서 80/80 저장, 실패·미저장 0건, 실행 게이트 `GO`였다. [검색 사전 검증](../../out/debate_evidence_pair_20261121/search_recovery/SEARCH_PREFLIGHT.json) · [실행 기록](../../out/debate_evidence_pair_20261121/search_recovery/PROCESS_run.json)
+
+작품 확정 글은 이전 기준 11건, 장애 0건, 복구 4건이었다. 기존과 같은 제목을 공개한 글 3건과 새로 공개한 글 1건이다. 이전에 확정된 나머지 8건은 모두 보류였다. 채택 검색 결과는 1,963→0→2,103개였고, 복구 실행에서 저하된 검색 427건 중 341건이 대체 경로로 결과를 얻었다. 대시보드 `127.0.0.1:18872`(PID 148400)에서 포워딩과 완료 80/80, 확정 4건을 확인한 뒤 종료했다. Windows 검색 브리지 `3356`은 실행 후에도 실검색과 상세 조회가 정상이라 유지했다. [HTML 보고서](../../out/debate_evidence_pair_20261121/REPORT_KO.html#search-recovery) · [80건 행별 결과](../../out/debate_evidence_pair_20261121/search_recovery/compare_search_recovery_80.json) · [대시보드 기록](../../out/debate_evidence_pair_20261121/search_recovery/PROCESS_dashboard.json)
+
+## 2026-11-20 등급이 있는 13건의 작품 식별 블라인드 검토
+
+기존 80건에서 후보 연결 보완을 반영한 High·Medium·Low 표본 13건을 골랐다. 원문·댓글·첨부 링크만 담은 A/B/C 묶음을 기존 채팅을 받지 않은 세 검토자에게 나눴다. 공식 연재처와 작품별 근거를 확인해 판정 13건을 먼저 저장하고 SHA-256을 고정했다. 그 뒤 기존 모델이 고른 공개 제목 또는 보류 후보의 제목을 열어, 유니코드와 공백을 정규화해 대조했다. [고정 판정](../../out/confidence_blind_review_20261120/frozen_blind_verdicts.json) · [행별 근거](../../out/confidence_blind_review_20261120/REPORT_KO.md)
+
+| 등급 | 대상 | 작품 확인 | 모델 선택과 일치 | 확인 표본 일치율 |
+| --- | ---: | ---: | ---: | ---: |
+| High | 12 | 12 | 12 | 100% |
+| Medium | 1 | 1 | 1 | 100% |
+| Low | 0 | 0 | 0 | 표본 없음 |
+
+13글의 고유 작품은 10종이다. 공개 제목 9건과 보류 후보 4건을 포함했다. 검토 결과는 원문과 공식 출처에 근거한 AI 참조이며, 사람 확정 라벨과 별도로 기록했다. 공개 가능 여부, 판본과 공개 URL의 정확성은 평가 범위에서 제외했다. Medium 표본 1건과 Low 표본 0건으로 등급 간 정확도 차이나 확률 보정을 평가할 수 없다.
+
+13건 검토 진행률을 `127.0.0.1:18872`(서버 PID 141704)에 전송했다. `/api/status`에서 `blind_work_review_20261120`의 `COMPLETED` 13/13을 확인한 뒤 서버를 종료했다. 새 파이프라인 실행은 0회다. [실행 기록](../../out/confidence_blind_review_20261120/PROCESS.json)
+
+## 2026-11-20 기존 80건의 정답 라벨과 등급별 표본
+
+3단계 저장 실행 `20261119_220822_111408`의 입력을 기존 판정 대기열과 모델 참조에 글 ID로 연결했다. 80건의 ID와 순서, 각 글과 댓글의 정규화 SHA-256이 모두 일치했다. 사람 판정 대기열의 14개 필드 × 80건은 모두 `null`이고, `human_gold=true`는 0건이었다. [사람 판정 대기열](../../out/actual80_current_preparation_refresh_v1/review_queue.jsonl)
+
+| 작품 식별 등급 | 3단계 저장 | 후보 연결 보완 재계산 | 사람 정답 대조 가능 | 실제 정확도 |
+| --- | ---: | ---: | ---: | --- |
+| High | 10 | 12 | 0 | 산출 불가 |
+| Medium | 3 | 1 | 0 | 산출 불가 |
+| Low | 0 | 0 | 0 | 산출 불가 |
+
+등급은 `identity_confidence`를 읽었다. 후보 연결 보완을 반영하면 67건에는 이 표에 해당하는 등급이 없다. 작품 제목은 공개 제목을 먼저 읽고, 공개 제목이 비면 게이트가 보류한 `blocked_official_title`을 읽었다. 저장된 결과와 3단계 재계산 기록을 사용했다. 새 모델 호출은 0회다.
+
+기존 고정 모델 참조는 작품 지정(`WORK`) 2건, 대응 작품 없음(`NIL`) 6건, 미판정 72건이다. 작품 제목과 `High`·`Medium`·`Low` 등급이 함께 있는 행은 High `11718075` 한 건이며 `죽었다 깨어도 수선`으로 일치했다. 나머지 WORK 1건과 NIL 6건에는 등급이 없다. 이 1/1은 모델 참조와의 제목 일치 건수다. 이전 Opus·Sol 전수 리뷰 역시 과거 저장 결과의 수용·보류 등을 판정한 기록이다. 사람 정답 기반 정확도는 `NOT_ESTIMABLE`로 기록했다. [기존 모델 참조](../../out/research_completion_20261014_v1/data_preparation/existing_model_identity_references80.jsonl)
+
+대시보드는 `127.0.0.1:18872`(서버 PID 98356)에서 실행했다. `attach_manifest_dashboard.py --once`로 기존 manifest를 붙인 뒤 `/api/status`에서 실행 ID와 `COMPLETED` 80/80을, `/api/results`에서 80행을 확인했다. 집계 뒤 서버를 종료하고 포트가 닫힌 것을 확인했다. [집계·실행 기록](../../out/confidence_step4_accuracy_20261120/PROCESS.json)
+
+### 등급별 정확도 재집계
+
+`tools/read_identity_grade_accuracy.py`는 작업 트리 루트에서 저장 결과와 실행 manifest를 읽어 JSON으로 출력한다. 기본값은 저장된 등급이다. 4단계 `PROCESS.json`을 `--grade-audit`에 넘기면 같은 실행의 제목과 저장 등급이 일치하는지 확인한 뒤 기록된 보완 등급을 적용한다.
+
+```powershell
+python tools/read_identity_grade_accuracy.py `
+  --result out/confidence_step3_split_20261119/after/run/result.json `
+  --manifest out/confidence_step3_split_20261119/after/run/result_manifest.json `
+  --grade-audit out/confidence_step4_accuracy_20261120/PROCESS.json
+```
+
+사람이 확정한 참조가 생기면 `--reference`에 `research_snapshot_reference_v1` JSON을 지정한다. 최상위에 `schema_version`, `run_id`, 원본 `result.json`의 바이트 `result_sha256`, `rows`가 있어야 한다. 각 행의 `post_id`와 `input_index`는 저장 결과의 글 ID와 1부터 세는 입력 순번이다. `reference_kind=HUMAN_GOLD`의 작품 참조는 `reference_status=WORK`와 `preferred_title`을 담는다. 작품 없음으로 확정한 경우에는 `reference_status=NIL`, `preferred_title=null`을 쓴다. AI 참조는 사람 정확도 분모에서 제외한다.
+
+공개 제목을 우선 읽고, 공개 제목이 비어 있으면 이름을 남긴 보류 후보를 읽는다. 제목은 NFKC와 공백 정규화 후 비교한다. 사람 참조 없이 실행하면 `NOT_ESTIMABLE`과 등급별 `accuracy: null`을 출력한다. 저장 80건으로 두 등급 집계와 `null`을 재현했다. `test_identity_grade_accuracy.py`와 `test_confidence_labels.py`는 `.venv312`에서 97개 통과했다. 모델 호출과 새 대시보드 실행이 없는 오프라인 재집계다. [재집계 기록](../../out/confidence_step4_accuracy_20261120/GRADE_ACCURACY_READBACK.json)
+
+## 2026-11-19 작품 식별의 판단 등급·근거·공개 상태 전후 80건 비교
+
+판단 등급, 근거 종류, 공개 상태를 결과에 따로 기록하고 Arbiter의 `관련성 확률` 문구를 `점수 구간`으로 바꿨다. 점수 산식과 구간 경계는 유지했다. HEAD `016def7f6`에서 2단계 실행과 같은 코드로 수정 전 실행을 시작했고, 같은 격리 작업 트리에 3단계 런타임 파일 5개와 테스트 파일 1개를 반영해 수정 후 실행을 시작했다. `source_snapshots.zip`에 양쪽 실행의 원본 코드와 선택 실행 지문 검산에 사용한 파일을 보존했다.
+
+두 실행은 같은 글 80건과 댓글 193건(입력 SHA-256 `f4eb5433…`), Gemma‑4‑26B, 검색 엔드포인트, 병렬도 12/12를 사용했다. 이미지가 있는 글은 21건이고 VLM·OCR를 켰다. 수정 후 실행은 전 실행이 사용한 URL 캐시를 이어받아 34초 뒤 시작했다. 두 실행 모두 대시보드 `127.0.0.1:18872`(서버 PID 47748, 실행기 PID 68572)에 연결했다. 양쪽 메인 로그 첫 줄에 `외부 대시보드 감지 → 포워딩`이 남아 있다. 실행 뒤 대시보드와 이번 검증을 위해 시작한 검색 컨테이너 3개를 종료했다.
+
+| 항목 | 수정 전 `20261119_200552_712072` | 수정 후 `20261119_220822_111408` |
+| --- | --- | --- |
+| 완료·실패·대기 | 80·0·0, `GO` | 80·0·0, `GO` |
+| 소요 시간 | 약 7,316초 | 약 7,513초 |
+| 전문가 호출 | 665회 | 669회(503 1회 포함, 재시도 성공) |
+| 입력·출력 토큰 | 8,481,199·408,583 | 8,548,566·408,759(사용량이 기록된 호출 합계) |
+| 관련 글 | 26 | 27 |
+| 제목 공개·후보 보류·제외 | 10·24·46 | 9·28·43 |
+| 공개 URL | 8 | 7 |
+
+- 최종 결과(관련 여부·식별 상태·공개 제목·URL)가 10건, 글 분류가 10건, Arbiter 원판정의 핵심값이 13건 달랐다. 수정 전 코드만 두 번 실행했을 때는 각각 11건·10건·16건이 달랐다. 실시간 검색, LLM 출력, 공유 캐시의 영향이 있으므로 이 비교에서 정확도나 변경의 인과 효과를 추정하지 않았다.
+- 선행 전문가 5명의 핵심 출력이 같은 36건 중 최종 결과가 바뀐 것은 `8608886` 한 건이다. `괴담 동아리`가 URL 없이 공개된 상태에서 후보 보류로 바뀌었다. 수정 후에는 증거 점수와 충돌 수가 11점·0건에서 9점·1건으로 달라져 Jury와 Debate를 거쳤다. `11718099`는 `빌어먹을 환생` 제목이 유지됐고, 공식 상세의 제목을 확인하지 못해 공개 URL만 빠졌다. [행별 결과](../../out/confidence_step3_split_20261119/compare_before_after.json)
+- 두 실행 모두 입력과 최종 결과의 80개 글 ID와 저장 순서가 일치했다. 수정 후 80건에 새 필드 3종이 있었고, 공개 상태가 게이트 결정과 어긋나거나 보류된 제목·URL이 공개 필드에 들어간 사례는 0건이었다. 공개 9건의 판단 등급과 근거는 모두 `High`·`official_detail`이었다. 실행 게이트는 `GO`, 의미 품질은 `NOT_EVALUATED`다.
+- 실행 도중 `main`에서 게이트가 다른 후보를 선택할 때 등급과 근거를 선택된 제목·URL에 연결하도록 보완했다. 관련 필드 테스트 87개가 통과했다. 수정 후에 저장된 결과와 경계 로그로 80건의 필드를 다시 계산한 결과, 77건의 값이 모두 일치했다. `8608886`·`8559207`은 선택된 후보의 등급을 사용해 `Medium`에서 `High`로, `8676123`은 연결할 등급이 없어 문자열 `None`에서 `null`로 바뀌었다. 공개 상태와 근거 종류는 80건 모두 일치했다. 이 보완은 저장된 입력을 사용해 검증했으며 LLM 호출은 추가로 실행하지 않았다.
+- 보완 전 격리 회귀 시험은 수정 전 5,266개와 수정 후 5,279개다. 실패 77건과 실행 오류 123건의 테스트 ID가 같았고, 늘어난 13개는 통과했다. `main` 반영 확인에서는 1,402개 통과, 4개 실패였다. 3개는 격리 시험에서도 실패했고, 나머지 1개는 2단계에서 로컬 403 캐시를 넣어 재현한 사례다. [격리 시험 결과](../../out/confidence_step3_split_20261119/tests/step3_junit_compare.json)
+- 로컬 근거는 [수정 전 실행 기록](../../out/confidence_step3_split_20261119/PROCESS_before.json), [수정 후 실행 기록](../../out/confidence_step3_split_20261119/PROCESS_after.json), [같은 코드 반복 비교](../../out/confidence_step3_split_20261119/compare_samecode_step2after_vs_step3before.json)에 있다. 두 실행의 최종 JSON, manifest, checkpoint, 호출 원장, 공개 커밋 원장과 작업자 로그를 보존했다.
+
+## 2026-11-19 confidence 라벨 직접 비교 교체 전후 80건 비교
+
+confidence 라벨을 대소문자 그대로 비교하던 111곳을 `confidence_is`·`confidence_at_least`로 바꾼 변경(2단계)의 효과를 보려고, 같은 입력과 설정으로 두 번 실행했다. 다른 작업이 main의 같은 파일을 고치고 있어서, 두 실행 모두 HEAD `016def7f6`에 1단계 변경을 얹은 별도 작업 폴더에서 돌렸다. 수정 후 실행은 같은 폴더에 2단계 변경만 더했다. 수정 전 실행의 실행 지문(`runtime_source_sha256` `02486534…`)은 11-17 1단계 수정 후 실행과 같다. 실행 설정은 1단계 비교와 같다.
+
+두 실행 모두 이번 작업에서 띄운 standalone 대시보드 `http://127.0.0.1:18872`(서버 PID 103164, 실행기 PID 143684)에 연결했고, 각 실행 로그 첫 줄에 `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18872`가 남았다. 대시보드는 두 실행이 끝난 뒤 종료했다. 검색은 MCP bridge `127.0.0.1:3354`(searxng 19000, crawl4ai 21235 컨테이너)를, LLM은 `http://10.20.0.101:8000/`의 `nvidia/Gemma-4-26B-A4B-NVFP4`를 썼다. 검색 컨테이너는 실행 전에 시작해 실행 뒤 다시 멈췄다.
+
+| 항목 | 수정 전 `20261119_110926_016440` | 수정 후 `20261119_151751_837721` |
+| --- | --- | --- |
+| 입력 | expanded80(글 80건, 댓글 193건), SHA `f4eb5433…` | 같음 |
+| 병렬도(요청/실제) | 12/12 | 12/12 |
+| 완료·실패·대기 | 80·0·0, 완료 게이트 `GO` | 80·0·0, 완료 게이트 `GO` |
+| 소요 시간 | 약 6,175초 | 약 5,798초 |
+| 전문가 호출 | 678회 | 615회(HTTP 오류 1회 포함) |
+| 입력·출력 토큰 | 8,653,600·406,051 | 7,774,910·370,990(성공한 614회 합계) |
+| 관련 글 | 25건 | 28건 |
+| 공개 제목 | 11건 | 9건 |
+
+- 토큰: 수정 후 실행 15:50에 LLM 서버가 `503 Service Unavailable`을 한 번 돌려줬다(`10253581` Synthesizer). 재시도로 성공했지만 호출 원장의 토큰 합계가 null이 되어, 표의 수치는 성공한 호출의 terminal frame을 더한 값이다. 이 LLM 서버는 다른 작업과 함께 쓴다.
+- 같은 코드의 실행 간 변동: 11-17 1단계 수정 후 실행(`20261117_171454_520383`)과 이번 수정 전 실행은 코드가 같은데도 최종 결과(관련 여부·제목 상태·공개 제목·URL)가 11건, 글 분류가 10건, Arbiter 원판정이 15건 달랐고, 공개 제목은 9건에서 11건이 됐다. 앞 단계 다섯 전문가의 핵심 출력이 같은 33건 중에서도 3건은 최종 결과가 바뀌었다(`10781645`, `11012540`, `11718064`). 핵심 출력이 같아도 검색 결과나 Arbiter 뒤 보정까지 같은 것은 아니다. 아래 결과는 이 변동 폭과 견주어 읽는다.
+- 의도한 동작: 관련 있음 + High로 끝난 Verifier 결과에서 확인된 제목의 점수는 수정 전 15건이 0.65~0.9(이전 점수 − 0.1, 0.9는 10건)였고, 수정 후 17건은 모두 0.9였다. Medium 1건(`9727547`)은 Decoder 결과가 비어 있어 두 실행 모두 0.4로 제한됐고, Low 1건(`11718098`)은 두 실행 모두 이전 점수에서 0.1을 뺐다. Verifier 라벨은 수정 전 High 17·Low 20·None 18·Medium 2, 수정 후 High 19·Low 15·None 14·Medium 1이다. Max는 두 실행 모두 없었다.
+- 불확실성 요인: 수정 후 실행에서 관련 있음 + Low로 끝난 Verifier 결과는 5건(9회)이다. 이 글들에서는 `Verifier: 낮은 신뢰도` 항목이 Arbiter 프롬프트에 들어갔을 것으로 보지만, 프롬프트와 불확실성 목록이 로그와 결과 파일에 남지 않아 직접 확인하지 못했다. 5건 중 앞 단계 출력이 같은 `11718098`은 Arbiter 원판정과 최종 결과가 같았다. 나머지 4건은 앞 단계 출력도 달라서 이 항목의 효과만 따로 볼 수 없다.
+- 행 단위 변화: 최종 결과가 바뀐 글은 9건, 글 분류가 바뀐 글은 12건, Arbiter 원판정이 바뀐 글은 18건이다. 앞 단계 출력이 같은 31건에서는 Arbiter 원판정이 하나도 바뀌지 않았다. 이 31건 중 최종 결과가 바뀐 글은 `11718099`(빌어먹을 환생) 1건으로, 제목은 같고 공개 URL만 문피아에서 네이버 시리즈로 바뀌었다. 수정 후 실행에서는 이 글의 검색 결과에 문피아 주소가 한 번도 나오지 않았으므로 검색 결과 차이로 본다. 최종 결과가 바뀐 나머지 8건은 모두 앞 단계 LLM 출력도 달랐다.
+- 공개 제목: `8981568` 나 혼자만 레벨업과 `11718101` 망겜의 성기사가 보류로 바뀌었다. 두 글 모두 앞 단계 출력이 달랐고, 앞선 실행들에서도 공개와 보류를 오간 글이다.
+- 혼란 요인: 두 실행은 11:07에 main에서 복사한 URL 캐시 사본 하나를 함께 썼다. 그래서 수정 후 실행은 수정 전 실행이 채운 캐시를 읽었다. 수정 전 실행이 끝나고 약 2시간 25분 뒤에 수정 후 실행을 시작해서 그 사이 검색 결과도 바뀔 수 있다. 수정 전 실행 도중 11:27~11:47에는 회귀 시험을, 수정 후 실행 도중 15:52~15:58에는 main 반영 확인 시험을 8~23번 코어에서 돌렸다. 두 실행은 1번 코어에 고정돼 코어가 겹치지 않았다. 소요 시간 차이는 변경 효과로 읽지 않는다.
+- 판정: 실행 기술 상태는 `GO`다. Verifier 점수 규칙은 의도대로 바뀌었다(High 17건 모두 0.9). 그러나 이 변화가 최종 판정을 바꿨다는 근거는 찾지 못했다. 앞 단계 출력이 같은 31건에서는 Arbiter 원판정이 그대로였고, 최종 결과가 바뀐 9건은 같은 코드의 실행 간 변동(11건) 안에 있으며 검색 결과나 앞 단계 LLM 출력의 차이로 설명된다. 공개 제목 11건→9건은 변경 효과로 보지 않으며 의미 품질도 판정하지 않았다.
+- 로컬 자료: `out/confidence_label_step2_20261119/`(`PROCESS_before.json`·`PROCESS_after.json`에 포트·PID 기록, `before/run/`, `after/run/`, 행별 비교 `compare_before_after.json`·`crosstab_before_after.json`, 같은 코드 비교 `compare_samecode_1117after_vs_1119before.json`·`noise_crosstab_1117after_vs_1119before.json`, 수정 목록 `codemod_changes.json`, 비교 위치 목록 `inventory_before_edit.json`·`inventory_after_edit.json`, main 반영 기록 `transfer_write.json`, 시험 로그 `tests/`), `logs/expert_run_20261119_110926_016440*.log`, `logs/expert_run_20261119_151751_837721*.log`. 비교에 쓴 일회성 스크립트는 정리 정책에 따라 지웠다.
+
+## 2026-11-17 confidence 라벨 해석 통일 전후 80건 비교
+
+confidence 라벨 해석을 `domain/confidence.py` 하나로 모은 변경의 효과를 보려고, 같은 HEAD(`016def7f6`)에서 입력과 설정을 같게 두고 두 번 실행했다. 수정 전 실행은 HEAD 그대로이고, 수정 후 실행은 같은 HEAD에 이번 변경만 더한 작업 트리다. 실행 설정은 11-16 80건 실행과 같다.
+
+두 실행 모두 standalone 대시보드 `http://127.0.0.1:18872`(서버 PID 84256)에 연결했고, 각 실행 로그 첫 줄에 `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18872`가 남았다. 대시보드는 두 실행이 끝난 뒤 종료했다. 검색은 MCP bridge `127.0.0.1:3354`(searxng 19000, crawl4ai 21235 컨테이너)를, LLM은 `http://10.20.0.101:8000/`의 `nvidia/Gemma-4-26B-A4B-NVFP4`를 썼다. 검색 컨테이너는 실행 전에 시작해 실행 뒤 다시 멈췄다.
+
+| 항목 | 수정 전 `20261117_152759_472541` | 수정 후 `20261117_171454_520383` |
+| --- | --- | --- |
+| 입력 | expanded80(글 80건, 댓글 193건), SHA `f4eb5433…` | 같음 |
+| 병렬도(요청/실제) | 12/12 | 12/12 |
+| 완료·실패·대기 | 80·0·0, 완료 게이트 `GO` | 80·0·0, 완료 게이트 `GO` |
+| 소요 시간 | 약 6,332초 | 약 5,109초 |
+| 전문가 호출 | 726회(HTTP 오류 2회 포함) | 644회 |
+| 입력·출력 토큰 | 8,949,105·441,020(성공한 724회 합계) | 8,321,881·395,880 |
+| 관련 글 | 26건 | 27건 |
+| 공개 제목 | 7건 | 9건 |
+
+- 소요 시간: 수정 전 실행 도중인 15:46~16:03에 회귀 시험이 같은 CPU를 함께 썼다. 시간 차이를 변경 효과로 읽지 않는다.
+- 토큰: 수정 전 실행에서 LLM 호출 2회가 HTTP 오류로 실패했다(`11012540` Synthesizer, `8212001` Discourse). 그래서 호출 원장의 토큰 합계는 null이고, 표의 수치는 성공한 호출의 terminal frame을 더한 값이다. 두 글도 대체 경로로 끝까지 처리됐다.
+- Arbiter가 받은 라벨: 수정 후 실행에서 47건에 `전문가 confidence 라벨` 로그가 남았다. Verifier 라벨은 High 20건, Low 24건, Medium 2건, None 1건이다. 수정 전 코드라면 이 자리에 Verifier 값이 모두 `0.50`으로 들어간다. 수정 전 실행의 Verifier 출력 라벨(High 20, Low 15, Medium 1)에 옛 매핑을 적용해 계산한 결과다.
+- Max 경로: 두 실행 모두 Verifier가 최종 confidence로 Max를 낸 글이 없었고, Arbiter의 suspected_titles confidence는 숫자(0.45~1.0)였다. `conf_to_num`·`_st_conf_num`의 Max 수정이 결과를 바꾸는 경우는 이번 80건에서 관찰되지 않았다(`NOT_OBSERVED`).
+- 행 단위 변화: 최종 결과(관련 여부·제목 상태·공개 제목·URL)가 바뀐 글은 10건, 글 분류가 바뀐 글은 9건이다. Arbiter 앞 다섯 전문가(Gatekeeper·Discourse·Decoder·Verifier·Synthesizer)의 핵심 출력이 두 실행에서 같았던 글은 39건이고, 이 39건은 최종 결과가 하나도 바뀌지 않았다. 그중 Arbiter LLM의 원래 판정이 달라진 글은 `8403713` 1건이며 최종 결과는 같았다. 최종 결과가 바뀐 10건은 모두 앞 단계 출력도 달랐다.
+- 공개 제목: 수정 후 실행에서 `8981568` 나 혼자만 레벨업, `11718097` 망겜의 힐러, `11718099` 빌어먹을 환생이 새로 공개됐고 `8386788` 이 무림의 미친년은 나야는 보류됐다. 네 글 모두 Gatekeeper나 Decoder 출력이 실행마다 달랐다. `8981568`·`11718099`는 11-16 실행에서 공개, 수정 전 실행에서 보류였던 글이라 원래 실행 간 변동이 큰 글이다.
+- 참고: 11-16 실행과 수정 전 실행 사이에도 최종 결과가 15건 달랐다. 이 비교에는 J11 수정이 섞여 있어 순수한 실행 간 변동은 아니지만, 이번 전후 차이 10건이 그보다 크지 않다는 참고는 된다.
+- 판정: 실행 기술 상태는 `GO`다. 이번 변경이 최종 판정을 바꿨다는 근거는 찾지 못했다. 앞 단계 출력이 같았던 39건은 결과도 같았고, 결과가 바뀐 글은 모두 앞 단계 LLM 출력 변동과 함께 나타났다. 공개 제목 7건→9건은 변경 효과로 보지 않으며 의미 품질도 판정하지 않았다.
+- 로컬 자료: `out/confidence_label_unify_20261117/`(`PROCESS_before.json`·`PROCESS_after.json`에 포트·PID 기록, `before/run/`, `after/run/`, 행별 비교 `compare_before_after.json`·`compare_1116_vs_before.json`, 회귀 시험 로그 `tests/`), `logs/expert_run_20261117_152759_472541*.log`, `logs/expert_run_20261117_171454_520383*.log`. 비교에 쓴 일회성 스크립트는 정리 정책에 따라 지웠다.
 
 ## 2026-11-17 J11 제목 드리프트 판정 수정 확인
 

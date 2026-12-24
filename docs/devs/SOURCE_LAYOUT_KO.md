@@ -2,7 +2,7 @@
 
 이 문서는 `src/llm_batch`의 모듈 배치와 패키지 책임, 현재 코드에 있는 교차 의존, 코드를 바꿀 때 지킬 규칙을 설명한다. 실행 흐름은 [아키텍처](../ARCHITECTURE.md)를 따른다.
 
-`src/llm_batch` 바깥의 `src/solverkit`은 vulnforge에서 이식한 검색 챌린지 솔버 키트다(자기완결·표준 라이브러리·원본 출처는 `src/solverkit/NOTICE.md`). `llm_batch` 본체는 이 패키지를 모르고, 연결 점은 `browser_search/solver_bridge.py` 한 곳이다 — 갱신·수정 규칙은 [차단 화면 솔버](BROWSER_SEARCH_SOLVER_KO.md)를 따른다.
+`src/solverkit`은 검색 서비스 두 곳이 공유한다. `mcp_bridge/solver_gate.py`는 엔진과 주소별 대기 상태를 기록하고 `browser_search/solver_bridge.py`는 브라우저의 차단 화면을 처리한다. 키트를 갱신할 때는 두 연결부의 회귀 검사를 함께 실행한다. [설정과 진단](BROWSER_SEARCH_SOLVER_KO.md) · [외부 코드 고지](../../src/solverkit/NOTICE.md)
 
 ## 루트 모듈
 
@@ -28,7 +28,7 @@
 
 | 패키지 | 책임 |
 | --- | --- |
-| `domain/` | 공유 도메인 모델(`models`), 정적 규칙(`rules`), `BatchContextMemory`, 별칭 학습, 제목 무결성 |
+| `domain/` | 공유 도메인 모델(`models`), 정적 규칙(`rules`), `BatchContextMemory`, 별칭 학습, 제목 무결성, confidence 라벨 해석·비교(`confidence`) |
 | `experts/` | 전문가 역할, `Orchestrator`와 `ConversationContext`, 원문 span 유틸리티(`source_spans`, `utils`) |
 | `prompts/` | 전문가·파이프라인 프롬프트와 router |
 | `grounding/` | 후보 보존, 근거 연결, 화자·발화 역할, 기록 전용 선택 기능의 계약 |
@@ -67,7 +67,7 @@
 - **분리 전후 동등성:** 함수나 모듈을 옮기는 정리는 docstring을 뺀 AST가 같은지 확인하고, 관련 기능 시험을 함께 실행한다. 판정 규칙이나 기본값을 바꾸는 변경과 섞지 않는다.
 - **docstring과 주석:** 패키지·핵심 모듈 docstring은 한국어로 책임, 의존 경계, 확인되지 않으면 막는(fail-closed) 이유를 설명한다. 주석은 코드가 하는 일을 반복하지 않고 유지해야 할 불변식이나 이유를 적는다.
 - **한국어 문구:** 주석·docstring·로그·화면 문구는 자연스러운 한국어로 쓰고, 영어 개발 용어를 한 단어씩 옮긴 표현은 아래 [한국어 표기 기준](#한국어-표기-기준)의 말로 바꾼다. 프롬프트, 정규식, 키워드 목록, 비교하거나 결과에 저장하는 문자열은 문장처럼 보여도 판정 동작의 일부이므로 표현 정리 작업에서 바꾸지 않는다. 문구만 고친 변경은 docstring과 출력·예외·도움말 메시지를 뺀 AST가 같은지 확인한다.
-- **로그 문구:** 대시보드의 `presentation.js`(`stageOf`, `categoryOf`)는 로그 줄의 이모지 표지(✅ 📊 📌 📝 🤖 ⚠ ❌ 🖼), `오류`·`실패`·`검색` 같은 낱말, `[llm-stream]` 같은 태그, 영어 전문가 이름으로 단계와 종류를 나눈다. 로그 문구를 고칠 때 이 표지를 지우지 않는다.
+- **로그 분류**는 대시보드의 `presentation.js`에서 담당한다. `stageOf`는 `Post ID:`, `[OK] Post … 완료`, `token usage`, VLM·OCR과 영어 전문가 이름으로 단계를 구분한다. `categoryOf`는 `[WARN]`, `오류`·`실패`·`검색` 같은 낱말과 `[llm-stream]` 등의 태그로 종류를 나눈다. 이전 로그의 기호도 인식하며 원문은 그대로 표시한다.
 - **프롬프트:** 실제 LLM 입력에는 장식용 emoji, box drawing, variation selector를 쓰지 않는다. JSON key, enum, 의미 규칙은 유지한다. 로그·대시보드 상태 아이콘은 LLM 입력이 아니므로 별개다.
 - **옛 경로:** 과거 loop 보고서의 이전 import 경로는 당시 증거 위치를 설명하므로 일괄 수정하지 않는다. 현재 실행·개발 문서와 import에는 현재 경로만 쓴다.
 
