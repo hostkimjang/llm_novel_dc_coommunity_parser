@@ -1,12 +1,11 @@
-from __future__ import annotations
+"""DecisionCallLedger frame을 담는 shadow 전용 framed WAL v2 어댑터.
 
-"""Shadow-only framed WAL v2 adapter for DecisionCallLedger frames.
-
-Unlike the current ``DecisionCallLedgerRegistry`` frame-directory writer, this
-adapter keeps a bounded segment index and does not reload every historic frame
-on append.  It is not wired into ``expert_main`` yet; use it only in a
-dedicated canary after replay-equivalence verification.
+frame 디렉터리에 쓰는 현재 ``DecisionCallLedgerRegistry``와 달리, 크기가 제한된 segment 인덱스를 유지하고
+추가할 때마다 과거 frame을 모두 다시 읽지 않는다. 아직 ``expert_main``에 연결하지 않았다.
+재생 동등성을 검증한 뒤 전용 canary에서만 사용한다.
 """
+
+from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
@@ -17,7 +16,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, Mapping
 
-from .framed_wal import FramedWAL, FramedWalError
+from .framed_wal import FramedWAL
 
 
 SCHEMA = "decision_call_ledger_framed_v2"
@@ -41,12 +40,11 @@ def _hex_sha256(value: Any, field: str) -> str:
 
 
 def _legacy_replay_source(readback: Mapping[str, Any]) -> tuple[str, list[Dict[str, Any]]]:
-    """Validate and deterministically order a legacy registry readback.
+    """기존 레지스트리의 readback을 검증하고 결정론적으로 정렬한다.
 
-    This intentionally validates only the immutable transport envelope.  The
-    source ``DecisionCallLedgerRegistry.readback()`` remains responsible for
-    semantic frame validation (retry lineage, row seals, and publication
-    links); the adapter does not become a second production ledger runtime.
+    여기서는 불변 전송 envelope만 일부러 검증한다. frame의 의미 검증(재시도 계보, 행 봉인, 공개 link)은
+    원본인 ``DecisionCallLedgerRegistry.readback()``이 계속 맡는다. 이 어댑터가 두 번째 운영 장부 런타임이
+    되어서는 안 된다.
     """
     if not isinstance(readback, Mapping) or readback.get("schema_version") != LEGACY_READBACK_SCHEMA:
         raise DecisionLedgerV2Error("legacy readback schema mismatch")
@@ -86,11 +84,10 @@ def _legacy_replay_source(readback: Mapping[str, Any]) -> tuple[str, list[Dict[s
 def replay_legacy_readback_to_v2(
     ledger: "DecisionCallLedgerV2", readback: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    """Replay one validated legacy readback into an empty shadow v2 ledger.
+    """검증된 기존 readback 하나를 빈 shadow v2 장부에 재생한다.
 
-    The destination must be empty so an equivalence receipt can never hide
-    pre-existing or cross-run frames.  Production wiring is deliberately out
-    of scope; callers opt into this adapter from tests or a dedicated canary.
+    대상은 반드시 비어 있어야 한다. 그래야 동등성 receipt가 먼저 있던 frame이나 다른 실행의 frame을
+    숨기지 못한다. 운영 연결은 일부러 범위에서 뺐다. 시험이나 전용 canary에서만 명시적으로 사용한다.
     """
     if not isinstance(ledger, DecisionCallLedgerV2):
         raise DecisionLedgerV2Error("ledger must be DecisionCallLedgerV2")
@@ -260,12 +257,10 @@ class DecisionCallLedgerV2:
             _atomic(self.checkpoint_path, receipt); return receipt
 
     def compact(self, checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
-        """Compact immutable segments only after a durable matching checkpoint.
+        """내용이 일치하는 checkpoint가 디스크에 남은 뒤에만 불변 segment를 압축한다.
 
-        The receipt is persisted before the index swap and before any source
-        segment is removed.  A crash between those steps therefore leaves an
-        orphan that is fail-closed until :meth:`reconcile_compaction` is
-        explicitly invoked.
+        receipt는 인덱스를 교체하고 원본 segment를 지우기 전에 저장한다. 그래서 그 사이에 crash가 나면
+        고아 segment가 남고, :meth:`reconcile_compaction`을 명시적으로 호출할 때까지 fail-closed로 막힌다.
         """
         with _lock(self.lock_path):
             state = self._read_index()
@@ -314,7 +309,7 @@ class DecisionCallLedgerV2:
             return receipt
 
     def recover(self) -> Dict[str, Any]:
-        """Repair torn tails only; never implicitly rebuild or absorb evidence."""
+        """잘린 끝부분만 복구한다. 증거를 암묵적으로 다시 만들거나 흡수하지 않는다."""
         with _lock(self.lock_path):
             return self._recover_locked()
 
@@ -325,7 +320,7 @@ class DecisionCallLedgerV2:
         return dict(state)
 
     def reconcile_compaction(self) -> Dict[str, Any]:
-        """Explicitly remove only receipt-authorized compaction orphans."""
+        """receipt가 허가한 압축 고아 segment만 명시적으로 제거한다."""
         with _lock(self.lock_path):
             state = self._read_index()
             indexed_paths = {segment["path"] for segment in state["segments"]}
@@ -443,7 +438,7 @@ class DecisionCallLedgerV2:
         return scans
 
     def _verify_append_evidence_locked(self, state: Mapping[str, Any]) -> None:
-        """Keep steady-state append bounded while retaining crash fail-closed checks."""
+        """crash 시 fail-closed 검사를 유지하면서 평상시 추가 비용을 일정하게 묶는다."""
         self._validate_index_shape(state)
         indexed_paths = {segment["path"] for segment in state["segments"]}
         physical_paths = self._physical_segment_paths_locked()

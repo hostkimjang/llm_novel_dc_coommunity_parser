@@ -1,11 +1,10 @@
-from __future__ import annotations
+"""기준 공개 WAL에 묶인 추가 전용 검토 복구 sidecar.
 
-"""Append-only review recovery sidecar bound to authoritative publication WAL.
-
-The sidecar is deliberately outside the serialized result, candidate ledger,
-publish ledger, and checkpoint.  A proposal can therefore be audited without
-changing the already-committed public projection or any publication hash.
+이 sidecar는 일부러 직렬화된 결과, 후보 장부, 공개 장부, checkpoint 밖에 둔다. 그래서 이미 커밋된
+공개 projection이나 공개 해시를 바꾸지 않고 제안을 감사할 수 있다.
 """
+
+from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -44,7 +43,7 @@ _PROCESS_LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class RecoveryActivationError(ValueError):
-    """Raised when a recovery proposal cannot be safely appended or replayed."""
+    """복구 제안을 안전하게 추가하거나 재생할 수 없으면 발생한다."""
 
 
 def _canonical_payload(value: Any) -> Any:
@@ -135,11 +134,10 @@ def _fsync_directory(path: Path) -> None:
 
 
 def load_or_create_recovery_activation_hmac_key(path: Path | str) -> bytes:
-    """Load or atomically create a scope-local private HMAC key.
+    """scope 전용 비공개 HMAC 키를 읽거나 원자적으로 만든다.
 
-    The key is never placed in the result, publication WAL, checkpoint,
-    recovery journal, or manifest. Losing the key disables proposal
-    verification but cannot affect the base public decision.
+    키는 결과, 공개 WAL, checkpoint, 복구 journal, manifest 어디에도 넣지 않는다. 키를 잃으면
+    제안을 검증할 수 없지만 기존 공개 판정에는 영향이 없다.
     """
 
     key_path = Path(path)
@@ -517,11 +515,10 @@ def derive_review_recovery_capability(
     *,
     hmac_key: bytes,
 ) -> str:
-    """Derive a replay-stable token whose scope can only authorize sidecar append.
+    """재생해도 같은 토큰을 만든다. 이 토큰의 범위로는 sidecar 추가만 허가할 수 있다.
 
-    This is an integrity capability, not a public-writer credential.  Its
-    deterministic derivation makes crash reconciliation idempotent; the raw
-    value is never stored in the journal.
+    무결성 확인용 capability이며 공개 writer의 자격 증명이 아니다. 결정론적으로 만들기 때문에 crash 뒤
+    재조정을 여러 번 해도 결과가 같다. 원래 값은 journal에 저장하지 않는다.
     """
 
     authoritative = (
@@ -557,10 +554,10 @@ def _title_key(value: Any) -> str:
 
 
 def _canonical_detail_identity(value: Any) -> tuple[str, str] | None:
-    """Derive a stable platform identity from serialized official detail URLs.
+    """직렬화된 공식 상세 URL에서 안정적인 플랫폼 identity를 만든다.
 
-    This is intentionally a parser, not a resolver: no URL is fetched and
-    slugs, listing pages, hashes, and unknown hosts never become identities.
+    resolver가 아니라 일부러 parser로만 만들었다. URL을 가져오지 않으며 slug, 목록 페이지, hash,
+    알 수 없는 host는 identity가 될 수 없다.
     """
     if not isinstance(value, str) or not value.strip():
         return None
@@ -612,12 +609,10 @@ def _verified_detail_candidate(candidate: Mapping[str, Any]) -> tuple[str, str] 
 def extract_direct_ocr_review_proposals(
     canonical_result: Mapping[str, Any],
 ) -> Tuple[RecoveryProposal, ...]:
-    """Build review-only proposals from already-serialized explicit OCR evidence.
+    """이미 직렬화된 명시적 OCR 증거로 검토 전용 제안을 만든다.
 
-    Existing PUBLISH rows are immutable to this recovery lane.  The extractor
-    also refuses suppressed/background-listing image titles.  It only records
-    evidence already present in the canonical WAL result and never performs a
-    search, canonical rewrite, or public title selection.
+    이 복구 경로는 기존 PUBLISH 행을 바꾸지 못한다. 억제됐거나 배경 목록에서 나온 이미지 제목도 거부한다.
+    canonical WAL 결과에 이미 있는 증거만 기록하며 검색, canonical 재작성, 공개 제목 선택은 하지 않는다.
     """
 
     if not isinstance(canonical_result, Mapping) or canonical_result.get("error"):
@@ -884,7 +879,7 @@ def _activation_key(
 
 
 class RecoveryActivationRegistry:
-    """Process-safe append-only CAS journal for audit-only recovery proposals."""
+    """감사 전용 복구 제안을 담는 추가 전용 CAS journal. 여러 프로세스에서 안전하다."""
 
     def __init__(
         self,
@@ -1002,8 +997,8 @@ class RecoveryActivationRegistry:
         prefix_end = payload.rfind(b"\n") + 1
         repaired_payload = payload[:prefix_end]
         removed_tail = payload[prefix_end:]
-        # Validate every completed frame before mutating the file. A corrupt
-        # middle frame or completed invalid line is never repaired.
+        # 파일을 바꾸기 전에 완결된 frame을 모두 검증한다. 중간 frame이 손상됐거나
+        # 완결된 줄이 잘못됐으면 절대 복구하지 않는다.
         self._parse_events(repaired_payload)
         with self.path.open("r+b") as handle:
             handle.truncate(prefix_end)

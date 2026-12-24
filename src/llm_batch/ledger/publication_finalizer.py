@@ -1,11 +1,10 @@
-from __future__ import annotations
+"""기존 공개 계약 경계를 감싸는 copy-on-write façade.
 
-"""Copy-on-write façade for the existing publication contract boundary.
-
-This module intentionally owns no publication semantics and no durable write.
-It only delegates contract evaluation and application to ``promotion_gate`` so
-callers can migrate orchestration without changing the authoritative result.
+이 모듈은 공개 의미 규칙과 내구성 쓰기를 일부러 맡지 않는다. 계약 평가와 적용을 ``promotion_gate``에
+넘기기만 하므로, 호출자는 기준 결과를 바꾸지 않고 실행 순서 코드를 옮길 수 있다.
 """
+
+from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any, Iterable, Mapping, MutableMapping, Optional
@@ -20,15 +19,14 @@ from ..promotion_gate import (
 
 
 class PublicationFinalizationError(RuntimeError):
-    """Raised when the façade cannot produce a complete copied result."""
+    """façade가 완전한 복사본 결과를 만들 수 없으면 발생한다."""
 
 
 class PublicationFinalizer:
-    """Stateless compatibility boundary around the legacy contract functions.
+    """기존 계약 함수를 감싸는 상태 없는 호환 경계.
 
-    ``apply`` never mutates the supplied identity.  A fully independent copy is
-    returned only after the authoritative apply function completes, so a
-    partial failure cannot leak a partially finalized identity to the caller.
+    ``apply``는 전달받은 identity를 절대 바꾸지 않는다. 기준이 되는 apply 함수가 끝난 뒤에만 완전히 독립된
+    복사본을 돌려준다. 그래서 중간에 실패해도 일부만 확정된 identity가 호출자에게 새어 나가지 않는다.
     """
 
     __slots__ = ()

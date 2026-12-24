@@ -1,15 +1,14 @@
-"""Fail-closed selective-compute routing contracts.
+"""fail-closed 방식의 선택적 연산 라우팅 계약.
 
-P4 chooses only a *compute lane*.  It never changes a publication decision,
-candidate set, title, URL, or promotion-gate output.  Unknown or unbound
-evidence always selects the existing full-expert lane.  A cheap lane can be
-observed only when every pre-registered safety prerequisite is positively
-bound.  All receipts are immutable, self-fingerprinted sidecars.
+P4는 *연산 경로*만 고른다. 공개 판정, 후보 집합, 제목, URL, promotion-gate 출력은 절대 바꾸지 않는다.
+증거를 알 수 없거나 묶이지 않았으면 항상 기존 전체 전문가 경로를 고른다. 저비용 경로는 미리 등록한
+안전 조건이 모두 확실히 묶였을 때만 관측할 수 있다. 모든 receipt는 자기 fingerprint를 담은
+불변 sidecar다.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -143,7 +142,7 @@ def _optional_nonnegative_int(value: Any, field_name: str) -> Optional[int]:
 
 
 def normalize_optional_nonnegative_count(value: Any) -> Optional[int]:
-    """Preserve missing/invalid counters as null instead of laundering them to zero."""
+    """누락되거나 잘못된 카운터를 0으로 바꾸지 않고 null로 보존한다."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -771,10 +770,9 @@ def _derive_hard_risks(
 ) -> Tuple[str, ...]:
     risks: set[str] = set()
     if policy.evidence_scope != EVIDENCE_SCOPE_SYNTHETIC:
-        # v1 has exact saved-artifact replay in its harness, but no reusable
-        # typed source-readback receipt for arbitrary actual observations.
-        # Therefore actual scopes cannot become cheap merely by self-asserting
-        # VALID digest strings.
+        # v1 harness는 저장된 산출물을 정확히 재생할 수 있다. 그러나 임의의 실제 관측에 다시 쓸 수 있는
+        # typed source-readback receipt는 아직 없다. 그래서 실제 scope는 VALID digest 문자열을
+        # 스스로 주장하는 것만으로는 저비용 경로가 될 수 없다.
         risks.add("ACTUAL_SOURCE_READBACK_NOT_IMPLEMENTED")
     if observation.source_binding_status != "VALID":
         risks.add("SOURCE_BINDING_INVALID")
@@ -1139,8 +1137,8 @@ def evaluate_selective_compute_receipts(
     public_changes = sum(item.public_decision_changed for item in rebuilt)
     candidate_changes = sum(item.candidate_set_changed for item in rebuilt)
     applied = sum(item.route_applied or item.action_applied for item in rebuilt)
-    # FROZEN_ACTUAL conversion remains deliberately disabled in v1.  A boolean
-    # flag is not an artifact readback receipt and can never unlock metrics.
+    # v1에서는 FROZEN_ACTUAL 변환을 일부러 꺼 둔다. boolean 플래그는 산출물 readback receipt가
+    # 아니므로 지표를 절대 열 수 없다.
     metric_scope_allowed = policy.evidence_scope == EVIDENCE_SCOPE_SYNTHETIC
     labels_complete = bool(truth_snapshot) and set(truth_snapshot) == set(receipt_by_post)
     if metric_scope_allowed and labels_complete:

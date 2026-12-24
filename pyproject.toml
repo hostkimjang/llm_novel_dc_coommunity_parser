@@ -13,6 +13,9 @@ dependencies = [
   "kiwipiepy>=0.18",
 ]
 
+[project.optional-dependencies]
+vlm-ocr = ["Pillow>=10"]
+
 [project.scripts]
 llm-batch = "llm_batch.cli:main"
 mcp-bridge = "llm_batch.mcp_bridge.server:main"
@@ -20,4 +23,7 @@ mcp-bridge = "llm_batch.mcp_bridge.server:main"
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+solverkit = ["NOTICE.md", "LICENSES/*.txt"]
 

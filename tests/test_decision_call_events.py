@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from src.llm_batch.ledger.decision_call_events import (
     DecisionCallLedgerConflict,
@@ -93,6 +98,7 @@ class DecisionCallLedgerTest(unittest.TestCase):
         ordinal: int = 0,
         parent: str | None = None,
         start_ns: int = START_NS,
+        resolved_model: str | None = None,
     ):
         return registry.record_dispatch_intent(
             row,
@@ -103,7 +109,7 @@ class DecisionCallLedgerTest(unittest.TestCase):
             stage="GATEKEEPER",
             modality="TEXT",
             requested_model="requested-model",
-            resolved_model=None,
+            resolved_model=resolved_model,
             endpoint="http://127.0.0.1:8000/v1",
             backend="http",
             started_at=STARTED_AT,
@@ -142,6 +148,45 @@ class DecisionCallLedgerTest(unittest.TestCase):
             finished_at=FINISHED_AT,
             monotonic_finished_ns=finish_ns,
         )
+
+    def test_contended_writes_verify_once_and_persist_before_returning(self) -> None:
+        registry = self.registry()
+        row = self.row(registry)
+        queued = threading.Event()
+
+        class ObservedQueue(deque):
+            def append(self, item):
+                super().append(item)
+                if len(self) == 4:
+                    queued.set()
+
+        registry._pending_writes = ObservedQueue()
+        with patch.object(registry, "_reload_frames", wraps=registry._reload_frames) as scan:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                with registry._lock:
+                    futures = [
+                        executor.submit(
+                            self.dispatch, registry, row,
+                            call_id=f"call-{number}", logical_call_id=f"logical-{number}",
+                        )
+                        for number in range(4)
+                    ]
+                    self.assertTrue(queued.wait(timeout=5))
+                self.assertTrue(all(future.result(timeout=5)[1] for future in futures))
+            self.assertEqual(scan.call_count, 1)
+        reopened = self.registry(create_new=False)
+        self.assertEqual(len(reopened.readback()["frames"]), 4)
+        self.assertEqual(reopened.summary()["open_call_count"], 4)
+
+    def test_invalid_terminal_model_is_rejected_before_publish(self) -> None:
+        registry = self.registry()
+        row = self.row(registry)
+        self.dispatch(registry, row, resolved_model="dispatch-model")
+        with self.assertRaisesRegex(DecisionCallLedgerError, "terminal resolved_model mismatch"):
+            self.terminal(registry, row)
+        reopened = self.registry(create_new=False)
+        self.assertEqual(len(reopened.readback()["frames"]), 1)
+        self.assertEqual(reopened.summary()["open_call_count"], 1)
 
     def test_roundtrip_idempotence_seal_link_and_readback(self) -> None:
         registry = self.registry()
@@ -193,11 +238,60 @@ class DecisionCallLedgerTest(unittest.TestCase):
         row = self.row(registry)
         self.dispatch(registry, row)
         frame_path = next((self.root / "ledger" / "frames").glob("dispatch_intent_*.json"))
-        payload = json.loads(frame_path.read_text(encoding="utf-8"))
-        payload["payload"]["request_sha256"] = "f" * 64
-        frame_path.write_text(json.dumps(payload), encoding="utf-8")
+        before = frame_path.stat()
+        original = frame_path.read_bytes()
+        tampered = original.replace(REQUEST_SHA.encode(), b"f" * 64)
+        self.assertNotEqual(tampered, original)
+        frame_path.write_bytes(tampered)
+        os.utime(frame_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = frame_path.stat()
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+        with self.assertRaisesRegex(DecisionCallLedgerError, "self hash"):
+            self.terminal(registry, row)
+        self.assertEqual(list((self.root / "ledger" / "frames").iterdir()), [frame_path])
         with self.assertRaisesRegex(DecisionCallLedgerError, "self hash"):
             self.registry(create_new=False, bound=False)
+
+    def test_warm_registry_rejects_invalid_and_deleted_frame(self) -> None:
+        registry = self.registry()
+        row = self.row(registry)
+        self.dispatch(registry, row)
+        self.terminal(registry, row)
+        registry.seal_row(row, sealed_at=FINISHED_AT, monotonic_finished_ns=FINISH_NS)
+        terminal = next((self.root / "ledger" / "frames").glob("terminal_*.json"))
+        terminal.write_bytes(b"{broken JSON")
+        with self.assertRaisesRegex(DecisionCallLedgerError, "invalid ledger frame"):
+            registry.readback()
+        terminal.unlink()
+        with self.assertRaisesRegex(DecisionCallLedgerIncomplete, "without terminal"):
+            registry.readback()
+
+    def test_independent_writers_refresh_row_indexes_before_append(self) -> None:
+        scope = _scope((101, 102))
+        first = self.registry(scope=scope)
+        second = self.registry(scope=scope, create_new=False)
+        row = self.row(first)
+        other_row = self.row(second, attempt="other-row", index=2, post_id=102)
+
+        self.dispatch(first, row)
+        self.dispatch(second, other_row, call_id="other-call")
+        with self.assertRaisesRegex(DecisionCallLedgerConflict, "logical retry ordinal reused"):
+            self.dispatch(second, row, call_id="duplicate-logical-call")
+        self.terminal(second, row)
+        seal, _ = first.seal_row(
+            row, sealed_at=FINISHED_AT, monotonic_finished_ns=FINISH_NS,
+        )
+        with self.assertRaisesRegex(DecisionCallLedgerConflict, "late dispatch"):
+            self.dispatch(second, row, call_id="late-call", logical_call_id="late-logical")
+        self.terminal(first, other_row, call_id="other-call")
+        other_seal, _ = second.seal_row(
+            other_row, sealed_at=FINISHED_AT, monotonic_finished_ns=FINISH_NS,
+        )
+
+        self.assertEqual(seal["payload"]["event_frame_count"], 2)
+        self.assertEqual(other_seal["payload"]["event_frame_count"], 2)
+        self.assertNotEqual(seal["payload"]["event_root_sha256"], other_seal["payload"]["event_root_sha256"])
+        self.assertEqual(first.readback(), second.readback())
 
     def test_intent_without_terminal_is_partial_and_cannot_seal(self) -> None:
         registry = self.registry()

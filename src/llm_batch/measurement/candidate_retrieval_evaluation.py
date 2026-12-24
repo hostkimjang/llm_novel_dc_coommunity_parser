@@ -168,7 +168,7 @@ def observation_from_saved_shadow(snapshot_row: Mapping[str, Any], lane_name: st
         return failure("KNOWN_SCOPE_INVALID", invalid=True)
     if len(set(scopes)) > 1:
         return failure("RECEIPT_SCOPE_MISMATCH", invalid=True)
-    # Missing fields never hide contradictions between other known carriers.
+    # 필드가 빠졌다고 해서 값이 있는 다른 기록끼리의 모순을 가리지 않는다.
     for names in (("run_id", "attempt_run_id"), ("input_index",), ("post_id",), ("row_attempt_id", "attempt_id")):
         known = [carrier[name] for carrier in [coordinate, meta, attempt_row, ledger_row, binding]
                  if isinstance(carrier, Mapping) for name in names if carrier.get(name) is not None]

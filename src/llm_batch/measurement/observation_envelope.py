@@ -1,13 +1,11 @@
-from __future__ import annotations
+"""공개에 쓰지 않고 덧붙이기만 하는 관측 envelope과 sidecar receipt.
 
-"""Additive, no-public-write observation envelopes and sidecar receipts.
-
-This module is intentionally unused by the runtime by default.  It provides a
-small, independently verifiable envelope around measurement payloads while
-leaving legacy receipts, ``run_meta`` and publication WAL records untouched.
-Both records are self-hashed using canonical JSON and always carry
-``public_apply=False``.
+런타임은 기본적으로 이 모듈을 일부러 쓰지 않는다. 기존 receipt, ``run_meta``, 공개 WAL 레코드는 건드리지
+않고, 측정 payload를 독립적으로 검증할 수 있는 작은 envelope으로 감싼다. 두 레코드 모두 canonical JSON으로
+계산한 self-hash를 담으며 항상 ``public_apply=False``다.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -17,7 +15,7 @@ from typing import Any, Mapping
 
 OBSERVATION_ENVELOPE_SCHEMA = "observation_envelope_v1"
 SIDECAR_RECEIPT_SCHEMA = "sidecar_receipt_v1"
-# Descriptive aliases used by callers that refer to schemas as versions.
+# 스키마를 버전으로 부르는 호출자를 위한 별칭.
 OBSERVATION_ENVELOPE_V1 = OBSERVATION_ENVELOPE_SCHEMA
 SIDECAR_RECEIPT_V1 = SIDECAR_RECEIPT_SCHEMA
 
@@ -69,7 +67,7 @@ _STORAGE_BINDING_FIELDS = {
 
 
 class ObservationEnvelopeError(ValueError):
-    """Raised when an observation envelope or sidecar receipt is invalid."""
+    """관측 envelope이나 sidecar receipt가 잘못됐으면 발생한다."""
 
 
 ObservationEnvelopeValidationError = ObservationEnvelopeError
@@ -86,7 +84,7 @@ def _canonical(value: Any) -> Any:
 
 
 def canonical_sha256(value: Any) -> str:
-    """Return the canonical SHA-256 used by both receipt families."""
+    """두 receipt 계열이 함께 쓰는 canonical SHA-256을 반환한다."""
     encoded = json.dumps(_canonical(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -217,7 +215,7 @@ def _validate_envelope_material(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def build_observation_envelope(*, observation_kind: str, producer: str, producer_schema_version: str, rule_version: str, mode: str, authority_class: str, coordinate: Mapping[str, Any], publication_binding: Mapping[str, Any], source_lineage: Mapping[str, Any], payload_ref: Mapping[str, Any], parent_refs: list[str]) -> dict[str, Any]:
-    """Build a self-hashed ``observation_envelope_v1`` record."""
+    """self-hash를 담은 ``observation_envelope_v1`` 레코드를 만든다."""
     material = _validate_envelope_material({
         "schema_version": OBSERVATION_ENVELOPE_SCHEMA,
         "observation_kind": observation_kind,
@@ -326,11 +324,10 @@ def reference_legacy_receipt(
     legacy_schema: str,
     canonical_receipt_hash: str | None = None,
 ) -> dict[str, str]:
-    """Return a hash-only reference to a validated legacy receipt.
+    """검증된 기존 receipt를 해시로만 참조한다.
 
-    The input is never modified.  Callers should run the legacy validator
-    before invoking this helper; this function intentionally does not rewrite
-    or embed legacy fields.
+    입력은 절대 바꾸지 않는다. 호출자가 이 함수를 부르기 전에 기존 검증기를 실행해야 한다.
+    이 함수는 일부러 기존 필드를 다시 쓰거나 담지 않는다.
     """
     if not isinstance(legacy_schema, str) or not legacy_schema.strip():
         raise ObservationEnvelopeError("legacy_schema must be non-empty text")
@@ -343,7 +340,7 @@ def reference_legacy_receipt(
 
 
 def reference_legacy_receipt_hash(*, legacy_schema: str, canonical_receipt_hash: str) -> dict[str, str]:
-    """Reference a hash supplied by a caller that already validated its receipt."""
+    """호출자가 이미 receipt를 검증하고 넘긴 해시를 참조한다."""
     if not isinstance(legacy_schema, str) or not legacy_schema.strip():
         raise ObservationEnvelopeError("legacy_schema must be non-empty text")
     return {
@@ -352,8 +349,8 @@ def reference_legacy_receipt_hash(*, legacy_schema: str, canonical_receipt_hash:
     }
 
 
-# Explicit aliases make the additive contract discoverable without wiring it
-# into expert_main or any existing writer.
+# expert_main이나 기존 writer에 연결하지 않고도 추가 계약을 찾을 수 있도록
+# 별칭을 명시한다.
 build_observation_envelope_v1 = build_observation_envelope
 validate_observation_envelope_v1 = validate_observation_envelope
 build_sidecar_receipt_v1 = build_sidecar_receipt

@@ -1,13 +1,14 @@
-"""Durable typed ledger for physical model-call attempts.
+"""실제 모델 호출 시도를 기록하는 내구성 있는 typed 장부.
 
-The ledger is deliberately independent from result rows and the publication
-decision WAL.  Every committed object is an immutable, self-hashed JSON frame
-published with an exclusive atomic link.  Prompt and response bodies are never
-accepted by this API; callers provide only their SHA-256 digests.
+이 장부는 결과 행이나 공개 판정 WAL과 일부러 분리해 두었다. 커밋한 객체는 모두 self-hash를 담은
+불변 JSON frame이며, 배타적 atomic link로 게시한다. 이 API는 prompt와 응답 본문을 받지 않는다.
+호출자는 SHA-256 digest만 넘긴다.
 """
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -18,7 +19,9 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+
+from ._frame_read_leases import FrameReadLeases
 
 
 LEDGER_SCOPE_SCHEMA = "decision_call_ledger_scope_v1"
@@ -71,19 +74,19 @@ _LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class DecisionCallLedgerError(ValueError):
-    """Base error for malformed, incomplete, or unsafe call ledgers."""
+    """형식이 잘못됐거나 불완전하거나 안전하지 않은 호출 장부의 기본 오류."""
 
 
 class DecisionCallLedgerConflict(DecisionCallLedgerError):
-    """Raised when one immutable identity is reused with another payload."""
+    """같은 불변 identity를 다른 payload로 다시 쓰면 발생한다."""
 
 
 class DecisionCallLedgerIncomplete(DecisionCallLedgerError):
-    """Raised when a row cannot be sealed because call evidence is incomplete."""
+    """호출 증거가 불완전해 행을 봉인할 수 없으면 발생한다."""
 
 
 class DecisionCallLedgerDisabled(DecisionCallLedgerError):
-    """Raised when a write is attempted while instrumentation is disabled."""
+    """계측이 꺼진 상태에서 쓰려고 하면 발생한다."""
 
 
 def _canonical_payload(value: Any) -> Any:
@@ -238,7 +241,7 @@ def _atomic_replace(path: Path, payload: bytes) -> None:
 
 
 def _exclusive_publish(path: Path, payload: bytes) -> bool:
-    """Atomically publish a fully fsynced immutable frame without replacement."""
+    """fsync까지 끝난 불변 frame을 기존 파일을 덮어쓰지 않고 원자적으로 게시한다."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(
@@ -395,7 +398,7 @@ class RowAttemptScope:
 
 
 class DecisionCallLedgerRegistry:
-    """Immutable-frame CAS registry for physical model-call evidence."""
+    """실제 모델 호출 증거를 불변 frame으로 관리하는 CAS 레지스트리."""
 
     def __init__(
         self,
@@ -409,9 +412,13 @@ class DecisionCallLedgerRegistry:
         arm: Optional[str] = None,
         fresh_execution_mode: Optional[bool] = None,
         stage_allowlist: Optional[Sequence[str]] = None,
+        protect_fresh_frames: bool = False,
     ) -> None:
         self.enabled = _strict_bool(enabled, "enabled")
         self._lock = threading.RLock()
+        self._writers = threading.Condition()
+        self._pending_writes: deque[tuple[Callable[[], Any], Future[Any]]] = deque()
+        self._writing = False
         self.path = Path(path).resolve() if path is not None else None
         self.frames_dir = self.path / "frames" if self.path is not None else None
         self.scope_path = self.path / "scope.json" if self.path is not None else None
@@ -428,7 +435,12 @@ class DecisionCallLedgerRegistry:
         }
         self.stage_allowlist: Tuple[str, ...] = tuple(DEFAULT_STAGE_ALLOWLIST)
         self._frames: Dict[str, Dict[str, Any]] = {}
+        self._frame_digests_by_name: Dict[str, Tuple[bytes, str]] = {}
+        self._read_leases: Optional[FrameReadLeases] = None
+        self._indexes_valid = True
+        self._call_frames_by_row: Dict[Tuple[Any, ...], list[Dict[str, Any]]] = {}
         self._dispatch_by_call: Dict[str, Dict[str, Any]] = {}
+        self._dispatch_logical_ordinals: set[Tuple[Any, ...]] = set()
         self._terminal_by_call: Dict[str, Dict[str, Any]] = {}
         self._seal_by_row: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._abort_by_row: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
@@ -473,7 +485,9 @@ class DecisionCallLedgerRegistry:
             self.publication_scope_id = descriptor["publication_scope_id"]
             self.measurement_bindings = dict(stored["measurement_bindings"])
             self.stage_allowlist = tuple(stored["stage_allowlist"])
-            self._reload_frames()
+            if create_new and protect_fresh_frames:
+                self._read_leases = FrameReadLeases.open(self.frames_dir)
+            self._reload_frames(full=True)
 
     @staticmethod
     def _normalize_measurement_bindings(
@@ -861,65 +875,116 @@ class DecisionCallLedgerRegistry:
             "linked_at": _iso_timestamp(payload.get("linked_at"), "linked_at"),
         }
 
-    def _reload_frames(self) -> None:
-        self._frames = {}
+    def close_read_leases(self) -> None:
+        with self._lock:
+            if self._read_leases is not None:
+                self._read_leases.close()
+                self._read_leases = None
+
+    def _reload_frames(self, *, full: bool = False) -> None:
         assert self.frames_dir is not None
-        for path in sorted(self.frames_dir.iterdir()):
-            if path.name.startswith(".") and path.name.endswith(".tmp"):
-                continue
-            if not path.is_file() or path.suffix != ".json":
-                raise DecisionCallLedgerError(f"unexpected ledger frame entry: {path.name}")
+        leases = self._read_leases
+        if leases is not None and not full:
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise DecisionCallLedgerError(f"invalid ledger frame {path}: {exc}") from exc
-            frame = self._validate_frame(value)
-            if path.name != self._frame_filename(frame):
-                raise DecisionCallLedgerError("ledger frame filename/identity mismatch")
-            identity = frame["identity_sha256"]
-            if identity in self._frames:
-                raise DecisionCallLedgerConflict("duplicate ledger frame identity")
-            self._frames[identity] = frame
-        self._rebuild_indexes()
+                changed = leases.changed_names()
+                if (self._indexes_valid and len(leases.leases) == len(self._frames)
+                        and all(name in leases.leases for name in changed)):
+                    return
+            except (OSError, ValueError):
+                pass
+            # 다른 writer가 썼거나 알림이 넘쳤거나 알림을 쓸 수 없는 경우다. 이 레지스트리는
+            # 전체 바이트 검증과 일반적인 다중 writer 방식으로 되돌아간다.
+            self.close_read_leases()
+        frames: Dict[str, Dict[str, Any]] = {}
+        digests_by_name: Dict[str, Tuple[bytes, str]] = {}
+        with os.scandir(self.frames_dir) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                name = entry.name
+                if name.startswith(".") and name.endswith(".tmp"):
+                    continue
+                if not entry.is_file() or Path(name).suffix != ".json":
+                    raise DecisionCallLedgerError(f"unexpected ledger frame entry: {name}")
+                try:
+                    with open(entry.path, "rb") as handle:
+                        raw = handle.read()
+                    digest = hashlib.sha256(raw).digest()
+                    cached = self._frame_digests_by_name.get(name)
+                    # 파일 메타데이터가 그대로여도 디스크의 바이트를 읽어 해시한다.
+                    if cached is not None and digest == cached[0]:
+                        identity = cached[1]
+                        frame = self._frames[identity]
+                    else:
+                        value = json.loads(raw.decode("utf-8"))
+                        frame = self._validate_frame(value)
+                        if name != self._frame_filename(frame):
+                            raise DecisionCallLedgerError("ledger frame filename/identity mismatch")
+                        identity = frame["identity_sha256"]
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise DecisionCallLedgerError(f"invalid ledger frame {entry.path}: {exc}") from exc
+                if identity in frames:
+                    raise DecisionCallLedgerConflict("duplicate ledger frame identity")
+                frames[identity] = frame
+                digests_by_name[name] = (digest, identity)
+        if self._indexes_valid and digests_by_name == self._frame_digests_by_name:
+            return
+        previous = self._frames
+        self._frames = frames
+        self._indexes_valid = False
+        try:
+            self._rebuild_indexes()
+        except Exception:
+            self._frames = previous
+            raise
+        self._frame_digests_by_name = digests_by_name
+        self._indexes_valid = True
+
+    def _index_frame(self, frame: Dict[str, Any]) -> None:
+        row = RowAttemptScope.from_dict(frame["row"])
+        self._validate_row(row)
+        key = self._row_key(row)
+        payload = frame["payload"]
+        kind = frame["frame_kind"]
+        if kind in {FRAME_DISPATCH, FRAME_TERMINAL}:
+            if payload["stage"] not in self.stage_allowlist:
+                raise DecisionCallLedgerError(f"stage is not allowlisted: {payload['stage']}")
+            self._call_frames_by_row.setdefault(key, []).append(frame)
+        if kind == FRAME_DISPATCH:
+            call_id = payload["call_id"]
+            if call_id in self._dispatch_by_call:
+                raise DecisionCallLedgerConflict("physical call_id reused")
+            ordinal_key = key + (payload["logical_call_id"], payload["retry_ordinal"])
+            if ordinal_key in self._dispatch_logical_ordinals:
+                raise DecisionCallLedgerConflict("logical retry ordinal reused")
+            self._dispatch_logical_ordinals.add(ordinal_key)
+            self._dispatch_by_call[call_id] = frame
+        elif kind == FRAME_TERMINAL:
+            call_id = payload["call_id"]
+            if call_id in self._terminal_by_call:
+                raise DecisionCallLedgerConflict("double terminal for physical call")
+            self._terminal_by_call[call_id] = frame
+        elif kind == FRAME_ROW_SEAL:
+            if key in self._seal_by_row:
+                raise DecisionCallLedgerConflict("duplicate row seal")
+            self._seal_by_row[key] = frame
+        elif kind == FRAME_ROW_ABORT:
+            if key in self._abort_by_row:
+                raise DecisionCallLedgerConflict("duplicate row abort")
+            self._abort_by_row[key] = frame
+        else:
+            if key in self._link_by_row:
+                raise DecisionCallLedgerConflict("duplicate publication link")
+            self._link_by_row[key] = frame
 
     def _rebuild_indexes(self) -> None:
+        self._call_frames_by_row = {}
         self._dispatch_by_call = {}
+        self._dispatch_logical_ordinals = set()
         self._terminal_by_call = {}
         self._seal_by_row = {}
         self._abort_by_row = {}
         self._link_by_row = {}
-        logical_ordinals: Dict[Tuple[Any, ...], str] = {}
         for frame in self._frames.values():
-            row = RowAttemptScope.from_dict(frame["row"])
-            key = self._row_key(row)
-            payload = frame["payload"]
-            kind = frame["frame_kind"]
-            if kind == FRAME_DISPATCH:
-                call_id = payload["call_id"]
-                if call_id in self._dispatch_by_call:
-                    raise DecisionCallLedgerConflict("physical call_id reused")
-                ordinal_key = key + (payload["logical_call_id"], payload["retry_ordinal"])
-                if ordinal_key in logical_ordinals and logical_ordinals[ordinal_key] != call_id:
-                    raise DecisionCallLedgerConflict("logical retry ordinal reused")
-                logical_ordinals[ordinal_key] = call_id
-                self._dispatch_by_call[call_id] = frame
-            elif kind == FRAME_TERMINAL:
-                call_id = payload["call_id"]
-                if call_id in self._terminal_by_call:
-                    raise DecisionCallLedgerConflict("double terminal for physical call")
-                self._terminal_by_call[call_id] = frame
-            elif kind == FRAME_ROW_SEAL:
-                if key in self._seal_by_row:
-                    raise DecisionCallLedgerConflict("duplicate row seal")
-                self._seal_by_row[key] = frame
-            elif kind == FRAME_ROW_ABORT:
-                if key in self._abort_by_row:
-                    raise DecisionCallLedgerConflict("duplicate row abort")
-                self._abort_by_row[key] = frame
-            else:
-                if key in self._link_by_row:
-                    raise DecisionCallLedgerConflict("duplicate publication link")
-                self._link_by_row[key] = frame
+            self._index_frame(frame)
         for call_id, terminal in self._terminal_by_call.items():
             dispatch = self._dispatch_by_call.get(call_id)
             if dispatch is None:
@@ -954,12 +1019,10 @@ class DecisionCallLedgerRegistry:
             if parent_terminal["payload"]["terminal_status"] == "SUCCEEDED":
                 raise DecisionCallLedgerError("successful call cannot be retried")
         row_keys = set(self._seal_by_row) | set(self._abort_by_row) | set(self._link_by_row)
-        row_keys.update(self._row_key(RowAttemptScope.from_dict(item["row"])) for item in self._dispatch_by_call.values())
         for key in row_keys:
             if key in self._seal_by_row and key in self._abort_by_row:
                 raise DecisionCallLedgerConflict("row cannot be sealed and aborted")
             row = self._row_from_key(key)
-            evidence = self._derive_row_evidence(row)
             seal = self._seal_by_row.get(key)
             abort = self._abort_by_row.get(key)
             link = self._link_by_row.get(key)
@@ -970,6 +1033,7 @@ class DecisionCallLedgerRegistry:
             ):
                 raise DecisionCallLedgerError("row seal no longer matches call events")
             if abort is not None:
+                evidence = self._derive_row_evidence(row)
                 expected_abort = {
                     "reason_code": abort["payload"]["reason_code"],
                     "event_root_sha256": evidence["event_root_sha256"],
@@ -999,13 +1063,8 @@ class DecisionCallLedgerRegistry:
 
     def _row_call_frames(self, row: RowAttemptScope) -> list[Dict[str, Any]]:
         key = self._row_key(row)
-        frames = [
-            frame for frame in self._frames.values()
-            if frame["frame_kind"] in {FRAME_DISPATCH, FRAME_TERMINAL}
-            and self._row_key(RowAttemptScope.from_dict(frame["row"])) == key
-        ]
         return sorted(
-            frames,
+            self._call_frames_by_row.get(key, ()),
             key=lambda item: (
                 item["payload"]["monotonic_started_ns"],
                 item["payload"]["call_id"],
@@ -1060,10 +1119,9 @@ class DecisionCallLedgerRegistry:
         evidence = self._derive_row_evidence(row)
         if evidence["open_call_count"]:
             raise DecisionCallLedgerIncomplete("row has dispatch intents without terminal frames")
-        # A row containing physical calls is publishable only when at least one
-        # call has a real successful terminal.  FAILED-only and fallback-only
-        # observations must remain abort/non-estimable; otherwise an empty
-        # provider fallback could masquerade as a measured row.
+        # 실제 호출이 있는 행은 진짜 성공 종결이 하나 이상 있어야 공개할 수 있다. FAILED만 있거나
+        # fallback만 있는 관측은 abort/non-estimable로 남긴다. 그러지 않으면 빈 provider fallback이
+        # 측정된 행으로 둔갑할 수 있다.
         if evidence["expert_calls"] and not evidence["terminal_counts"]["SUCCEEDED"]:
             raise DecisionCallLedgerIncomplete(
                 "row has no successful terminal call; seal is not estimable"
@@ -1083,17 +1141,14 @@ class DecisionCallLedgerRegistry:
         }
 
     def _record_frame_locked(self, frame: Mapping[str, Any]) -> Tuple[Dict[str, Any], bool]:
-        """Append one frame while the registry/process lock is already held.
+        """호출자가 갱신한 인덱스를 써서 두 lock을 모두 쥔 채 frame 하나를 추가한다.
 
-        Callers that decide whether a row is open must keep that decision and
-        the exclusive publish in this same critical section.  Re-checking the
-        closure index here is intentional: it prevents a prepared dispatch or
-        terminal frame from being published after a concurrent seal/abort.
+        갱신, 종결 확인, 배타적 게시가 같은 임계 구역에서 일어나므로 그 사이에 다른 writer가
+        봉인하거나 abort할 수 없다.
         """
         self._require_enabled()
         assert self.lock_path is not None and self.frames_dir is not None
         normalized = self._validate_frame(frame)
-        self._reload_frames()
         row_key = self._row_key(RowAttemptScope.from_dict(normalized["row"]))
         if normalized["frame_kind"] == FRAME_DISPATCH and (
             row_key in self._seal_by_row or row_key in self._abort_by_row
@@ -1110,22 +1165,81 @@ class DecisionCallLedgerRegistry:
                 return json.loads(json.dumps(existing)), False
             raise DecisionCallLedgerConflict("immutable frame identity conflict")
         path = self.frames_dir / self._frame_filename(normalized)
-        created = _exclusive_publish(path, _canonical_bytes(normalized) + b"\n")
+        raw = _canonical_bytes(normalized) + b"\n"
+        created = _exclusive_publish(path, raw)
         if not created:
             self._reload_frames()
             existing = self._frames.get(identity)
             if existing == normalized:
                 return json.loads(json.dumps(existing)), False
             raise DecisionCallLedgerConflict("concurrent immutable frame conflict")
-        self._reload_frames()
-        return json.loads(json.dumps(self._frames[identity])), True
+        self._indexes_valid = False
+        self._index_frame(normalized)
+        self._frames[identity] = normalized
+        self._frame_digests_by_name[path.name] = (hashlib.sha256(raw).digest(), identity)
+        self._indexes_valid = True
+        if self._read_leases is not None:
+            try:
+                self._read_leases.pin(path, self._frame_digests_by_name[path.name][0])
+            except OSError:
+                self.close_read_leases()
+                self._reload_frames(full=True)
+                if self._frames.get(identity) != normalized:
+                    raise DecisionCallLedgerConflict("published frame changed before verification")
+        return json.loads(json.dumps(normalized)), True
 
-    def _record_frame(self, frame: Mapping[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    def _submit_write(self, operation: Callable[[], Any]) -> Any:
+        """lock을 얻은 시점에 이미 대기 중이던 쓰기들을 위해 디스크 바이트를 한 번만 검증한다."""
         self._require_enabled()
         assert self.lock_path is not None
-        with self._lock:
-            with _exclusive_file_lock(self.lock_path):
-                return self._record_frame_locked(frame)
+        future: Future[Any] = Future()
+        entry = (operation, future)
+        batch = [entry]
+        with self._writers:
+            self._pending_writes.append(entry)
+            while not future.done():
+                if not self._writing and self._pending_writes[0] is entry:
+                    self._writing = True
+                    break
+                try:
+                    self._writers.wait()
+                except BaseException:
+                    if entry in self._pending_writes:
+                        self._pending_writes.remove(entry)
+                    self._writers.notify_all()
+                    raise
+            else:
+                return future.result()
+        try:
+            with self._lock, _exclusive_file_lock(self.lock_path):
+                with self._writers:
+                    batch = list(self._pending_writes)
+                    self._pending_writes.clear()
+                refresh = True
+                for apply, receipt in batch:
+                    if refresh:
+                        self._reload_frames()
+                        refresh = False
+                    try:
+                        receipt.set_result(apply())
+                    except Exception as exc:
+                        receipt.set_exception(exc)
+                        # 실패한 쓰기도 오류가 나기 전에 디스크에 도달했을 수 있다.
+                        refresh = True
+        except BaseException as exc:
+            with self._writers:
+                if self._pending_writes and self._pending_writes[0] is entry:
+                    self._pending_writes.popleft()
+            for _, receipt in batch:
+                if not receipt.done():
+                    receipt.set_exception(exc)
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            with self._writers:
+                self._writing = False
+                self._writers.notify_all()
+        return future.result()
 
     def record_dispatch_intent(
         self,
@@ -1147,57 +1261,54 @@ class DecisionCallLedgerRegistry:
     ) -> Tuple[Dict[str, Any], bool]:
         self._require_enabled()
         self._validate_row(row)
-        with self._lock:
-            assert self.lock_path is not None
-            with _exclusive_file_lock(self.lock_path):
-                self._reload_frames()
-                key = self._row_key(row)
-                if key in self._seal_by_row or key in self._abort_by_row:
-                    raise DecisionCallLedgerConflict("late dispatch after row closure")
-                payload = self._validate_payload(FRAME_DISPATCH, {
-                    "logical_call_id": logical_call_id,
-                    "call_id": call_id,
-                    "retry_ordinal": retry_ordinal,
-                    "retry_of_call_id": retry_of_call_id,
-                    "stage": stage,
-                    "modality": modality,
-                    "requested_model": requested_model,
-                    "resolved_model": resolved_model,
-                    "endpoint": endpoint,
-                    "backend": backend,
-                    "started_at": started_at or _utc_now(),
-                    "monotonic_started_ns": (
-                        time.monotonic_ns() if monotonic_started_ns is None else monotonic_started_ns
-                    ),
-                    "request_sha256": request_sha256,
-                })
-                if call_id in self._dispatch_by_call:
-                    frame = self._make_frame(FRAME_DISPATCH, row, payload)
-                    existing = self._dispatch_by_call[call_id]
-                    if existing == frame:
-                        return json.loads(json.dumps(existing)), False
-                    raise DecisionCallLedgerConflict("physical call_id reused")
-                ordinal_key = key + (payload["logical_call_id"], payload["retry_ordinal"])
-                for existing in self._dispatch_by_call.values():
-                    erow = RowAttemptScope.from_dict(existing["row"])
-                    ep = existing["payload"]
-                    if self._row_key(erow) + (ep["logical_call_id"], ep["retry_ordinal"]) == ordinal_key:
-                        raise DecisionCallLedgerConflict("logical retry ordinal reused")
-                if payload["retry_ordinal"] > 0:
-                    parent = self._dispatch_by_call.get(str(payload["retry_of_call_id"]))
-                    terminal = self._terminal_by_call.get(str(payload["retry_of_call_id"]))
-                    if parent is None or terminal is None:
-                        raise DecisionCallLedgerError("retry lineage gap")
-                    if parent["row"] != row.to_dict():
-                        raise DecisionCallLedgerError("retry parent row mismatch")
-                    if parent["payload"]["logical_call_id"] != payload["logical_call_id"]:
-                        raise DecisionCallLedgerError("retry parent logical call mismatch")
-                    if parent["payload"]["retry_ordinal"] != payload["retry_ordinal"] - 1:
-                        raise DecisionCallLedgerError("retry ordinal is not contiguous")
-                    if terminal["payload"]["terminal_status"] == "SUCCEEDED":
-                        raise DecisionCallLedgerError("successful call cannot be retried")
+
+        def commit() -> Tuple[Dict[str, Any], bool]:
+            key = self._row_key(row)
+            if key in self._seal_by_row or key in self._abort_by_row:
+                raise DecisionCallLedgerConflict("late dispatch after row closure")
+            payload = self._validate_payload(FRAME_DISPATCH, {
+                "logical_call_id": logical_call_id,
+                "call_id": call_id,
+                "retry_ordinal": retry_ordinal,
+                "retry_of_call_id": retry_of_call_id,
+                "stage": stage,
+                "modality": modality,
+                "requested_model": requested_model,
+                "resolved_model": resolved_model,
+                "endpoint": endpoint,
+                "backend": backend,
+                "started_at": started_at or _utc_now(),
+                "monotonic_started_ns": (
+                    time.monotonic_ns() if monotonic_started_ns is None else monotonic_started_ns
+                ),
+                "request_sha256": request_sha256,
+            })
+            if call_id in self._dispatch_by_call:
                 frame = self._make_frame(FRAME_DISPATCH, row, payload)
-                return self._record_frame_locked(frame)
+                existing = self._dispatch_by_call[call_id]
+                if existing == frame:
+                    return json.loads(json.dumps(existing)), False
+                raise DecisionCallLedgerConflict("physical call_id reused")
+            ordinal_key = key + (payload["logical_call_id"], payload["retry_ordinal"])
+            if ordinal_key in self._dispatch_logical_ordinals:
+                raise DecisionCallLedgerConflict("logical retry ordinal reused")
+            if payload["retry_ordinal"] > 0:
+                parent = self._dispatch_by_call.get(str(payload["retry_of_call_id"]))
+                terminal = self._terminal_by_call.get(str(payload["retry_of_call_id"]))
+                if parent is None or terminal is None:
+                    raise DecisionCallLedgerError("retry lineage gap")
+                if parent["row"] != row.to_dict():
+                    raise DecisionCallLedgerError("retry parent row mismatch")
+                if parent["payload"]["logical_call_id"] != payload["logical_call_id"]:
+                    raise DecisionCallLedgerError("retry parent logical call mismatch")
+                if parent["payload"]["retry_ordinal"] != payload["retry_ordinal"] - 1:
+                    raise DecisionCallLedgerError("retry ordinal is not contiguous")
+                if terminal["payload"]["terminal_status"] == "SUCCEEDED":
+                    raise DecisionCallLedgerError("successful call cannot be retried")
+            frame = self._make_frame(FRAME_DISPATCH, row, payload)
+            return self._record_frame_locked(frame)
+
+        return self._submit_write(commit)
 
     def record_terminal(
         self,
@@ -1218,45 +1329,47 @@ class DecisionCallLedgerRegistry:
     ) -> Tuple[Dict[str, Any], bool]:
         self._require_enabled()
         self._validate_row(row)
-        with self._lock:
-            assert self.lock_path is not None
-            with _exclusive_file_lock(self.lock_path):
-                self._reload_frames()
-                key = self._row_key(row)
-                if key in self._seal_by_row or key in self._abort_by_row:
-                    raise DecisionCallLedgerConflict("late terminal after row closure")
-                dispatch = self._dispatch_by_call.get(call_id)
-                if dispatch is None:
-                    raise DecisionCallLedgerError("terminal requires a dispatch intent")
-                if dispatch["row"] != row.to_dict():
-                    raise DecisionCallLedgerError("terminal cross-row binding mismatch")
-                base = dict(dispatch["payload"])
-                finished_ns = time.monotonic_ns() if monotonic_finished_ns is None else monotonic_finished_ns
-                payload = {
-                    **base,
-                    "resolved_model": (
-                        base["resolved_model"] if resolved_model is None else resolved_model
-                    ),
-                    "terminal_status": terminal_status,
-                    "finished_at": finished_at or _utc_now(),
-                    "monotonic_finished_ns": finished_ns,
-                    "wall_ms": (finished_ns - base["monotonic_started_ns"]) // 1_000_000,
-                    "response_sha256": response_sha256,
-                    "usage_provenance": usage_provenance,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens,
-                    "error_type": error_type,
-                    "error_message_sha256": error_message_sha256,
-                }
-                payload = self._validate_payload(FRAME_TERMINAL, payload)
-                frame = self._make_frame(FRAME_TERMINAL, row, payload)
-                existing = self._terminal_by_call.get(call_id)
-                if existing is not None:
-                    if existing == frame:
-                        return json.loads(json.dumps(existing)), False
-                    raise DecisionCallLedgerConflict("double terminal conflict")
-                return self._record_frame_locked(frame)
+
+        def commit() -> Tuple[Dict[str, Any], bool]:
+            key = self._row_key(row)
+            if key in self._seal_by_row or key in self._abort_by_row:
+                raise DecisionCallLedgerConflict("late terminal after row closure")
+            dispatch = self._dispatch_by_call.get(call_id)
+            if dispatch is None:
+                raise DecisionCallLedgerError("terminal requires a dispatch intent")
+            if dispatch["row"] != row.to_dict():
+                raise DecisionCallLedgerError("terminal cross-row binding mismatch")
+            base = dict(dispatch["payload"])
+            finished_ns = time.monotonic_ns() if monotonic_finished_ns is None else monotonic_finished_ns
+            payload = {
+                **base,
+                "resolved_model": (
+                    base["resolved_model"] if resolved_model is None else resolved_model
+                ),
+                "terminal_status": terminal_status,
+                "finished_at": finished_at or _utc_now(),
+                "monotonic_finished_ns": finished_ns,
+                "wall_ms": (finished_ns - base["monotonic_started_ns"]) // 1_000_000,
+                "response_sha256": response_sha256,
+                "usage_provenance": usage_provenance,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "error_type": error_type,
+                "error_message_sha256": error_message_sha256,
+            }
+            payload = self._validate_payload(FRAME_TERMINAL, payload)
+            if base["resolved_model"] is not None and payload["resolved_model"] != base["resolved_model"]:
+                raise DecisionCallLedgerError("terminal resolved_model mismatch")
+            frame = self._make_frame(FRAME_TERMINAL, row, payload)
+            existing = self._terminal_by_call.get(call_id)
+            if existing is not None:
+                if existing == frame:
+                    return json.loads(json.dumps(existing)), False
+                raise DecisionCallLedgerConflict("double terminal conflict")
+            return self._record_frame_locked(frame)
+
+        return self._submit_write(commit)
 
     def seal_row(
         self,
@@ -1267,29 +1380,29 @@ class DecisionCallLedgerRegistry:
     ) -> Tuple[Dict[str, Any], bool]:
         self._require_enabled()
         self._validate_row(row)
-        with self._lock:
-            assert self.lock_path is not None
-            with _exclusive_file_lock(self.lock_path):
-                self._reload_frames()
-                key = self._row_key(row)
-                if key in self._abort_by_row:
-                    raise DecisionCallLedgerConflict("aborted row cannot be sealed")
-                payload = self._seal_payload(
-                    row,
-                    sealed_at=sealed_at or _utc_now(),
-                    monotonic_finished_ns=(
-                        time.monotonic_ns()
-                        if monotonic_finished_ns is None
-                        else monotonic_finished_ns
-                    ),
-                )
-                frame = self._make_frame(FRAME_ROW_SEAL, row, payload)
-                existing = self._seal_by_row.get(key)
-                if existing is not None:
-                    if existing == frame:
-                        return json.loads(json.dumps(existing)), False
-                    raise DecisionCallLedgerConflict("row already sealed with another payload")
-                return self._record_frame_locked(frame)
+
+        def commit() -> Tuple[Dict[str, Any], bool]:
+            key = self._row_key(row)
+            if key in self._abort_by_row:
+                raise DecisionCallLedgerConflict("aborted row cannot be sealed")
+            payload = self._seal_payload(
+                row,
+                sealed_at=sealed_at or _utc_now(),
+                monotonic_finished_ns=(
+                    time.monotonic_ns()
+                    if monotonic_finished_ns is None
+                    else monotonic_finished_ns
+                ),
+            )
+            frame = self._make_frame(FRAME_ROW_SEAL, row, payload)
+            existing = self._seal_by_row.get(key)
+            if existing is not None:
+                if existing == frame:
+                    return json.loads(json.dumps(existing)), False
+                raise DecisionCallLedgerConflict("row already sealed with another payload")
+            return self._record_frame_locked(frame)
+
+        return self._submit_write(commit)
 
     def abort_row(
         self,
@@ -1301,35 +1414,35 @@ class DecisionCallLedgerRegistry:
     ) -> Tuple[Dict[str, Any], bool]:
         self._require_enabled()
         self._validate_row(row)
-        with self._lock:
-            assert self.lock_path is not None
-            with _exclusive_file_lock(self.lock_path):
-                self._reload_frames()
-                key = self._row_key(row)
-                if key in self._seal_by_row:
-                    raise DecisionCallLedgerConflict("sealed row cannot be aborted")
-                evidence = self._derive_row_evidence(row)
-                payload = {
-                    "reason_code": _text(reason_code, "reason_code"),
-                    "event_root_sha256": evidence["event_root_sha256"],
-                    "event_frame_count": evidence["event_frame_count"],
-                    "expert_calls": evidence["expert_calls"],
-                    "open_call_count": evidence["open_call_count"],
-                    "aborted_at": aborted_at or _utc_now(),
-                    "monotonic_finished_ns": (
-                        time.monotonic_ns()
-                        if monotonic_finished_ns is None
-                        else monotonic_finished_ns
-                    ),
-                }
-                payload = self._validate_payload(FRAME_ROW_ABORT, payload)
-                frame = self._make_frame(FRAME_ROW_ABORT, row, payload)
-                existing = self._abort_by_row.get(key)
-                if existing is not None:
-                    if existing == frame:
-                        return json.loads(json.dumps(existing)), False
-                    raise DecisionCallLedgerConflict("row already aborted with another payload")
-                return self._record_frame_locked(frame)
+
+        def commit() -> Tuple[Dict[str, Any], bool]:
+            key = self._row_key(row)
+            if key in self._seal_by_row:
+                raise DecisionCallLedgerConflict("sealed row cannot be aborted")
+            evidence = self._derive_row_evidence(row)
+            payload = {
+                "reason_code": _text(reason_code, "reason_code"),
+                "event_root_sha256": evidence["event_root_sha256"],
+                "event_frame_count": evidence["event_frame_count"],
+                "expert_calls": evidence["expert_calls"],
+                "open_call_count": evidence["open_call_count"],
+                "aborted_at": aborted_at or _utc_now(),
+                "monotonic_finished_ns": (
+                    time.monotonic_ns()
+                    if monotonic_finished_ns is None
+                    else monotonic_finished_ns
+                ),
+            }
+            payload = self._validate_payload(FRAME_ROW_ABORT, payload)
+            frame = self._make_frame(FRAME_ROW_ABORT, row, payload)
+            existing = self._abort_by_row.get(key)
+            if existing is not None:
+                if existing == frame:
+                    return json.loads(json.dumps(existing)), False
+                raise DecisionCallLedgerConflict("row already aborted with another payload")
+            return self._record_frame_locked(frame)
+
+        return self._submit_write(commit)
 
     def link_publication(
         self,
@@ -1340,27 +1453,27 @@ class DecisionCallLedgerRegistry:
     ) -> Tuple[Dict[str, Any], bool]:
         self._require_enabled()
         self._validate_row(row)
-        with self._lock:
-            assert self.lock_path is not None
-            with _exclusive_file_lock(self.lock_path):
-                self._reload_frames()
-                key = self._row_key(row)
-                seal = self._seal_by_row.get(key)
-                if seal is None:
-                    raise DecisionCallLedgerIncomplete("publication link requires a sealed row")
-                payload = self._validate_payload(FRAME_PUBLICATION_LINK, {
-                    "publication_decision_id": publication_decision_id,
-                    "event_root_sha256": seal["payload"]["event_root_sha256"],
-                    "seal_frame_sha256": seal["frame_sha256"],
-                    "linked_at": linked_at or _utc_now(),
-                })
-                frame = self._make_frame(FRAME_PUBLICATION_LINK, row, payload)
-                existing = self._link_by_row.get(key)
-                if existing is not None:
-                    if existing == frame:
-                        return json.loads(json.dumps(existing)), False
-                    raise DecisionCallLedgerConflict("row already linked to another publication payload")
-                return self._record_frame_locked(frame)
+
+        def commit() -> Tuple[Dict[str, Any], bool]:
+            key = self._row_key(row)
+            seal = self._seal_by_row.get(key)
+            if seal is None:
+                raise DecisionCallLedgerIncomplete("publication link requires a sealed row")
+            payload = self._validate_payload(FRAME_PUBLICATION_LINK, {
+                "publication_decision_id": publication_decision_id,
+                "event_root_sha256": seal["payload"]["event_root_sha256"],
+                "seal_frame_sha256": seal["frame_sha256"],
+                "linked_at": linked_at or _utc_now(),
+            })
+            frame = self._make_frame(FRAME_PUBLICATION_LINK, row, payload)
+            existing = self._link_by_row.get(key)
+            if existing is not None:
+                if existing == frame:
+                    return json.loads(json.dumps(existing)), False
+                raise DecisionCallLedgerConflict("row already linked to another publication payload")
+            return self._record_frame_locked(frame)
+
+        return self._submit_write(commit)
 
     def _measurement_status(self) -> str:
         values = self.measurement_bindings
@@ -1397,11 +1510,12 @@ class DecisionCallLedgerRegistry:
             with _exclusive_file_lock(self.lock_path):
                 self._read_scope_sidecar()
                 self._reload_frames()
-                row_keys = {
-                    self._row_key(RowAttemptScope.from_dict(frame["row"]))
-                    for frame in self._frames.values()
-                }
-                rows = [self._derive_row_evidence(self._row_from_key(key)) for key in sorted(row_keys, key=str)]
+                row_keys = self._call_frames_by_row.keys() | self._seal_by_row.keys() | self._abort_by_row.keys()
+                # 봉인에는 검증된 frame에서 계산한 합계가 이미 묶여 있다.
+                # 진행 중이거나 abort된 행만 증거를 새로 계산한다.
+                rows = [self._seal_by_row[key]["payload"] if key in self._seal_by_row
+                        else self._derive_row_evidence(self._row_from_key(key)) for key in row_keys]
+                open_calls = len(self._dispatch_by_call) - len(self._terminal_by_call)
                 reasons: list[str] = []
                 measurement_status = self._measurement_status()
                 if measurement_status != "BOUND_FRESH_EXECUTION":
@@ -1414,7 +1528,7 @@ class DecisionCallLedgerRegistry:
                     reasons.append("ABORTED_ROW_ATTEMPT")
                 if any(key not in self._link_by_row for key in self._seal_by_row):
                     reasons.append("UNLINKED_ROW_ATTEMPT")
-                if any(row["open_call_count"] for row in rows):
+                if open_calls:
                     reasons.append("OPEN_CALL_INTENT")
                 if any(row["usage_status"] == "UNAVAILABLE" for row in rows):
                     reasons.append("USAGE_UNAVAILABLE")
@@ -1491,7 +1605,7 @@ class DecisionCallLedgerRegistry:
                     "sealed_row_attempt_count": len(self._seal_by_row),
                     "aborted_row_attempt_count": len(self._abort_by_row),
                     "linked_row_attempt_count": len(self._link_by_row),
-                    "open_call_count": sum(row["open_call_count"] for row in rows),
+                    "open_call_count": open_calls,
                 }
 
     def readback(self) -> Dict[str, Any]:
@@ -1507,7 +1621,7 @@ class DecisionCallLedgerRegistry:
         with self._lock:
             with _exclusive_file_lock(self.lock_path):
                 scope = self._read_scope_sidecar()
-                self._reload_frames()
+                self._reload_frames(full=True)
                 frames = sorted(
                     (json.loads(json.dumps(item)) for item in self._frames.values()),
                     key=lambda item: (item["frame_kind"], item["identity_sha256"]),

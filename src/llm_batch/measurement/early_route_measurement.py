@@ -1,13 +1,11 @@
-"""Source-only, measurement-only early routing contracts.
+"""원본만 보는 측정 전용 early routing 계약.
 
-The contracts in this module deliberately sit *before* AgenticPipeline provider
-dispatch.  A source view cannot carry WAL decisions, labels, judge seeds,
-slang/session state, retrieval results, VLM/OCR output, or expert output.  Those
-objects may be supplied only to :func:`compare_early_route` after a decision is
-already immutable.
+이 모듈의 계약은 일부러 AgenticPipeline의 provider 호출 *앞*에 둔다. source view에는 WAL 판정, 라벨,
+judge seed, 은어/세션 상태, 검색 결과, VLM/OCR 출력, 전문가 출력을 담을 수 없다. 이런 객체는 판정이
+불변으로 확정된 뒤 :func:`compare_early_route`에만 넘길 수 있다.
 
-The only cheap action in v1 is a deterministic NIL proposal.  It is an
-attempt-local measurement sidecar, never a publication or CandidateSet writer.
+v1에서 저비용 동작은 결정론적 NIL 제안 하나뿐이다. 이 제안은 시도 안에서만 쓰는 측정 sidecar이며
+공개나 CandidateSet에 쓰지 않는다.
 """
 
 from __future__ import annotations
@@ -626,9 +624,8 @@ class EarlyRouteDecision:
 
 def _normalized_text(source: EarlyRouteSourceView) -> str:
     joined = "\n".join((source.title, *source.text_blocks, *source.comments))
-    # Normalize one source code point at a time.  Whole-string NFKC may compose
-    # adjacent compatibility jamo (for example ㅎ+ㅠ) into a meaningful Hangul
-    # syllable even though the source contained only repeated emotive tokens.
+    # 원본 코드 포인트를 하나씩 정규화한다. 문자열 전체에 NFKC를 적용하면 원본에는 반복된 감정 표현뿐인데도
+    # 인접한 호환 자모(예: ㅎ+ㅠ)가 뜻이 있는 한글 음절로 합쳐질 수 있다.
     return "".join(unicodedata.normalize("NFKC", char) for char in joined)
 
 
@@ -973,10 +970,10 @@ def compare_early_route(
     frozen_truth_receipt_sha256: Optional[str] = None,
     frozen_truth_label: Optional[str] = None,
 ) -> EarlyRouteComparisonReceipt:
-    """Compare an immutable route with post-route WAL/truth evidence.
+    """불변 route를 라우팅 뒤의 WAL/정답 증거와 비교한다.
 
-    The authoritative WAL is a baseline-equivalence oracle only.  It is not
-    semantic truth and none of its values can influence ``decision``.
+    기준 WAL은 baseline과 같은지 확인하는 데만 쓴다. 의미상 정답이 아니며,
+    그 값은 ``decision``에 영향을 줄 수 없다.
     """
 
     if not isinstance(decision, EarlyRouteDecision):

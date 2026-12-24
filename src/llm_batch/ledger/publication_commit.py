@@ -1,13 +1,11 @@
-from __future__ import annotations
+"""최종 공개 판정을 정확히 한 번만 내구성 있게 확정하는 모듈.
 
-"""Durable exact-once owner for terminal publication decisions.
-
-Provisional publish contracts may be evaluated repeatedly while evidence is
-still changing.  A terminal decision becomes authoritative only when this
-module validates the typed contract and records a hash-only receipt plus its
-canonical recoverable result row in an append-only fsync WAL owned by the
-completed-source writer.
+증거가 바뀌는 동안에는 임시 공개 계약을 여러 번 평가할 수 있다. 최종 판정은 이 모듈이 typed 계약을
+검증하고, 해시만 담은 receipt와 복구 가능한 canonical 결과 행을 추가 전용 fsync WAL에 기록해야만
+효력을 얻는다. 이 WAL은 완료된 원본의 writer가 소유한다.
 """
+
+from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from contextlib import contextmanager
@@ -76,7 +74,7 @@ _ATTEMPT_LOCAL_RUN_META_KEYS = frozenset(
 
 
 class PublicationCommitError(ValueError):
-    """Raised when a terminal publication decision cannot be committed safely."""
+    """최종 공개 판정을 안전하게 커밋할 수 없으면 발생한다."""
 
 
 def _fsync_directory(path: Path) -> None:
@@ -96,7 +94,7 @@ def _replace_scope_descriptor_atomically(
     path: Path,
     descriptor: "PublicationScopeDescriptor",
 ) -> None:
-    """Durably install a complete descriptor without exposing a torn final file."""
+    """완성된 descriptor를 내구성 있게 설치한다. 잘린 최종 파일이 드러나지 않게 한다."""
 
     payload = (
         json.dumps(
@@ -145,12 +143,11 @@ def _replace_bytes_atomically(path: Path, payload: bytes) -> None:
 
 @contextmanager
 def _exclusive_file_lock(path: Path):
-    """Serialize registry reload/CAS/append across independent processes.
+    """서로 다른 프로세스에서도 레지스트리의 재로드/CAS/추가를 차례로 실행한다.
 
-    The journal contains strict receipt+result frames.  A one-byte sibling lock
-    file is used so a zero-length newly-created journal can still be locked on
-    Windows.  The lock is held only for the short reload/CAS/fsync critical
-    section, so a process crash releases the OS lock automatically.
+    journal에는 엄격한 receipt+result frame만 담는다. 새로 만든 0바이트 journal도 Windows에서 잠글 수 있도록
+    옆에 1바이트 lock 파일을 둔다. lock은 짧은 재로드/CAS/fsync 임계 구역에서만 쥐므로, 프로세스가
+    crash하면 OS가 자동으로 풀어 준다.
     """
 
     lock_path = path.with_name(path.name + ".lock")
@@ -816,9 +813,8 @@ class PublicationDecisionCommit:
         receipt_material = {
             **logical_material,
             "attempt_run_id": run_id,
-            # Exact stored-row integrity remains attempt-bound, while the
-            # logical terminal publication decision above intentionally does
-            # not depend on attempt-local run_meta/log paths.
+            # 저장된 행의 정확한 무결성은 시도에 묶어 둔다. 반면 위의 논리적 최종 공개 판정은
+            # 시도마다 달라지는 run_meta/log 경로에 일부러 의존하지 않는다.
             "result_sha256": _normalize_hex64(
                 result_sha256,
                 field="result_sha256",
@@ -990,7 +986,7 @@ def validate_publication_result_decision(
     expected_input_index: Any = None,
     expected_post_id: Any = None,
 ) -> PublicationDecisionCommit:
-    """Validate logical decision equivalence without claiming stored-row identity."""
+    """논리적 판정이 같은지 검증한다. 저장된 행이 같다고 주장하지는 않는다."""
 
     authoritative = (
         receipt
@@ -1024,7 +1020,7 @@ def validate_publication_result_decision(
 
 
 class PublicationCommitRegistry:
-    """Append-only fsync CAS journal keyed by (scope_id, post_id)."""
+    """(scope_id, post_id)를 키로 쓰는 추가 전용 fsync CAS journal."""
 
     def __init__(
         self,
@@ -1063,9 +1059,8 @@ class PublicationCommitRegistry:
                             self.scope_descriptor_path.read_text(encoding="utf-8")
                         )
                     except (json.JSONDecodeError, UnicodeDecodeError):
-                        # The journal does not exist, so this can only be a
-                        # descriptor-write crash residue.  No committed event
-                        # can be hidden by replacing the torn sidecar.
+                        # journal이 없으므로 descriptor를 쓰다가 crash한 잔여물일 수밖에 없다.
+                        # 잘린 sidecar를 바꿔도 가려질 커밋된 이벤트는 없다.
                         descriptor_needs_install = True
                     else:
                         try:
@@ -1284,6 +1279,7 @@ class PublicationCommitRegistry:
         self._validated_line_count = line_count
         self._validated_tail_anchor_sha256 = hashlib.sha256(anchor).hexdigest()
         self._journal_file_identity = self._file_identity(stat_result)
+        self._validated_mtime_ns = stat_result.st_mtime_ns
 
     def _validate_cached_prefix_binding(self) -> bytes:
         stat_result = self.path.stat()
@@ -1317,7 +1313,7 @@ class PublicationCommitRegistry:
         return new_raw
 
     def _load(self) -> None:
-        """Full validation used on open; repairs only an uncommitted final suffix."""
+        """열 때 쓰는 전체 검증. 커밋되지 않은 맨 끝부분만 복구한다."""
 
         with self._lock:
             raw = self.path.read_bytes()
@@ -1354,9 +1350,10 @@ class PublicationCommitRegistry:
                 size_bytes=len(raw),
                 line_count=line_count,
             )
+            self._writer_digest = hashlib.sha256(raw)
 
     def _ingest_new_frames(self) -> None:
-        """Validate only bytes appended since this instance's trusted offset."""
+        """이 인스턴스가 신뢰하는 offset 뒤에 추가된 바이트만 검증한다."""
 
         new_raw = self._validate_cached_prefix_binding()
         if not new_raw:
@@ -1396,6 +1393,16 @@ class PublicationCommitRegistry:
             size_bytes=self._validated_size_bytes + relative_retained_size,
             line_count=line_count,
         )
+        self._writer_digest.update(complete_new_raw)
+
+    def progress_digest(self) -> Optional[tuple[str, int]]:
+        """writer가 검증한 바이트의 digest. 판정에 쓰지 않는 진행률 telemetry용이다."""
+        with self._lock:
+            stat = self.path.stat()
+            if (self._file_identity(stat) == self._journal_file_identity
+                    and stat.st_size == self._validated_size_bytes and stat.st_mtime_ns == self._validated_mtime_ns):
+                return self._writer_digest.hexdigest(), self._validated_line_count
+            return None
 
     @property
     def count(self) -> int:
@@ -1474,10 +1481,9 @@ class PublicationCommitRegistry:
             )
         with self._lock:
             with _exclusive_file_lock(self.path):
-                # Another process or registry instance may have appended since
-                # this object was constructed.  Validate only the new binary
-                # frames under the OS lock; constructor/reopen performs the one
-                # full scan.  This keeps a single writer O(n) instead of O(n²).
+                # 이 객체를 만든 뒤 다른 프로세스나 레지스트리 인스턴스가 추가했을 수 있다.
+                # OS lock 안에서 새 바이너리 frame만 검증한다. 전체 검사는 생성하거나 다시 열 때
+                # 한 번만 한다. 그래서 단일 writer의 비용이 O(n²)이 아니라 O(n)으로 유지된다.
                 self._ingest_new_frames()
                 existing = self._by_post_id.get(candidate.post_id)
                 if existing is not None:
@@ -1520,6 +1526,7 @@ class PublicationCommitRegistry:
                     size_bytes=self._validated_size_bytes + len(line),
                     line_count=self._validated_line_count,
                 )
+                self._writer_digest.update(line)
                 return candidate, True
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import os
-from pathlib import Path
 import re
 
 from ..ledger.recovery_provider_journal import (

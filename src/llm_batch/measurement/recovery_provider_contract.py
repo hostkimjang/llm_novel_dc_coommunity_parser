@@ -243,7 +243,7 @@ def build_recovery_provider_plan(*, source_refs: dict, source_bytes: dict, input
     wal_events = legacy._json_lines(source_bytes["publication_wal"], "publication WAL")
     _require(len(wal_events) == len(posts), "FINAL_WAL_FULL_INPUT_REQUIRED")
     for event_row in wal_events:
-        # _publication_event already verified every full commit and unique index.
+        # 전체 커밋과 인덱스 고유성은 _publication_event가 이미 검증했다.
         index = event_row["receipt"]["input_index"]
         _same(result_document[index - 1], event_row["result"], "FINAL_RESULT_WAL_ROW_MISMATCH")
     result = legacy._pointer(result_document, result_pointer)

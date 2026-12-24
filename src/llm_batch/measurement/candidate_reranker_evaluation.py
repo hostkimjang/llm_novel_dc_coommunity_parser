@@ -114,7 +114,7 @@ def _id_mapping(row: dict, view: dict) -> dict:
 
 def _capture(expected: dict, row: dict, view: dict, mapping: dict, payloads, evidence,
              *, semantic=False, split_manifest=None):
-    # The shared learned source-span and strict JSON contracts contain no I/O.
+    # 함께 쓰는 학습용 source-span 계약과 strict JSON 계약에는 I/O가 없다.
     from ..grounding.candidate_reranker_learned import _span, _strict_capture, CAPTURE_SCHEMA
     bindings = expected["candidate_text_bindings"]
     candidates = view["candidates"]

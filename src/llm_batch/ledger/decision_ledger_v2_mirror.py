@@ -1,11 +1,10 @@
-from __future__ import annotations
+"""기존 DecisionCallLedger를 읽기만 해서 격리된 V2 shadow로 옮기는 미러.
 
-"""Read-only legacy DecisionCallLedger -> isolated V2 shadow mirror.
-
-This module never writes the legacy registry and never participates in its
-row/production decisions.  It creates a fresh V2 artifact only after the
-legacy ledger has been read back and validated by its own registry code.
+이 모듈은 기존 레지스트리에 쓰지 않으며 행 판정이나 운영 판정에도 관여하지 않는다. 기존 장부를
+그 레지스트리 코드로 다시 읽어 검증한 뒤에만 V2 산출물을 새로 만든다.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -49,7 +48,7 @@ def _legacy_config(path: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
 
 
 def _legacy_readback(path: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    """Validate legacy frames from an isolated clone so source stays read-only."""
+    """원본을 읽기 전용으로 두기 위해 격리된 복제본에서 기존 frame을 검증한다."""
     source, scope, measurement = _legacy_config(path)
     with tempfile.TemporaryDirectory(prefix="decision-ledger-v2-mirror-") as sandbox:
         copied = Path(sandbox) / "legacy"; shutil.copytree(source, copied)

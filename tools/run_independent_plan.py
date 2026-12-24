@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -193,6 +194,9 @@ def _validate_batch_run_spec(run: dict[str, Any], *, index: int, batch: dict[str
             raise ValueError(f"planned_runs[{index}] execution policy file binding mismatch")
         _validate_low_load_source_binding(run, spec, index=index)
         _validate_low_load_environment(env, bound["execution_policy"])
+        if "hybrid_m3" in bound["execution_policy"]["config_projection"]["runtime"]:
+            if _run_env_overrides(run, index=index) != env or "fresh_execution_mode" in run:
+                raise ValueError(f"planned_runs[{index}] Hybrid M3 run binding mismatch")
     return spec
 
 
@@ -230,7 +234,7 @@ def _validate_low_load_source_binding(run: dict[str, Any], spec: dict[str, Any],
 
 
 def _validate_low_load_environment(env: dict[str, str], policy: dict[str, Any]) -> None:
-    from llm_batch.measurement.paired_execution_policy import endpoint_pool_fingerprint
+    from llm_batch.measurement.paired_execution_policy import endpoint_pool_fingerprint, hybrid_m3_environment
 
     runtime = policy["config_projection"]["runtime"]
     endpoints = env.get("MCP_ENDPOINTS", "").split(",")
@@ -238,24 +242,43 @@ def _validate_low_load_environment(env: dict[str, str], policy: dict[str, Any]) 
         raise ValueError("low-load MCP endpoint pool mismatch")
     expected = {"LLM_ENDPOINT": runtime["llm_endpoint"], "LLM_MODEL": runtime["llm_model"],
                 "PIPELINE_SLANG_DB": "0" if runtime["slang_mode"] == "OFF" else "read_only"}
+    if "hybrid_m3" in runtime:
+        expected.update(hybrid_m3_environment(runtime["hybrid_m3"]))
+        normalized = {key.upper() for key in env}
+        if len(normalized) != len(env) or normalized & {"FRESH_EXECUTION_MODE", "PIPELINE_MEASUREMENT_FRESH_EXECUTION_MODE"}:
+            raise ValueError("Hybrid M3 unexpected fresh mode or duplicate environment key")
+        if env.get("PIPELINE_ENGINE", "hybrid-m3") != "hybrid-m3":
+            raise ValueError("Hybrid M3 engine environment mismatch")
     if any(env.get(key) != value for key, value in expected.items()):
-        raise ValueError("low-load frozen model/slang environment mismatch")
+        raise ValueError("low-load frozen model/slang environment mismatch or Hybrid M3 mismatch")
 
 
 def _low_load_command_argv(*, python_path: str, input_path: str, output_path: str,
                           policy: dict[str, Any], environment: dict[str, str]) -> list[str]:
     projection = policy["config_projection"]
     settings = projection["settings"]
-    return [python_path, "-B", str(_REPO_ROOT / "expert_main.py"), "--input", input_path,
+    argv = [python_path, "-B", str(_REPO_ROOT / "expert_main.py"), "--input", input_path,
         "--output", output_path, "--parallel", str(projection["requested_parallel"]), "--reuse-shards-only", "--execution-profile", "low-load-validation",
         "--decision-call-ledger", "REQUIRED", "--context-diagnostics", "on" if settings["context_diagnostics"] else "off",
         "--server-type", environment.get("LLM_SERVER_TYPE", "vllm"), "--llm-endpoint", projection["runtime"]["llm_endpoint"],
         "--llm-model", projection["runtime"]["llm_model"], "--vlm", "on" if settings["vlm"] else "off",
         "--ocr", "on" if settings["ocr"] else "off", "--candidate-retrieval", "OFF",
         "--candidate-reranker", "OFF", "--community-knowledge", "OFF"]
+    hybrid = projection["runtime"].get("hybrid_m3")
+    if hybrid is not None:
+        argv.extend(["--pipeline-engine", hybrid["pipeline_engine"],
+                     "--hybrid-catalog", hybrid["catalog"]["path"],
+                     "--hybrid-official-catalog", hybrid["official_catalog"]["path"],
+                     "--hybrid-meta-cache", hybrid["meta_cache"]["path"]])
+    return argv
 
 
 def _validate_batch_plan(plan: dict[str, Any], runs: list[Any]) -> None:
+    if plan.get("manifest_type") == "low-load-paired-plan-only-v1" and (
+        "fresh_execution_mode" in plan or len(runs) != 2
+        or any(not isinstance(run, dict) or not run.get("batch_completion_contract") for run in runs)
+    ):
+        raise ValueError("low-load paired plan requires two bound batch contracts")
     batch_ids = []
     paired = []
     for index, run in enumerate(runs, 1):
@@ -267,7 +290,6 @@ def _validate_batch_plan(plan: dict[str, Any], runs: list[Any]) -> None:
         if plan.get("manifest_type") == SAFE_LOSS_PLAN_TYPE:
             raise ValueError("safe-loss plans retain one-row completion only")
         _validate_run_input_binding(run, index=index)
-        _validate_batch_run_spec(run, index=index, batch=batch)
         _validate_batch_child_envelope(run, index=index, argv=strip_no_dashboard(list(run.get("command_argv") or [])), environment=run["batch_execution_envelope"]["environment_binding"])
         batch_ids.append(batch["planned_run_id"])
         paired.append((run,batch))
@@ -300,16 +322,17 @@ def _validate_batch_child_envelope(run: dict[str, Any], *, index: int, argv: lis
     if argv.count("--parallel") != 1 or argv[argv.index("--parallel") + 1:argv.index("--parallel") + 2] != [parallel] or "--no-dashboard" in argv:
         raise ValueError(f"planned_runs[{index}] batch parallel/dashboard argv mismatch")
     if _low_load_batch(batch):
-        from llm_batch.measurement.paired_measurement_readback import read_prebound_execution_measurement
+        from llm_batch.measurement.paired_execution_policy import read_execution_policy
 
-        bound = read_prebound_execution_measurement(run_spec_path=environment["PIPELINE_MEASUREMENT_RUN_SPEC_PATH"],
-            file_sha256=environment["PIPELINE_MEASUREMENT_RUN_SPEC_FILE_SHA256"], self_sha256=spec["run_spec_sha256"],
-            pair_id=batch["pair_id"], arm=batch["arm"])
+        # _validate_batch_run_spec already validated both RunSpec hashes, source replay and DB bytes.
+        ref = spec["execution_policy"]
+        policy = read_execution_policy(ref["path"], expected_sha256=ref["file_sha256"],
+                                       expected_policy_sha256=ref["policy_sha256"])["policy"]
         expected_argv = _low_load_command_argv(python_path=argv[0], input_path=run["input_jsonl"],
-            output_path=run["output_json"], policy=bound["execution_policy"], environment=environment)
+            output_path=run["output_json"], policy=policy, environment=environment)
         if argv != expected_argv:
             raise ValueError(f"planned_runs[{index}] low-load fixed argv mismatch")
-        _validate_low_load_environment(environment, bound["execution_policy"])
+        _validate_low_load_environment(environment, policy)
     for flag, field in (("--input", "input_jsonl"), ("--output", "output_json")):
         if argv.count(flag) != 1:
             raise ValueError(f"planned_runs[{index}] batch argv {flag} must occur exactly once")
@@ -2527,6 +2550,76 @@ def _run_plan_locked(
     return 0
 
 
+@contextmanager
+def _single_dashboard(url: str, log_dir: Path, python: str):
+    """Use the existing monitor or own a standalone instance just for this run."""
+    health = _dashboard_health(url)
+    if health.get("ok") and health.get("standalone"):
+        yield
+        return
+    host, port = _dashboard_host_port(url)
+    with (log_dir / "dashboard.log").open("xb") as log:
+        proc = subprocess.Popen([python, "-B", "tools/dashboard_server.py", "--host", host,
+                                 "--port", str(port), "--output-root", str(log_dir.parent),
+                                 "--log-root", str(log_dir)], cwd=_REPO_ROOT,
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 15
+            while proc.poll() is None and time.monotonic() < deadline:
+                health = _dashboard_health(url, timeout=1)
+                if health.get("ok") and health.get("standalone"):
+                    yield
+                    return
+                time.sleep(0.2)
+            raise RuntimeError(f"single exposure dashboard unavailable on port {port}, pid {proc.pid}")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            # Windows venv launchers may exit just before the server socket closes.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with socket.socket() as probe:
+                    probe.settimeout(0.2)
+                    if probe.connect_ex((host, port)) != 0:
+                        break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"dashboard port {port} still open after stopping launcher {proc.pid}")
+
+
+def _run_single(plan_path: Path, log_dir: Path, dashboard_url: str, dashboard_python: str | None) -> int:
+    from llm_batch.measurement import single_exposure_measurement as single
+
+    spec, _, pin = single.verify_plan(plan_path, fresh=True)
+    url = spec["dashboard_policy"]["url"]
+    if dashboard_url.rstrip("/") != url:
+        raise ValueError("single exposure dashboard URL differs from plan")
+    logs = log_dir.resolve() / spec["run_id"]
+    if logs.is_relative_to(plan_path.resolve().parent):
+        raise ValueError("keep single exposure logs outside the fresh output directory")
+    logs.mkdir(parents=True, exist_ok=False)
+    # No inherited model, alternate endpoint, mutable context or replay settings.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LLM_", "MCP_", "M3_", "PIPELINE_"))}
+    env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    argv = [sys.executable, "-B", "expert_main.py", "--single-exposure-plan", str(plan_path.resolve()),
+            "--plan-pin", pin, "--parallel", str(spec["requested_parallel"])]
+    with _single_dashboard(url, logs, dashboard_python or sys.executable):
+        with (logs / "expert.log").open("xb") as log:
+            child = subprocess.run(argv, cwd=_REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+        if child.returncode:
+            print(f"single exposure failed, see {logs / 'expert.log'}", file=sys.stderr)
+            return child.returncode
+    report = single.readback(plan_path, expected_pin=pin)
+    _write_json_exclusive(logs / "readback.json", report)
+    print(json.dumps(report, ensure_ascii=False), flush=True)
+    return 0 if report["actual_kpi_eligible"] else 1
+
+
 def run_plan(
     *,
     plan_path: Path,
@@ -2541,6 +2634,11 @@ def run_plan(
     if limit is not None and limit <= 0:
         raise ValueError("--limit must be a positive pending-run count")
     initial_plan = _load_json(plan_path)
+    if initial_plan.get("execution_mode") == "single_exposure_first_run" or str(
+            initial_plan.get("contract_version", "")).startswith("single-exposure-"):
+        if not dashboard or env_updates or skip_existing or limit not in (None, 1):
+            raise ValueError("single exposure requires dashboard ON and one fresh unmodified run")
+        return _run_single(plan_path, log_dir, dashboard_url, dashboard_python)
     initial_runs = initial_plan.get("planned_runs")
     if not isinstance(initial_runs, list):
         raise ValueError(f"plan has no planned_runs list: {plan_path}")
@@ -2644,6 +2742,8 @@ def main() -> int:
     args = parse_args()
     dashboard_enabled, dashboard_policy_status = _dashboard_enabled_from_cli(bool(args.no_dashboard))
     if args.no_dashboard:
+        if _load_json(args.plan).get("execution_mode") == "single_exposure_first_run":
+            raise ValueError("single exposure requires dashboard ON")
         print(
             json.dumps(
                 {

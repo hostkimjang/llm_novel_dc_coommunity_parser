@@ -1,6 +1,6 @@
-from __future__ import annotations
+"""결정론적 P1 복구 계획. 아무것도 실행하거나 공개하지 않는다."""
 
-"""Deterministic P1 recovery plans that never execute or publish anything."""
+from __future__ import annotations
 
 import hashlib
 import json
@@ -106,7 +106,7 @@ _CANDIDATE_FIELDS = {
 
 
 class SemanticRecoveryPlanError(ValueError):
-    """Raised when plan evidence or receipt integrity is not trustworthy."""
+    """계획 증거나 receipt의 무결성을 믿을 수 없으면 발생한다."""
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -225,7 +225,7 @@ def _string_list(value: Any, *, field: str, errors: list[str]) -> list[str]:
 
 
 def _canonical_detail_identity(value: Any) -> tuple[str, str] | None:
-    """Parse stable numeric official-detail identities without resolving URLs."""
+    """URL을 조회하지 않고 숫자로 된 안정적인 공식 상세 identity를 파싱한다."""
 
     if not isinstance(value, str) or not value.strip():
         return None

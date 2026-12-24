@@ -1,13 +1,11 @@
-from __future__ import annotations
+"""*새로 만드는* shadow/신규 산출물에 쓰는, crash에 견디는 framed WAL v2.
 
-"""Crash-tolerant framed WAL v2 for *new* shadow/fresh artifacts.
-
-This is deliberately separate from the existing P2 JSONL journal.  Migration
-is an explicit launch decision; opening a v2 WAL never rewrites legacy
-publication evidence.  A frame is committed only after its complete payload
-and checksum are fsync'd.  Recovery may remove an incomplete final frame, but
-never a complete invalid/corrupt frame.
+기존 P2 JSONL journal과 일부러 분리했다. 이전 여부는 실행할 때 명시적으로 정하며, v2 WAL을 열어도
+기존 공개 증거를 다시 쓰지 않는다. frame은 payload와 checksum 전체를 fsync한 뒤에만 커밋된 것으로 본다.
+복구할 때 불완전한 마지막 frame은 지울 수 있지만, 완결됐는데 잘못됐거나 손상된 frame은 절대 지우지 않는다.
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 from contextlib import contextmanager
@@ -71,8 +69,8 @@ def _exclusive_file_lock(path: Path):
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
             handle.write(b"\0"); handle.flush(); os.fsync(handle.fileno())
-        # Windows msvcrt locks from the current file offset.  Both acquire and
-        # release must therefore operate on sentinel byte 0, never byte 1.
+        # Windows msvcrt는 현재 파일 offset부터 잠근다. 그래서 획득과 해제 모두 sentinel 바이트 0에
+        # 대해 실행해야 하며 바이트 1을 쓰면 안 된다.
         handle.seek(0, os.SEEK_SET)
         deadline = time.monotonic() + 30
         if os.name == "nt":
@@ -102,7 +100,7 @@ class FramedWalScan:
 
 
 class FramedWAL:
-    """Append-only framed WAL with O(1) steady-state append per instance."""
+    """frame 단위 추가 전용 WAL. 평상시 추가 비용은 인스턴스마다 O(1)이다."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -131,8 +129,8 @@ class FramedWAL:
             raise FramedWalError("framed WAL record must be an object")
         with self._lock:
             with _exclusive_file_lock(self.path):
-                # Re-read inside the OS lock: a second registry instance or
-                # process may have appended since this instance last wrote.
+                # OS lock 안에서 다시 읽는다. 이 인스턴스가 마지막으로 쓴 뒤 다른 레지스트리 인스턴스나
+                # 프로세스가 추가했을 수 있다.
                 self._initialize_locked(repair_uncommitted_tail=False)
                 envelope = {"schema_version": SCHEMA, "sequence": self._sequence + 1, "previous_frame_sha256": self._last_frame_sha256, "record": _canonical(dict(record))}
                 payload = _bytes(envelope)
@@ -145,10 +143,10 @@ class FramedWAL:
                 return dict(envelope)
 
     def append_cached_under_external_lock(self, record: Mapping[str, Any]) -> Dict[str, Any]:
-        """Append without a rescan when caller owns a stronger ledger lock.
+        """호출자가 더 강한 장부 lock을 쥐고 있을 때 다시 훑지 않고 추가한다.
 
-        Only DecisionLedgerV2 may use this after ``initialize``; its per-ledger
-        OS lock prevents another adapter from changing this segment meanwhile.
+        ``initialize`` 뒤에 DecisionLedgerV2만 사용할 수 있다. 장부별 OS lock이 그 사이에
+        다른 어댑터가 이 segment를 바꾸지 못하게 막는다.
         """
         if not isinstance(record, Mapping): raise FramedWalError("framed WAL record must be an object")
         with self._lock:
@@ -161,7 +159,7 @@ class FramedWAL:
             return dict(envelope)
 
     def append_many_cached_under_external_lock(self, records: Iterable[Mapping[str, Any]]) -> list[Dict[str, Any]]:
-        """Durably append one bounded segment batch with one file fsync."""
+        """크기가 제한된 segment batch 하나를 파일 fsync 한 번으로 내구성 있게 추가한다."""
         prepared = list(records)
         with self._lock:
             if not self._initialized: raise FramedWalError("cached append requires initialized WAL")

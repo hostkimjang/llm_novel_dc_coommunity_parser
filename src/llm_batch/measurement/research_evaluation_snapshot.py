@@ -45,7 +45,7 @@ DATA_KINDS = frozenset({"SAVED_ARTIFACT", "SYNTHETIC_FIXTURE"})
 
 
 class SnapshotError(ValueError):
-    """Malformed request, changed source or unsafe output destination."""
+    """요청 형식이 잘못됐거나 원본이 바뀌었거나 출력 위치가 안전하지 않다."""
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -58,7 +58,7 @@ def semantic_hash(value: Any) -> str:
 
 
 def present(mapping: dict, key: str) -> dict:
-    """Keep missing, explicit null, false and zero different."""
+    """누락, 명시적 null, false, 0을 서로 다른 값으로 유지한다."""
     return {"present": key in mapping, "value": deepcopy(mapping.get(key))}
 
 
@@ -163,11 +163,10 @@ def _reference_map(dataset: dict, run_id: Any, issues: list) -> tuple[dict, str]
 
 
 def build_evaluation_snapshot(datasets: list[dict]) -> dict:
-    """Build deterministic content from parsed, explicitly bound datasets.
+    """파싱해서 명시적으로 묶은 데이터셋으로 결정론적 내용을 만든다.
 
-    This function verifies internal bindings, not file bytes. Only the IO wrapper
-    may attest byte readback. Candidate/publication payloads are retained verbatim;
-    this module never validates or upgrades their authority.
+    이 함수는 파일 바이트가 아니라 내부 결속을 검증한다. 바이트 readback은 IO wrapper만 증명할 수 있다.
+    후보/공개 payload는 그대로 보존한다. 이 모듈은 그 권한을 검증하거나 높이지 않는다.
     """
     if not isinstance(datasets, list) or not datasets:
         raise SnapshotError("datasets: at least one explicitly named dataset required")
@@ -273,8 +272,8 @@ def build_evaluation_snapshot(datasets: list[dict]) -> dict:
             ledger = ledger if isinstance(ledger, dict) else {}
             ledger_row = ledger.get("row")
             ledger_row = ledger_row if isinstance(ledger_row, dict) else {}
-            # Each known carrier must agree with the source independently. A
-            # missing receipt field must not hide a contradictory ledger field.
+            # 값이 있는 기록은 각각 독립적으로 원본과 일치해야 한다. receipt 필드가 빠졌다고 해서
+            # 모순된 장부 필드가 가려지면 안 된다.
             if "attempt_run_id" in ledger_row and run_id is not None and ledger_row["attempt_run_id"] != run_id:
                 _issue(issues, did, "LEDGER_RUN_ID_MISMATCH", severity="ERROR", ordinal=ordinal)
             if "post_id" in ledger_row and _post_key(ledger_row["post_id"]) != post:
@@ -467,7 +466,7 @@ def _read_bytes(path: Path) -> bytes:
 
 
 def _parse_jsonl_input(raw: bytes, field: str) -> tuple[list[dict], dict]:
-    """Preserve raw post/comment records and file order; do not emulate runtime normalization."""
+    """원본 글/댓글 레코드와 파일 순서를 유지한다. 런타임 정규화를 흉내 내지 않는다."""
     records, posts, bindings = [], [], {}
     comments = defaultdict(list)
     seen_posts, seen_comments = set(), set()
@@ -503,7 +502,7 @@ def _parse_jsonl_input(raw: bytes, field: str) -> tuple[list[dict], dict]:
 
 
 def load_request(spec_path: str | Path) -> tuple[list[dict], list[dict]]:
-    """Read exact pinned files; no glob, network, model or mutable source writes."""
+    """지정된 고정 파일만 읽는다. glob, 네트워크, 모델을 쓰지 않고 원본도 바꾸지 않는다."""
     path = Path(spec_path).resolve(strict=True)
     spec_bytes = _read_bytes(path)
     spec = _mapping(_strict_json(spec_bytes, str(path)), "request")
@@ -607,7 +606,7 @@ def _report_ko(snapshot: dict) -> str:
 def export_snapshot(spec_path: str | Path, output_dir: str | Path, *,
                     research_root: str | Path, snapshot_id: str | None = None,
                     created_at: str | None = None) -> dict:
-    """Write only a new child directory; existing sources/output are never replaced."""
+    """새 하위 디렉터리에만 쓴다. 기존 원본과 출력은 절대 바꾸지 않는다."""
     root = Path(research_root).resolve(strict=True)
     if not root.is_dir():
         raise SnapshotError("research_root must be an existing directory")
@@ -622,7 +621,7 @@ def export_snapshot(spec_path: str | Path, output_dir: str | Path, *,
             raise SnapshotError("output directory overlaps an input artifact")
     snapshot = build_evaluation_snapshot(datasets)
     _verify_sources(sources)
-    # No parents=True: the caller must explicitly prepare the output parent.
+    # parents=True를 쓰지 않는다. 출력 상위 디렉터리는 호출자가 직접 준비해야 한다.
     output.mkdir()
     files = []
     files.append(_write_new(output / "source_refs.json", canonical_bytes(sources) + b"\n"))
@@ -648,10 +647,10 @@ def export_snapshot(spec_path: str | Path, output_dir: str | Path, *,
 
 
 def verify_exported_snapshot(output_dir: str | Path) -> dict:
-    """Verify exported checksums and deterministic payload, without source writes.
+    """내보낸 checksum과 결정론적 payload를 검증한다. 원본에는 쓰지 않는다.
 
-    This checks integrity of a saved export, not independent provenance or truth.
-    It deliberately does not require the original source files to remain mounted.
+    저장된 export의 무결성만 확인하며, 독립된 출처나 정답 여부는 확인하지 않는다.
+    원본 파일이 그대로 남아 있지 않아도 되도록 일부러 만들었다.
     """
     output = Path(output_dir).resolve(strict=True)
     manifest = _mapping(_strict_json(_read_bytes(output / "snapshot_manifest.json"),

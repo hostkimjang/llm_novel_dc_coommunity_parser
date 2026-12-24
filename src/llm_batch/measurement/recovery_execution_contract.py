@@ -1,11 +1,11 @@
-from __future__ import annotations
+"""로컬 합성 복구 시뮬레이션에 쓰는, 결속된 읽기 전용 입력.
 
-"""Bound, read-only inputs for a local synthetic recovery simulation.
-
-An activation signature authenticates an AUDIT_ONLY proposal, never an external
-execution permit. No registry, provider, subprocess, or mutable source writer is
-created here. The only I/O API reads explicitly named, bounded regular files.
+활성화 서명은 AUDIT_ONLY 제안을 인증할 뿐 외부 실행을 허가하지 않는다. 여기서는 레지스트리, provider,
+subprocess, 원본을 바꾸는 writer를 만들지 않는다. 유일한 I/O API는 이름을 명시한 일반 파일을
+크기 제한 안에서 읽는 것이다.
 """
+
+from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Mapping
+from typing import Any
 
 from ..ledger.publication_commit import (
     PUBLICATION_COMMIT_EVENT_SCHEMA,
@@ -67,7 +67,7 @@ _RELATION_ROLES = frozenset({"primary", "previous", "mentioned", "comparison", "
 
 
 class RecoveryExecutionContractError(ValueError):
-    """A plan or its original evidence is incomplete, inconsistent, or unsafe."""
+    """계획이나 그 원본 증거가 불완전하거나 모순되거나 안전하지 않다."""
 
 
 def _require(condition: bool, message: str) -> None:
@@ -186,7 +186,7 @@ def _pointer(value: Any, pointer: str) -> Any:
 
 def read_recovery_activation_snapshot(raw_bytes: bytes, *, expected_sha256: str,
                                       hmac_key: bytes, expected_scope_id: str | None = None) -> tuple[dict, ...]:
-    """Verify a frozen audit chain without locks, repair, or capability elevation."""
+    """고정된 감사 체인을 검증한다. lock, 복구, 권한 상승은 하지 않는다."""
     _hex(expected_sha256, "activation raw")
     _require(type(raw_bytes) is bytes, "activation snapshot must be bytes")
     _require(hashlib.sha256(raw_bytes).hexdigest() == expected_sha256, "activation raw SHA mismatch")
@@ -225,7 +225,7 @@ def _absolute_path(value: Any) -> Path:
     value = _text(value, "artifact path")
     path = Path(value)
     _require(path.is_absolute() and ".." not in path.parts, "path must be explicit absolute without traversal")
-    # UNC, device, and ADS paths could perform remote I/O or address alternate data.
+    # UNC, 장치, ADS 경로는 원격 I/O를 일으키거나 다른 데이터를 가리킬 수 있다.
     _require(not value.startswith(("\\\\", "//")), "remote/device path forbidden")
     tail = value[2:] if re.match(r"^[A-Za-z]:", value) else value
     _require(":" not in tail and "\x00" not in value, "alternate data/device path forbidden")
@@ -256,15 +256,14 @@ def _comment_text(comment: dict) -> str:
 
 
 def _input_snapshot(raw: bytes, input_format: str) -> tuple[list[dict], dict]:
-    """Keep exact records; bind the loader's separate-first comment projection.
+    """레코드를 그대로 유지하고, 별도 댓글을 먼저 쓰는 loader의 댓글 projection을 묶는다.
 
-The strict subset does not silently deduplicate conflicting raw records. String
-embedded comments are stripped as in expert_main.load_jsonl_posts; dict comments
-use content (or text only when content is absent), without title inference.
-JSONL posts may omit comments when comments are separate records. An absent
-field uses the loader's comments_raw list fallback without changing raw posts;
-explicit non-list comments remain outside this strict execution subset.
-"""
+    이 엄격한 부분집합은 충돌하는 원본 레코드를 말없이 중복 제거하지 않는다. 문자열 내장 댓글은
+    expert_main.load_jsonl_posts처럼 앞뒤 공백을 지운다. dict 댓글은 content를 쓰고, content가 없을 때만
+    text를 쓴다. 제목은 추론하지 않는다. 댓글이 별도 레코드면 JSONL 글에서 comments를 생략할 수 있다.
+    필드가 없으면 원본 글을 바꾸지 않고 loader의 comments_raw 목록 fallback을 쓴다. 목록이 아닌 댓글이
+    명시돼 있으면 이 엄격한 실행 부분집합에 포함하지 않는다.
+    """
     _require(input_format in {"JSON_ARRAY_V1", "JSONL_POST_COMMENT_V1"}, "unsupported input format")
     values = _load_json(raw) if input_format == "JSON_ARRAY_V1" else _json_lines(raw, "input")
     _require(type(values) is list and 0 < len(values) <= MAX_EVENTS, "input record count invalid")
@@ -327,16 +326,15 @@ explicit non-list comments remain outside this strict execution subset.
                     text = _comment_text(comment)
                 if "post_id" in comment:
                     _equal(comment["post_id"], post["post_id"], "embedded comment parent")
-                # The loader fills metadata first, then uses setdefault: an
-                # explicitly empty ID must never become a fresh ordinal ID.
+                # loader는 메타데이터를 먼저 채우고 setdefault를 쓴다. 명시적으로 비어 있는 ID가
+                # 새 순번 ID로 바뀌면 안 된다.
                 meta = metadata[ordinal] if ordinal < len(metadata) and type(metadata[ordinal]) is dict else {}
                 if comment.get("comment_id") in (None, "") and meta.get("comment_id") not in (None, ""):
                     comment["comment_id"] = meta["comment_id"]
                 comment.setdefault("comment_id", f"{post['post_id']}:embedded:{ordinal}")
                 identifier = comment["comment_id"]
-                # Empty IDs use author/IP/time/body deduplication in the loader.
-                # This strict execution subset rejects them rather than inventing
-                # a unique identity or silently dropping raw comments.
+                # loader는 빈 ID를 작성자/IP/시각/본문으로 중복 제거한다. 이 엄격한 실행 부분집합은
+                # 고유 identity를 지어내거나 원본 댓글을 말없이 버리지 않고 빈 ID를 거부한다.
                 _require(bool(str(identifier or "").strip()), "explicit empty comment_id is not eligible")
                 _post(identifier)
                 key = str(identifier).strip()
@@ -405,7 +403,7 @@ def _validate_actions(actions: Any, source: dict, review: dict, policy: dict) ->
 
 
 def validate_fixture(fixture: Any, *, actions: list[dict]) -> dict:
-    """Validate fixed JSON response scripts, not callable backend registrations."""
+    """고정된 JSON 응답 스크립트를 검증한다. 호출할 수 있는 backend 등록은 다루지 않는다."""
     _require(len(_canonical_bytes(fixture)) <= MAX_PLAN_BYTES, "fixture byte limit")
     _exact(fixture, {"schema_version", "data_kind", "actions"}, "fixture")
     _require(fixture["schema_version"] == "recovery_simulation_fixture_v1" and
@@ -510,7 +508,7 @@ validate_recovery_execution_plan = validate_plan
 
 
 def execution_journal_arguments(plan: Any) -> dict:
-    """One shared projection binds the journal to semantic and file coordinates."""
+    """공용 projection 하나로 journal을 의미 좌표와 파일 좌표에 묶는다."""
     checked = validate_plan(plan)
     base = checked["base"]
     return {"binding": {
@@ -593,7 +591,7 @@ def build_recovery_execution_plan(*, artifact_refs: dict, artifact_bytes: dict,
         input_format: str, result_pointer: str, router_pointer: str, recovery_plan_pointer: str,
         publication_decision_id: str, activation_event_sha256: str, source_binding: dict,
         actions: list[dict], policy: dict, output_dir: str, hmac_key: bytes) -> dict:
-    """Build only from explicit original bytes; no file reads/writes or dispatch."""
+    """명시적으로 받은 원본 바이트로만 만든다. 파일을 읽거나 쓰지 않고 호출도 보내지 않는다."""
     refs = deepcopy(_refs(artifact_refs))
     _validate_source(source_binding)
     _require(type(artifact_bytes) is dict and set(artifact_bytes) == set(refs), "artifact bytes roles mismatch")
@@ -733,7 +731,7 @@ _BOUND_TOKEN = object()
 
 @dataclass(frozen=True, init=False)
 class BoundRecoveryPlan:
-    """Opaque factory product; accessors never expose mutable internal state."""
+    """factory가 만드는 불투명 객체. 접근자는 변경 가능한 내부 상태를 드러내지 않는다."""
 
     _serialized: bytes
     _fixture_serialized: bytes
@@ -779,7 +777,7 @@ class BoundRecoveryPlan:
                 for index, post in enumerate(_load_json(self._posts_serialized), 1)]
 
     def input_bindings(self) -> dict:
-        """Original JSONL post/comment records, parent/order, and result projection."""
+        """원본 JSONL 글/댓글 레코드, 부모/순서, 결과 projection."""
         return _load_json(self._input_bindings_serialized)
 
     def verify_protected_sources(self) -> list[dict]:
@@ -824,7 +822,7 @@ def read_bound_input_bindings(bound_plan: BoundRecoveryPlan) -> dict:
 
 
 def bind_recovery_execution_plan(plan: Any, *, hmac_key: bytes) -> BoundRecoveryPlan:
-    """Rebuild from current protected bytes and audit HMAC; never create files."""
+    """현재 보호된 바이트와 감사 HMAC으로 다시 만든다. 파일은 절대 만들지 않는다."""
     checked = validate_plan(plan)
     raw, identities, seen_ids = {}, {}, set()
     for role, ref in checked["artifacts"].items():

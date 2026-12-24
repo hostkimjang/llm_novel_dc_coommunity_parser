@@ -1,10 +1,9 @@
-"""OFF-by-default legacy-first DecisionLedgerV2 shadow dual writer.
+"""기존 장부를 먼저 쓰는 DecisionLedgerV2 shadow 이중 writer. 기본값은 OFF다.
 
-The existing :class:`DecisionCallLedgerRegistry` remains authoritative.  This
-adapter calls it first and returns its exact result.  A V2 failure can disable
-only the shadow path; it must never alter a provider result, row closure, or
-publication link.  Explicit disable is a rollback: legacy evidence is kept and
-the V2 directory is preserved for audit instead of being deleted.
+기준 장부는 여전히 기존 :class:`DecisionCallLedgerRegistry`다. 이 어댑터는 기존 장부를 먼저 호출하고
+그 결과를 그대로 돌려준다. V2가 실패하면 shadow 경로만 꺼지며 provider 결과, 행 종결, 공개 link는
+절대 바뀌지 않는다. 명시적으로 끄는 것은 롤백이다. 기존 증거는 그대로 두고, V2 디렉터리도 지우지 않고
+감사용으로 보존한다.
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ class _CoordinationLockError(RuntimeError):
 
 @contextmanager
 def _coordination_lock(path: Path):
-    """Serialize legacy commit+mirror and reconcile across adapter instances."""
+    """기존 장부 커밋+미러와 재조정이 어댑터 인스턴스 사이에서도 차례로 실행되게 한다."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -122,7 +121,7 @@ def _atomic(path: Path, value: Mapping[str, Any]) -> None:
 
 
 def _atomic_create_once(path: Path, value: Mapping[str, Any]) -> None:
-    """Create one immutable marker and never replace an existing marker."""
+    """불변 표식 파일을 하나 만든다. 이미 있는 표식은 절대 바꾸지 않는다."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -168,7 +167,7 @@ def _read_marker(path: Path, schema: str, binding: Mapping[str, Any]) -> dict[st
 
 
 class DecisionLedgerV2DualWriteAdapter:
-    """Proxy a legacy ledger and optionally mirror newly created frames to V2."""
+    """기존 장부를 대신 호출하고, 켜져 있으면 새로 만든 frame을 V2에 미러한다."""
 
     def __init__(
         self,
@@ -276,7 +275,7 @@ class DecisionLedgerV2DualWriteAdapter:
             self._control_persisted = True
             if reconcile_on_start:
                 self.reconcile_from_legacy()
-        except Exception as exc:  # shadow setup never invalidates the legacy writer
+        except Exception as exc:  # shadow 설정이 실패해도 기존 writer는 유효하다
             self._shadow_active = False
             self._shadow_reason = f"SETUP_FAILED_{type(exc).__name__.upper()}"
             if self._rollback_latch_path is not None and self._binding is not None:
@@ -302,7 +301,7 @@ class DecisionLedgerV2DualWriteAdapter:
 
     @property
     def enabled(self) -> bool:
-        """Preserve the legacy registry's public enabled contract."""
+        """기존 레지스트리의 공개 enabled 계약을 유지한다."""
 
         return self.legacy.enabled
 
@@ -372,8 +371,8 @@ class DecisionLedgerV2DualWriteAdapter:
         try:
             self._receipt_wal.append(record)
         except Exception as exc:
-            # Receipt failure is itself shadow-only.  The durable control file
-            # is the rollback authority and legacy evidence has already won.
+            # receipt 실패도 shadow에만 영향을 준다. 롤백의 기준은 디스크에 남긴 control 파일이며,
+            # 기존 장부의 증거는 이미 확정돼 있다.
             self._mark_evidence_incomplete(
                 f"RECEIPT_APPEND_FAILED_{type(exc).__name__.upper()}"
             )
@@ -477,7 +476,7 @@ class DecisionLedgerV2DualWriteAdapter:
         self._append_receipt(event="SHADOW_DISABLE", status=reason_code)
 
     def _refresh_control_under_coordination_lock(self) -> bool:
-        """Re-read cross-adapter rollback state while the root lock is held."""
+        """root lock을 쥔 동안 다른 어댑터가 남긴 롤백 상태를 다시 읽는다."""
 
         if self._control_path is None or self._binding is None:
             raise ValueError("dual-write control is unavailable")
@@ -521,11 +520,9 @@ class DecisionLedgerV2DualWriteAdapter:
 
     def _wrapped_write(self, name: str, target: Callable[..., Any]) -> Callable[..., Any]:
         def call(*args: Any, **kwargs: Any) -> Any:
-            # Serialize the authoritative legacy commit and its shadow mirror
-            # with restart reconciliation.  Without this outer lock,
-            # reconciliation can observe a newly committed legacy frame before
-            # its mirror, append it, and race the original writer into a
-            # duplicate V2 identity.
+            # 기준이 되는 기존 장부 커밋과 shadow 미러를 재시작 재조정과 겹치지 않게 차례로 실행한다.
+            # 이 바깥 lock이 없으면 재조정이 아직 미러되지 않은 새 frame을 보고 먼저 추가하고,
+            # 원래 writer와 경쟁해 V2에 같은 identity가 중복될 수 있다.
             def commit_and_mirror() -> Any:
                 result = target(*args, **kwargs)
                 try:
@@ -552,8 +549,8 @@ class DecisionLedgerV2DualWriteAdapter:
                             return target(*args, **kwargs)
                         return commit_and_mirror()
                 except _CoordinationLockError:
-                    # Acquisition failed before the legacy commit.  Disable
-                    # only the shadow and execute the authoritative write once.
+                    # 기존 장부에 커밋하기 전에 lock 획득이 실패했다. shadow만 끄고
+                    # 기준 쓰기는 한 번 실행한다.
                     self._disable("COORDINATION_LOCK_FAILED")
                     return target(*args, **kwargs)
 
@@ -566,15 +563,15 @@ class DecisionLedgerV2DualWriteAdapter:
         return target
 
     def readback(self) -> dict[str, Any]:
-        """Keep existing consumers on the authoritative legacy readback."""
+        """기존 소비자는 계속 기준 장부의 readback을 쓰게 한다."""
 
         return self.legacy.readback()
 
     def reconcile_from_legacy(self) -> dict[str, Any]:
-        """Append only missing legacy frames after a clean V2 replay.
+        """V2를 문제없이 재생한 뒤 빠진 기존 frame만 추가한다.
 
-        Extra, changed, torn, or corrupt V2 evidence disables the shadow path.
-        It is never automatically deleted or rewritten.
+        V2 증거가 남거나 바뀌었거나 잘렸거나 손상됐으면 shadow 경로를 끈다.
+        V2 증거를 자동으로 지우거나 다시 쓰지는 않는다.
         """
 
         with self._lock:

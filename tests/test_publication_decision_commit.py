@@ -1376,7 +1376,7 @@ class PublicationDecisionCommitTest(unittest.TestCase):
             source.index("def _finalize_slang_db")
         ]
         commit_source = source[
-            source.index("def _commit_final_result") : source.index("# 📊 대시보드: batch_start")
+            source.index("def _commit_final_result") : source.index("# 대시보드: batch_start")
         ]
 
         self.assertIn("batch_context=_batch_context", factory_source)

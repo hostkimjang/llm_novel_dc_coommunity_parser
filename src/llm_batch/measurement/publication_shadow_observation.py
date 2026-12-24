@@ -1,12 +1,10 @@
-from __future__ import annotations
+"""공개에 쓰지 않는 의미 관측을 기준과 비교해 남기는 불변 receipt.
 
-"""Immutable comparison receipts for no-public-write semantic observations.
-
-The authoritative publication WAL remains the only public-decision owner.  A
-fresh stochastic execution may legitimately differ from that reference; this
-module records the difference without treating the observed decision as a
-public commit or an activation authority.
+공개 판정은 여전히 기준 공개 WAL만 소유한다. 새로 실행한 확률적 추론은 그 기준과 정당하게 다를 수 있다.
+이 모듈은 차이만 기록하며, 관측한 판정을 공개 커밋이나 활성화 권한으로 다루지 않는다.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -182,7 +180,7 @@ def build_publication_shadow_observation(
     observed_receipt: Any,
     authoritative_receipt: Any,
 ) -> dict[str, Any]:
-    """Build a deterministic no-public-write observation receipt."""
+    """공개에 쓰지 않는 결정론적 관측 receipt를 만든다."""
 
     observed_scope = _hex64(
         _receipt_value(observed_receipt, "publication_scope_id"),
@@ -224,7 +222,7 @@ def build_publication_shadow_observation(
 
 
 def validate_publication_shadow_observation(value: Any) -> dict[str, Any]:
-    """Strictly validate and normalize a serialized observation receipt."""
+    """직렬화된 관측 receipt를 엄격히 검증하고 정규화한다."""
 
     if not isinstance(value, Mapping):
         raise PublicationShadowObservationError("observation receipt must be an object")

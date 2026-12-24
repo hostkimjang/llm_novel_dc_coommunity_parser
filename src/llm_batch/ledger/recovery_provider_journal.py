@@ -178,7 +178,7 @@ def _apply(state, event):
             require(payload["transport_invocations"] <= 1, "RETRY_FORBIDDEN")
             expected_actual = payload["transport_invocations"] if state["started"]["payload"]["transport_mode"] == "HTTPX_SINGLE_REQUEST" else 0
             require(payload["actual_external_calls"] == expected_actual, "ACTUAL_CALL_SCOPE_INVALID")
-            # iter_raw may expose one bounded over-limit chunk. This is observed, never stored as success.
+            # iter_raw가 한도를 넘는 조각을 크기가 제한된 채로 하나 내보낼 수 있다. 관측으로만 남기고 성공으로 저장하지 않는다.
             allowance = call["reserved"]["payload"]["response_bytes_reserved"]
             require(payload["observed_response_bytes"] <= allowance + 16384, "OBSERVED_BYTES_UNBOUNDED")
             if payload["status"] == "SUCCESS":

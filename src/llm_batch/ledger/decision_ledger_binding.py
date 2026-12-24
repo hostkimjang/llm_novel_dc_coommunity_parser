@@ -1,6 +1,6 @@
-from __future__ import annotations
+"""shadow DecisionCallLedgerV2를 실행/arm/scope에 묶는 sidecar."""
 
-"""Cross-run/arm/scope binding sidecar for a shadow DecisionCallLedgerV2."""
+from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import hashlib

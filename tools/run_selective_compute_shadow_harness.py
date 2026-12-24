@@ -186,7 +186,7 @@ def _percentile(values: Sequence[int], probability: float) -> Optional[int]:
 
 _ORCHESTRATOR_START_RE = re.compile(r"Orchestrator 시작: post_id=(\d+)")
 _LLM_CONTEXT_RE = re.compile(r"\[llm-context\]\s+([^\s]+)\s+프롬프트:")
-_POST_COMPLETE_RE = re.compile(r"✅ Post (\d+) 완료 \(([0-9.]+)s")
+_POST_COMPLETE_RE = re.compile(r"\u2705 Post (\d+) 완료 \(([0-9.]+)s")
 _VLM_REQUEST_RE = re.compile(r"VLM(?: OCR retry)? chunk request: post_id=(\d+)")
 _TOKEN_BLOCK_RE = re.compile(
     r"Post (\d+) token usage\s*\r?\n"
@@ -244,7 +244,8 @@ def parse_sidecar_cost_logs(paths: Sequence[str | Path]) -> dict[str, dict[str, 
                 tag = context.group(1)
                 tags[tag] = int(tags.get(tag) or 0) + 1
                 row["llm_tags"] = dict(sorted(tags.items()))
-            complete = _POST_COMPLETE_RE.search(line)
+            # 새 완료 태그도 기존 로그와 같은 형식으로 판독한다.
+            complete = _POST_COMPLETE_RE.search(line.replace("[OK] Post ", "\u2705 Post "))
             if complete:
                 post_id = complete.group(1)
                 row = touch(post_id, path, line_number, "post_complete")

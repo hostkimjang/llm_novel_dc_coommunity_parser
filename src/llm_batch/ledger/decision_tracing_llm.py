@@ -1,8 +1,7 @@
-"""Non-invasive physical LLM-call tracing for decision rows.
+"""판정 행이 실제로 보낸 LLM 호출을 기존 동작을 바꾸지 않고 추적한다.
 
-Only canonical digests and provider metadata cross the boundary into the
-append-only ledger.  Tracing failures are deliberately isolated from model
-call results and make the affected row non-estimable instead.
+경계를 넘어 추가 전용 장부로 들어가는 것은 canonical digest와 provider 메타데이터뿐이다. 추적이 실패해도
+모델 호출 결과에는 영향을 주지 않으며, 해당 행만 non-estimable로 남긴다.
 """
 
 from __future__ import annotations
@@ -50,7 +49,7 @@ def _digest(value: Any) -> str:
 
 
 class DecisionTracingLLMClient(LLMClient):
-    """LLMClient preserving base behavior while recording physical attempts."""
+    """기본 동작을 유지하면서 실제 호출 시도를 기록하는 LLMClient."""
 
     def __init__(
         self,
@@ -61,9 +60,8 @@ class DecisionTracingLLMClient(LLMClient):
     ) -> None:
         if decision_call_ledger is not None and ledger_registry is not None:
             raise ValueError("provide only one decision call ledger")
-        # The base client exposes call metadata as instance attributes.  Mirror
-        # those attributes per thread so concurrent expert calls cannot bind a
-        # neighbour call's usage/model to the wrong physical terminal.
+        # 기본 클라이언트는 호출 메타데이터를 인스턴스 속성으로 노출한다. 이를 스레드별로 나눠 담아,
+        # 동시에 실행한 전문가 호출이 옆 호출의 usage나 모델을 엉뚱한 종결 기록에 묶지 않게 한다.
         self._trace_call_meta = threading.local()
         self._last_usage_global: Optional[Dict[str, Any]] = None
         self._last_usage_provenance_global: Optional[str] = None
@@ -143,9 +141,8 @@ class DecisionTracingLLMClient(LLMClient):
             row = self._require_active_row()
             if self._row_closed or self._row_closing:
                 raise RuntimeError("decision row attempt is already closed")
-            # Close admission before touching the ledger.  An in-flight
-            # provider invocation is not allowed to race a seal; abort it so
-            # a late success/fallback cannot become publication evidence.
+            # 장부를 건드리기 전에 새 호출부터 막는다. 진행 중인 provider 호출이 봉인과 경쟁하게 두지 않고
+            # abort한다. 뒤늦은 성공이나 fallback이 공개 증거가 되면 안 되기 때문이다.
             self._row_closing = True
             try:
                 if self._trace_inflight or self._row_trace_failed:
@@ -180,7 +177,7 @@ class DecisionTracingLLMClient(LLMClient):
                 self._row_closing = False
 
     def link_row_publication(self, receipt: Any, decision_id: str) -> Any:
-        del receipt  # Receipt ownership stays with the publication WAL.
+        del receipt  # receipt는 공개 WAL이 소유한다.
         with self._trace_lock:
             row = self._require_active_row()
             if not self._row_closed or self._row_closing or self._row_trace_failed:
@@ -221,9 +218,8 @@ class DecisionTracingLLMClient(LLMClient):
         if modality == "VLM":
             return "VLM_OCR", True
         raw = str(tag or "").strip().lower().replace("-", "_").replace(" ", "_")
-        # Prefix checks are anchored to a complete known pattern; arbitrary
-        # substring matches (e.g. ``not_reason_review``) are intentionally
-        # rejected as unknown stages.
+        # 접두사 검사는 알려진 패턴 전체에만 맞춘다. 임의의 부분 문자열 일치(예: ``not_reason_review``)는
+        # 알 수 없는 단계로 일부러 거부한다.
         if raw == "reason_review" or raw.startswith("reason_review_"):
             return "REASON_REVIEW", True
         if raw == "page_alive_check" or raw.startswith("page_alive_check_"):
@@ -248,7 +244,7 @@ class DecisionTracingLLMClient(LLMClient):
         ):
             if raw == name or raw.startswith(name + "_"):
                 return name.upper(), True
-        # Keep the ledger schema-valid while marking the row non-estimable.
+        # 장부 스키마는 유효하게 유지하면서 행을 non-estimable로 표시한다.
         return "DELIBERATION", False
 
     @staticmethod
@@ -269,8 +265,8 @@ class DecisionTracingLLMClient(LLMClient):
             return "UNAVAILABLE", None, None, None
         if total != prompt + completion:
             return "UNAVAILABLE", None, None, None
-        # Some base HTTP paths synthesize an all-zero dictionary when the
-        # provider omitted usage.  It is not provider evidence.
+        # 일부 기본 HTTP 경로는 provider가 usage를 생략하면 모두 0인 dict를 만들어 낸다.
+        # 이것은 provider 증거가 아니다.
         if prompt == completion == total == 0:
             return "UNAVAILABLE", None, None, None
         return normalized_provenance, prompt, completion, total
@@ -281,7 +277,7 @@ class DecisionTracingLLMClient(LLMClient):
         modality: str,
         stage: str,
     ) -> bool:
-        """Reject provider-success-looking empty/fallback payloads."""
+        """provider가 성공한 것처럼 보이지만 비어 있거나 fallback인 payload를 거부한다."""
         if value is None:
             return False
         if modality == "VLM":
@@ -290,7 +286,7 @@ class DecisionTracingLLMClient(LLMClient):
             text = value.strip()
             if not text:
                 return False
-            # Common JSON fallbacks ("{}", "[]") are not expert evidence.
+            # 흔한 JSON fallback("{}", "[]")은 전문가 증거가 아니다.
             if text in {"{}", "[]"}:
                 return False
             return True
@@ -310,8 +306,8 @@ class DecisionTracingLLMClient(LLMClient):
         return True
 
     def _requested_model(self) -> str:
-        # Keep requested model provenance explicit even when a caller supplied
-        # an empty/None model; provider-reported resolution remains optional.
+        # 호출자가 비어 있거나 None인 모델을 넘겨도 요청 모델의 출처는 명시한다.
+        # provider가 실제로 쓴 모델을 보고했는지는 선택 사항이다.
         value = str(getattr(self, "model", "") or "").strip()
         return value or "UNSPECIFIED_MODEL"
 
@@ -332,8 +328,8 @@ class DecisionTracingLLMClient(LLMClient):
                 self._remember_trace_error(ValueError("unknown decision stage"), "STAGE_NORMALIZATION")
             self._trace_inflight += 1
 
-        # A local/direct provider path may not populate any call metadata.  Do
-        # not let it inherit a previous call's thread/global fallback values.
+        # 로컬이나 직접 provider 경로는 호출 메타데이터를 전혀 채우지 않을 수 있다.
+        # 이전 호출이 남긴 스레드·전역 fallback 값을 물려받지 않게 한다.
         self._trace_call_meta.last_usage = None
         self._trace_call_meta.last_usage_provenance = None
         self._trace_call_meta.last_model = None
@@ -423,9 +419,8 @@ class DecisionTracingLLMClient(LLMClient):
                         )
                         operations[operation_id]["last_call_id"] = call_id
                     elif event.event == "ATTEMPT_SUCCEEDED":
-                        # Defer successful terminal frames until invoke returns
-                        # so empty fallback payloads can be rejected.  The
-                        # observer carries only a hash, never the raw result.
+                        # 빈 fallback payload를 거부할 수 있도록 성공 종결 frame은 invoke가 반환될 때까지 미룬다.
+                        # observer는 해시만 전달하며 원본 결과는 전달하지 않는다.
                         pending_successes.append(
                             {
                                 "event_key": event_key,
@@ -469,8 +464,8 @@ class DecisionTracingLLMClient(LLMClient):
                     )
                 )
             with self._trace_lock:
-                # Re-check after provider invocation and before any terminal
-                # append.  A seal/abort or observer error wins the race.
+                # provider 호출이 끝나고 종결을 추가하기 전에 다시 확인한다.
+                # 봉인·abort나 observer 오류가 먼저 일어났으면 그쪽을 따른다.
                 if self._row_closed or self._row_closing or self._row_trace_failed:
                     self._remember_trace_error(
                         RuntimeError("row closed or trace failed after provider invocation"),
@@ -527,16 +522,30 @@ class DecisionTracingLLMClient(LLMClient):
         self, messages: List[Dict[str, Any]], tag: str = "expert", use_grammar: bool = True,
         max_tokens: Optional[int] = None, quiet: bool = False,
         temperature: Optional[float] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        seed: Optional[int] = None,
+        enable_thinking: Optional[bool] = None,
+        thinking_token_budget: Optional[int] = None,
     ) -> str:
         request = {
             "messages": messages, "tag": tag, "use_grammar": use_grammar,
             "max_tokens": max_tokens, "quiet": quiet, "temperature": temperature,
         }
+        if response_format is not None:
+            request["response_format"] = response_format
+        if seed is not None:
+            request["seed"] = seed
+        if enable_thinking is not None:
+            request["enable_thinking"] = enable_thinking
+        if thinking_token_budget is not None:
+            request["thinking_token_budget"] = thinking_token_budget
         return self._trace_call(
             stage_tag=tag, modality="TEXT", request_value=request,
             invoke=lambda: super(DecisionTracingLLMClient, self)._stream_chat_http(
                 messages, tag=tag, use_grammar=use_grammar, max_tokens=max_tokens,
                 quiet=quiet, temperature=temperature,
+                response_format=response_format, seed=seed, enable_thinking=enable_thinking,
+                thinking_token_budget=thinking_token_budget,
             ),
         )
 
@@ -545,8 +554,8 @@ class DecisionTracingLLMClient(LLMClient):
         tag: str = "complete_multimodal_json", max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
     ) -> Dict[str, Any]:
-        # The base client returns immediately for unsupported local/non-vLLM
-        # configurations, so there is no physical provider call to count.
+        # 지원하지 않는 로컬/비-vLLM 설정이면 기본 클라이언트가 바로 반환한다.
+        # 따라서 셀 실제 provider 호출이 없다.
         if self.backend == "local" or self.server_type != "vllm":
             return super().complete_multimodal_json(
                 system_prompt,

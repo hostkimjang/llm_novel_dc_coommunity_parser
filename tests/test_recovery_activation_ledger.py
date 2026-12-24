@@ -479,7 +479,7 @@ class RecoveryActivationLedgerTest(unittest.TestCase):
     def test_expert_main_sidecar_hook_is_after_base_validation_and_before_learning(self) -> None:
         source = inspect.getsource(expert_main.main)
         commit_source = source[
-            source.index("def _commit_final_result") : source.index("# 📊 대시보드: batch_start")
+            source.index("def _commit_final_result") : source.index("# 대시보드: batch_start")
         ]
         hook_index = commit_source.index("_ensure_review_recovery_sidecar(")
         validation_index = commit_source.rfind(
@@ -757,7 +757,7 @@ class RecoveryActivationLedgerTest(unittest.TestCase):
         source = inspect.getsource(expert_main.main)
         replay_source = source[
             source.index("for _replay_receipt in publication_commit_registry.receipts()") :
-            source.index("_publication_reference_by_index")
+            source.index("_publication_reference_by_index = dict(_publication_replay_by_index)")
         ]
         self.assertIn(
             'if not _decision_call_measurement["fresh_execution_required"]:',

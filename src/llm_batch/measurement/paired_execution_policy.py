@@ -1,7 +1,7 @@
-"""Low-load policy and START/END binding; no providers or policy application.
+"""저부하 정책과 START/END 결속. provider를 호출하거나 정책을 적용하지 않는다.
 
-Supplied observations prove byte/field consistency, not trusted OS provenance,
-remote model immutability, continuous resource limits, price, or quality.
+전달받은 관측은 바이트와 필드가 일치한다는 것만 증명한다. OS 출처의 신뢰성, 원격 모델의 불변성,
+실행 내내 지켜진 자원 한도, 가격, 품질은 증명하지 않는다.
 """
 from __future__ import annotations
 
@@ -121,6 +121,94 @@ def endpoint_pool_fingerprint(endpoints: list[str]) -> str:
     return canonical_sha256(endpoints)
 
 
+_HYBRID_FILES = ("catalog", "official_catalog", "meta_cache", "work_entity_graph")
+
+
+def _validate_hybrid_m3(value: Any) -> dict:
+    binding = _object(value, {"pipeline_engine", "verifier_mode", *_HYBRID_FILES}, "HYBRID_SCHEMA_INVALID")
+    _require(binding["pipeline_engine"] == "hybrid-m3", "HYBRID_ENGINE_REQUIRED")
+    _require(binding["verifier_mode"] in ("legacy", "unified_uev", "hybrid_routed"), "HYBRID_MODE_INVALID")
+    paths = set()
+    for key in _HYBRID_FILES:
+        ref = _object(binding[key], {"path", "sha256"}, "HYBRID_FILE_SCHEMA_INVALID")
+        path = Path(_text(ref["path"], 4096))
+        _require(path.is_absolute() and path not in paths, "HYBRID_PATH_INVALID")
+        paths.add(path)
+        # null digest는 읽기 전용 입력 캐시가 없을 때만 쓴다.
+        if key != "meta_cache" or ref["sha256"] is not None:
+            _sha(ref["sha256"])
+    return binding
+
+
+def _hybrid_file(path: str | Path, *, cache: bool) -> dict:
+    _require(isinstance(path, (str, Path)) and bool(str(path)), "HYBRID_PATH_REQUIRED")
+    target = _local_path(path)
+    _require(Path(path).is_absolute() and str(target) == str(path) and not target.is_symlink(),
+             "HYBRID_CANONICAL_PATH_REQUIRED")
+    try:
+        if cache and not os.path.lexists(target):
+            return {"path": str(target), "sha256": None}
+        _require(target.is_file(), "HYBRID_FILE_REQUIRED")
+        if not cache:
+            # WAL이나 hot journal이 있으면 본 파일이 그대로여도 SQLite가 읽는 내용이 달라질 수 있다.
+            _require(not any(os.path.lexists(str(target) + suffix) for suffix in ("-wal", "-journal")),
+                     "HYBRID_STANDALONE_SNAPSHOT_REQUIRED")
+        before = target.stat()
+        digest = hashlib.sha256()
+        with target.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        after = target.stat()
+        _require(os.path.samestat(before, after) and before.st_size == after.st_size
+                 and before.st_mtime_ns == after.st_mtime_ns, "HYBRID_FILE_CHANGED")
+        return {"path": str(target), "sha256": digest.hexdigest()}
+    except OSError as exc:
+        raise PairedExecutionPolicyError("HYBRID_FILE_UNAVAILABLE") from exc
+
+
+def build_hybrid_m3_binding(*, catalog: str | Path, official_catalog: str | Path, meta_cache: str | Path,
+                            work_entity_graph: str | Path, verifier_mode: str) -> dict:
+    """행별 projection 경로 밖에서 로컬 입력 바이트를 한 번 고정한다."""
+    return _validate_hybrid_m3({
+        "pipeline_engine": "hybrid-m3", "verifier_mode": verifier_mode,
+        "catalog": _hybrid_file(catalog, cache=False),
+        "official_catalog": _hybrid_file(official_catalog, cache=False),
+        "meta_cache": _hybrid_file(meta_cache, cache=True),
+        "work_entity_graph": _hybrid_file(work_entity_graph, cache=False),
+    })
+
+
+def verify_hybrid_m3_files(binding: dict) -> None:
+    _validate_hybrid_m3(binding)
+    for key in _HYBRID_FILES:
+        ref = binding[key]
+        _require(_hybrid_file(ref["path"], cache=key == "meta_cache") == ref, "HYBRID_FILE_SHA_MISMATCH")
+
+
+def hybrid_m3_environment(binding: dict) -> dict[str, str]:
+    return {"M3_VERIFIER_MODE": binding["verifier_mode"],
+            "M3_WORK_ENTITY_GRAPH": binding["work_entity_graph"]["path"]}
+
+
+def hybrid_m3_row_attempt_id(*, publication_scope_id: str, run_id: str, input_index: int,
+                             post_id: int | str, ledger_scope_sha256: str, run_spec_file_binding: Mapping) -> str:
+    """호출 전 scope를 모든 frame에 묶는다. 호출이 0건인 봉인과 link도 포함한다."""
+    return canonical_sha256({
+        "schema_version": "paired_hybrid_m3_row_attempt_v1", "publication_scope_id": publication_scope_id,
+        "attempt_run_id": run_id, "input_index": input_index, "post_id": post_id,
+        "ledger_scope_sha256": _sha(ledger_scope_sha256), "run_spec_file_binding": run_spec_file_binding,
+    })
+
+
+def validate_hybrid_m3_launch(binding: dict, args: Any, environment: Mapping) -> None:
+    """행을 수집할 때를 포함해, 실제로 파싱한 인자와 M3 환경 입력 두 개를 비교한다."""
+    _require(args.pipeline_engine == binding["pipeline_engine"] and args.hybrid_adversarial in (None, "on")
+             and all(getattr(args, "hybrid_" + key) == binding[key]["path"]
+                     for key in ("catalog", "official_catalog", "meta_cache")), "HYBRID_ARGV_MISMATCH")
+    _require(all(environment.get(k) == v for k, v in hybrid_m3_environment(binding).items()),
+             "HYBRID_ENVIRONMENT_MISMATCH")
+
+
 def _resources_policy() -> dict:
     return {"platform": "WINDOWS", "priority_class": 16384, "affinity_mask": 2,
             "logical_cpu_count": 1, "numeric_threads": {name: "1" for name in NUMERIC_THREAD_KEYS}}
@@ -152,7 +240,11 @@ def _validate_projection(value: Any) -> dict:
     _sha(source["entry_sha256"])
     _sha(source["runtime_source_sha256"])
     _require(source["source_scope"] == "SELECTED_RUNTIME_FILES", "SOURCE_SCOPE_INVALID")
-    runtime = _object(p["runtime"], set(RUNTIME_FIELDS), "RUNTIME_FIELDS_INVALID")
+    runtime_keys = set(RUNTIME_FIELDS)
+    if parallel12 and isinstance(p["runtime"], dict) and "hybrid_m3" in p["runtime"]:
+        _validate_hybrid_m3(p["runtime"]["hybrid_m3"])
+        runtime_keys.add("hybrid_m3")
+    runtime = _object(p["runtime"], runtime_keys, "RUNTIME_FIELDS_INVALID")
     _text(runtime["llm_model"])
     _url(runtime["llm_endpoint"])
     for field in ("generation_config_sha256", "prompt_sha256", "publication_config_sha256",
@@ -194,6 +286,8 @@ def execution_config_projection(execution_config: Any, *, runtime_fields: Mappin
                   "image_review_ready": c["image_review"]["ready"],
                   "source": {key: c["source"][key] for key in ("entry_sha256", "runtime_source_sha256", "source_scope")},
                   "runtime": {key: runtime_fields[key] for key in RUNTIME_FIELDS}}
+        if "hybrid_m3" in runtime_fields:
+            result["runtime"]["hybrid_m3"] = runtime_fields["hybrid_m3"]
     except (KeyError, TypeError) as exc:
         raise PairedExecutionPolicyError("EXECUTION_CONFIG_FIELD_MISSING_OR_INVALID") from exc
     if projection_schema == PARALLEL12_PROJECTION_SCHEMA:
@@ -223,7 +317,7 @@ def validate_low_load_policy(policy: Any) -> dict:
     expected_projection = PARALLEL12_PROJECTION_SCHEMA if p["schema_version"] == PARALLEL12_POLICY_SCHEMA else PROJECTION_SCHEMA
     _require(projection["schema_version"] == expected_projection, "POLICY_PROJECTION_VERSION_MISMATCH")
     _require(_sha(p["config_projection_sha256"]) == canonical_sha256(projection), "CONFIG_PROJECTION_SHA_MISMATCH")
-    # Canonical equality also distinguishes booleans/floats from required integers.
+    # canonical 비교는 정수가 필요한 자리에 들어온 boolean과 float도 구분한다.
     _require(_bytes(p["resources"]) == _bytes(_resources_policy()), "RESOURCE_POLICY_INVALID")
     health = _object(p["health"], {"max_age_seconds", "future_tolerance_seconds"}, "HEALTH_POLICY_INVALID")
     _integer(health["max_age_seconds"], 1, 3600, "HEALTH_FRESHNESS_INVALID")
@@ -337,6 +431,9 @@ def capture_execution_observation(policy: Any, execution_config: Any, *, runtime
     projection = execution_config_projection(execution_config, runtime_fields=runtime_fields,
         projection_schema=p["config_projection"]["schema_version"],
         input_post_count=p["config_projection"].get("input_post_count"))
+    if "hybrid_m3" in projection["runtime"] and expected["attempt_id"] == expected["run_id"]:
+        # 큰 불변 DB는 실행 START/END에만 해시한다. 행마다 해시하지 않는다.
+        verify_hybrid_m3_files(projection["runtime"]["hybrid_m3"])
     from ..runtime.execution_config import observe_process_resources
     try:
         resources = observe_process_resources(os.environ)

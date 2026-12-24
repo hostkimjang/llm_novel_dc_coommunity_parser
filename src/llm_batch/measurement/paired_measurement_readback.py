@@ -1,14 +1,12 @@
-"""Independent, source-bound BEFORE/AFTER physical-call readback.
+"""원본에 묶인 BEFORE/AFTER 실제 호출의 독립 readback.
 
-The reader never launches providers and never writes publication artifacts.  It
-accepts only fresh, terminal arms bound to one self-hashed paired RunSpec.  The
-output rows, immutable call ledgers, and authoritative publication WAL are read
-back independently before any cost number is emitted.
+이 reader는 provider를 실행하지 않고 공개 산출물도 쓰지 않는다. self-hash를 담은 paired RunSpec 하나에
+묶인, 새로 실행해 종결까지 끝난 arm만 받는다. 비용 수치를 내기 전에 출력 행, 불변 호출 장부,
+기준 공개 WAL을 각각 독립적으로 다시 읽는다.
 
-An AFTER cheap row is an authoritative-WAL reference copy.  Its zero calls are
-therefore a counterfactual cost observation, not evidence of production
-inference savings.  Such rows are reported as ``REFERENCE_COPY_COST_ONLY`` and
-are excluded from the production-comparable KPI.
+AFTER의 저비용 행은 기준 WAL을 참조해 복사한 것이다. 그래서 호출 0건은 반사실적 비용 관측일 뿐
+운영에서 추론을 아꼈다는 증거가 아니다. 이런 행은 ``REFERENCE_COPY_COST_ONLY``로 보고하고
+운영과 비교하는 KPI에서 뺀다.
 """
 
 from __future__ import annotations
@@ -393,12 +391,17 @@ def _read_low_load_policy_binding(value: Any) -> tuple[dict[str, Any], dict[str,
 
 def _validate_low_load_frozen_runtime(policy: Mapping[str, Any], runtime: Mapping[str, Any], *,
                                       run_spec_schema: str, input_post_count: int) -> None:
-    from .paired_execution_policy import POLICY_SCHEMA, PARALLEL12_POLICY_SCHEMA
+    from .paired_execution_policy import POLICY_SCHEMA, PARALLEL12_POLICY_SCHEMA, verify_hybrid_m3_files
 
     expected_policy = PARALLEL12_POLICY_SCHEMA if run_spec_schema == PARALLEL12_RUN_SPEC_SCHEMA_VERSION else POLICY_SCHEMA
     if policy["schema_version"] != expected_policy:
         raise ValueError("RunSpec execution policy revision mismatch")
     projection = policy["config_projection"]
+    if "hybrid_m3" in projection["runtime"] or "hybrid_m3" in runtime:
+        hybrid = projection["runtime"].get("hybrid_m3")
+        if hybrid is None or hybrid != runtime.get("hybrid_m3"):
+            raise ValueError("low-load Hybrid M3 source differs from policy")
+        verify_hybrid_m3_files(hybrid)
     if run_spec_schema == PARALLEL12_RUN_SPEC_SCHEMA_VERSION and projection["input_post_count"] != input_post_count:
         raise ValueError("RunSpec policy input count mismatch")
     for actual, expected, label in (
@@ -419,9 +422,12 @@ def _validate_low_load_frozen_runtime(policy: Mapping[str, Any], runtime: Mappin
 def _validate_low_load_config(owner: Mapping[str, Any], policy: Mapping[str, Any], label: str) -> dict[str, Any]:
     from .paired_execution_policy import execution_config_projection
 
+    runtime = _require_mapping(owner.get("paired_execution_runtime_fields"), f"{label} paired_execution_runtime_fields")
+    if "hybrid_m3" in policy["config_projection"]["runtime"] and set(runtime) != set(policy["config_projection"]["runtime"]):
+        raise ValueError(f"{label} Hybrid M3 runtime keys differ from policy")
     projection = execution_config_projection(
         _require_mapping(owner.get("execution_config"), f"{label} execution_config"),
-        runtime_fields=_require_mapping(owner.get("paired_execution_runtime_fields"), f"{label} paired_execution_runtime_fields"),
+        runtime_fields=runtime,
         projection_schema=policy["config_projection"]["schema_version"],
         input_post_count=policy["config_projection"].get("input_post_count"),
     )
@@ -537,6 +543,8 @@ def _read_run_spec(path: str | Path) -> _RunSpecReadback:
     )
     if _RESERVED_MEASUREMENT_FIELDS & set(shared):
         raise ValueError("RunSpec shared measurement fields contain arm bindings")
+    if "hybrid_m3" in runtime_fields and ("fresh_execution_mode" in shared or "fresh_execution_mode" in runtime_fields):
+        raise ValueError("fresh_execution_mode belongs to the ledger scope only")
     for field, expected in _REQUIRED_SHARED_MEASUREMENT.items():
         if shared.get(field) != expected or (low_load and type(shared.get(field)) is not type(expected)):
             raise ValueError(f"RunSpec shared measurement {field} mismatch")
@@ -715,6 +723,10 @@ def _measurement_config(
     if not isinstance(value, Mapping):
         raise ValueError(f"{expected_arm} decision_call_measurement is missing")
     config = dict(value)
+    if "hybrid_m3" in run_spec.runtime_fields and (
+        "fresh_execution_mode" in config or "fresh_execution_mode" in manifest
+    ):
+        raise ValueError(f"{expected_arm} fresh_execution_mode belongs to the ledger scope only")
     expected = {
         **run_spec.shared_measurement_fields,
         **run_spec.arm_measurement_fields[expected_arm],
@@ -723,7 +735,9 @@ def _measurement_config(
         "arm": expected_arm,
     }
     for field, expected_value in expected.items():
-        if config.get(field) != expected_value:
+        if config.get(field) != expected_value or (
+            "hybrid_m3" in run_spec.runtime_fields and type(config.get(field)) is not type(expected_value)
+        ):
             raise ValueError(f"{expected_arm} measurement {field} differs from RunSpec")
     if run_spec.value["schema_version"] in {RUN_SPEC_SCHEMA_VERSION, LOW_LOAD_RUN_SPEC_SCHEMA_VERSION, PARALLEL12_RUN_SPEC_SCHEMA_VERSION}:
         expected_file_binding = {"schema_version": "paired_measurement_runspec_file_binding_v1", "path": str(run_spec.path), "file_sha256": run_spec.reference["sha256"], "self_sha256": run_spec.value["run_spec_sha256"], "pair_id": run_spec.value["pair_id"], "arm": expected_arm}
@@ -1355,7 +1369,7 @@ def _read_unbound_input_snapshot(
     *,
     label: str,
 ) -> tuple[tuple[int | str, ...], dict[str, Any]]:
-    """Read input bytes/order before a paired RunSpec exists or while replaying it."""
+    """paired RunSpec이 생기기 전이나 이를 재생하는 동안 입력 바이트와 순서를 읽는다."""
 
     raw = _stable_bytes(path)
     try:
@@ -1413,7 +1427,7 @@ def build_recovery_witness(
     recovery_summary_path: str | Path,
     recovered_output_path: str | Path,
 ) -> dict[str, Any]:
-    """Build a source-replayed recovery witness without writing any artifact."""
+    """원본을 재생해 복구 증인을 만든다. 산출물은 쓰지 않는다."""
 
     run_spec = _read_run_spec(run_spec_path)
     source_path = Path(source_manifest_path).resolve()
@@ -1615,11 +1629,11 @@ def build_paired_measurement_run_spec(
     run_spec_schema_version: str = LEGACY_RUN_SPEC_SCHEMA_VERSION,
     execution_policy_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze the exact input, publication scope, and runtime for two fresh arms.
+    """새 arm 두 개가 쓸 입력, 공개 scope, 런타임을 정확히 고정한다.
 
-    The source manifest must already own a complete authoritative publication
-    WAL for the exact input bytes.  This function launches no provider and
-    writes nothing; the CLI performs exclusive validated persistence.
+    원본 manifest에는 같은 입력 바이트에 대한 완결된 기준 공개 WAL이 이미 있어야 한다.
+    이 함수는 provider를 실행하지 않고 아무것도 쓰지 않는다. 검증한 결과를 배타적으로 저장하는 일은
+    CLI가 맡는다.
     """
 
     if run_spec_schema_version not in {RUN_SPEC_SCHEMA_VERSION, LEGACY_RUN_SPEC_SCHEMA_VERSION, LOW_LOAD_RUN_SPEC_SCHEMA_VERSION, PARALLEL12_RUN_SPEC_SCHEMA_VERSION}:
@@ -1698,6 +1712,12 @@ def build_paired_measurement_run_spec(
     runtime_fields = {
         field: manifest.get(field) for field in sorted(_REQUIRED_RUNTIME_FIELDS)
     }
+    if low_load and "hybrid_m3" in manifest:
+        runtime_fields["hybrid_m3"] = manifest["hybrid_m3"]
+        if manifest.get("image_post_count") and (
+            runtime_fields["vlm_enabled"] is not True or runtime_fields["ocr_enabled"] is not True
+        ):
+            raise ValueError("Hybrid M3 source images require both VLM and OCR")
     if new_revision:
         if "publication_slang_db_input_sha256" not in manifest:
             raise ValueError("source explicit slang SHA key missing")
@@ -1749,10 +1769,10 @@ def build_paired_measurement_run_spec(
     if low_load:
         _validate_low_load_frozen_runtime(execution_policy, runtime_fields,
             run_spec_schema=run_spec_schema_version, input_post_count=input_count)
-        # The completed source owns the reference WAL, not a measured arm.
-        # Requiring REQUIRED/FROZEN_OFF before a RunSpec exists creates a
-        # bootstrap cycle. Only the declared inference/publication fields
-        # above are shared; full policy/START-END checks apply to both arms.
+        # 완료된 원본은 기준 WAL의 소유자일 뿐 측정하는 arm이 아니다.
+        # RunSpec이 생기기도 전에 REQUIRED/FROZEN_OFF를 요구하면 시작할 수 없는 순환이 생긴다.
+        # 위에서 선언한 추론·공개 필드만 공유하고, 전체 정책과 START/END 검사는
+        # 두 arm 모두에 적용한다.
         policy_runtime = execution_policy["config_projection"]["runtime"]
         if policy_runtime["slang_mode"] != normalized_slang or policy_runtime["slang_snapshot_sha256"] != runtime_fields["publication_slang_db_input_sha256"]:
             raise ValueError("source low-load slang snapshot policy mismatch")
@@ -2107,6 +2127,13 @@ def _read_arm(path: str | Path, arm: str, run_spec: _RunSpecReadback) -> _ArmRea
             raise ValueError(f"{arm} ledger row run_id mismatch: {coordinate}")
         if run_spec.execution_policy is not None:
             row_attempt_id = _require_text(row.get("row_attempt_id"), f"{arm} ledger row attempt")
+            if "hybrid_m3" in run_spec.runtime_fields:
+                from .paired_execution_policy import hybrid_m3_row_attempt_id
+                expected_attempt = hybrid_m3_row_attempt_id(publication_scope_id=scope_id, run_id=run_id,
+                    input_index=index, post_id=post_id, ledger_scope_sha256=declared_scope_sha,
+                    run_spec_file_binding=measurement["run_spec_file_binding"])
+                if row_attempt_id != expected_attempt:
+                    raise ValueError(f"{arm} Hybrid M3 ledger row prebinding mismatch: {coordinate}")
             if row_attempt_id == run_id:
                 raise ValueError(f"{arm} low-load row attempt must differ from run_id: {coordinate}")
             if row_attempt_id in low_load_attempt_ids:
@@ -2349,7 +2376,7 @@ def _sum_metrics(
 def _read_execution_envelope_policy(
     shared_measurement_fields: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Read a pre-bound latency policy without inventing one for legacy specs."""
+    """미리 묶어 둔 지연 시간 정책을 읽는다. 기존 spec에 없는 정책을 만들어 내지 않는다."""
 
     value = shared_measurement_fields.get("execution_envelope_policy")
     if value is None:
@@ -2393,12 +2420,10 @@ def _execution_envelope_for_arm(
     arm: _ArmReadback,
     run_spec: _RunSpecReadback,
 ) -> dict[str, Any]:
-    """Reconstruct an E2E envelope from immutable output-row cost traces.
+    """불변 출력 행의 비용 trace로 E2E envelope을 다시 만든다.
 
-    The trace is intentionally separate from the physical-call ledger: it
-    measures one row's wall time, whereas the ledger is the only source for
-    provider call/token totals.  This reader never turns a reference-copy row
-    into a production latency claim.
+    trace는 일부러 실제 호출 장부와 분리해 두었다. trace는 행 하나의 wall time을 재고, provider 호출 수와
+    토큰 합계는 장부에서만 가져온다. 이 reader는 참조 복사 행을 운영 지연 시간 근거로 쓰지 않는다.
     """
 
     rows: list[dict[str, Any]] = []
@@ -2561,7 +2586,7 @@ def build_paired_measurement_readback(
     before_manifest_path: str | Path,
     after_manifest_path: str | Path,
 ) -> dict[str, Any]:
-    """Build one deterministic, source-reconstructable paired cost report."""
+    """원본에서 다시 만들 수 있는 결정론적 paired 비용 보고서 하나를 만든다."""
 
     run_spec = _read_run_spec(run_spec_path)
     before = _read_arm(before_manifest_path, "BEFORE", run_spec)
@@ -2826,13 +2851,15 @@ def build_paired_measurement_readback(
             "money_status": "NOT_ESTIMABLE_NO_PRICE_SNAPSHOT",
         }
         report["sources"]["execution_policy"] = run_spec.execution_policy_reference
+        if "hybrid_m3" in run_spec.runtime_fields:
+            report["execution_protocol"]["hybrid_m3"] = run_spec.runtime_fields["hybrid_m3"]
         report["gates"]["low_load_policy_and_start_end_observations"] = "GO"
         report["limitations"].append("저부하 자원은 arm/행 시작·종료에만 관측했다. 실행 중 모든 순간이나 원격 모델 weight 불변을 증명하지 않는다.")
         report["limitations"].append("기준 source는 기존 입력·모델·공개 설정에 결속된 판정 WAL 참조이며 측정 arm이 아니다. 기준 source의 프로필·장부·자원·health freshness를 새 arm의 실제 관측으로 승격하지 않는다.")
     report["report_sha256"] = _sha256(report)
 
-    # Broaden the terminal stable recheck beyond the WAL.  A report is never
-    # returned if any root source changed after it was first parsed.
+    # 마지막 안정성 재확인을 WAL 밖으로 넓힌다. 처음 파싱한 뒤 최상위 원본이
+    # 하나라도 바뀌었으면 보고서를 반환하지 않는다.
     for reference, label in (
         (run_spec.reference, "paired RunSpec"),
         (before.manifest_ref, "BEFORE manifest"),
@@ -2856,6 +2883,9 @@ def build_paired_measurement_readback(
     _assert_ledger_replay_unchanged(after)
     if run_spec.execution_policy_reference is not None:
         _assert_snapshot_unchanged(run_spec.execution_policy_reference, "execution policy")
+        if "hybrid_m3" in run_spec.runtime_fields:
+            from .paired_execution_policy import verify_hybrid_m3_files
+            verify_hybrid_m3_files(run_spec.runtime_fields["hybrid_m3"])
     return report
 
 
@@ -2871,7 +2901,7 @@ def verify_paired_report_sha256(report: Mapping[str, Any]) -> bool:
 
 
 def validate_paired_measurement_run_spec(path: str | Path) -> dict[str, Any]:
-    """Validate persisted RunSpec bytes and return a detached JSON value."""
+    """저장된 RunSpec 바이트를 검증하고 분리된 JSON 값을 반환한다."""
 
     return json.loads(json.dumps(_read_run_spec(path).value, ensure_ascii=False))
 
@@ -2883,7 +2913,7 @@ def validate_paired_measurement_readback(
     before_manifest_path: str | Path,
     after_manifest_path: str | Path,
 ) -> None:
-    """Reject plain or self-rehashed forgery by replaying every source root."""
+    """모든 최상위 원본을 재생해 단순 위조와 self-hash를 다시 계산한 위조를 모두 거부한다."""
 
     if not verify_paired_report_sha256(report):
         raise ValueError("paired report self hash mismatch")

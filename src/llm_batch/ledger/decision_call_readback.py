@@ -1,8 +1,7 @@
-"""Independent, read-only validation of a persisted decision-call ledger.
+"""저장된 decision-call 장부를 독립적으로 검증하는 읽기 전용 모듈.
 
-This module intentionally does not import or instantiate the ledger writer.  It
-rebuilds identities, hashes, row evidence, retry lineages, seals, and links from
-the bytes on disk.  It is a bounded v1 prerequisite and is not production-wired.
+이 모듈은 장부 writer를 일부러 import하지도 생성하지도 않는다. 디스크의 바이트만으로 identity, 해시,
+행 증거, 재시도 계보, 봉인, link를 다시 만든다. 범위를 한정한 v1 선행 조건이며 운영에는 연결하지 않았다.
 """
 
 from __future__ import annotations
@@ -32,7 +31,7 @@ class _Invalid(ValueError):
 
 
 def _stable_bytes(path: Path) -> bytes:
-    """Double-read one immutable source and reject replacement during readback."""
+    """불변 원본 하나를 두 번 읽어, readback 도중 파일이 바뀌면 거부한다."""
 
     try:
         before = path.stat()
@@ -453,7 +452,7 @@ def _evidence(row_frames: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def compute_readback_report_sha256(report: Mapping[str, Any]) -> str:
-    """Hash every report field except the report digest itself."""
+    """보고서 digest 자신을 뺀 모든 필드를 해시한다."""
 
     if not isinstance(report, Mapping):
         raise TypeError("report must be a mapping")
@@ -461,7 +460,7 @@ def compute_readback_report_sha256(report: Mapping[str, Any]) -> str:
 
 
 def verify_readback_report_sha256(report: Mapping[str, Any]) -> bool:
-    """Verify a report digest after loading it from an untrusted file."""
+    """신뢰할 수 없는 파일에서 읽어 온 보고서의 digest를 검증한다."""
 
     supplied = report.get("report_sha256") if isinstance(report, Mapping) else None
     return isinstance(supplied, str) and bool(_HEX64.fullmatch(supplied)) and (
@@ -470,10 +469,10 @@ def verify_readback_report_sha256(report: Mapping[str, Any]) -> bool:
 
 
 def read_decision_call_ledger(path: str | Path) -> dict[str, Any]:
-    """Validate and aggregate one ledger from persisted bytes only.
+    """저장된 바이트만으로 장부 하나를 검증하고 집계한다.
 
-    Invalid or ambiguous evidence is returned as ``NO-GO`` / ``NOT_ESTIMABLE``
-    instead of raising, so callers can persist a useful forensic report.
+    증거가 잘못됐거나 모호하면 예외를 내지 않고 ``NO-GO`` / ``NOT_ESTIMABLE``을 돌려준다.
+    호출자는 이 결과를 포렌식 보고서로 남길 수 있다.
     """
 
     root = Path(path).resolve()
@@ -522,9 +521,8 @@ def read_decision_call_ledger(path: str | Path) -> dict[str, Any]:
         if any(count > 1 for count in seen_hashes.values()):
             reasons.append("DUPLICATE_FRAME")
 
-        # Re-enumerate and re-read the complete source set after parsing.  A
-        # frame added, removed, or replaced mid-read makes the report forensic
-        # NO-GO instead of a falsely exact partial snapshot.
+        # 파싱이 끝나면 원본 집합 전체를 다시 열거하고 다시 읽는다. 읽는 도중 frame이 추가·삭제·교체됐으면
+        # 일부만 담긴 스냅숏을 정확한 것처럼 내지 않고 보고서를 포렌식 NO-GO로 만든다.
         try:
             final_entries = sorted(frames_dir.iterdir(), key=lambda item: item.name)
             final_entry_names = tuple(item.name for item in final_entries)

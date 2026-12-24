@@ -1,17 +1,18 @@
-from __future__ import annotations
+"""완료된 결과 자체의 증거만으로 정하는 결정론적 검토 전용 라우팅.
 
-"""Deterministic, review-only routing from a completed result's own evidence.
-
-This module deliberately has no external review-label input.  It creates an
-attempt-local receipt for a review queue; it neither changes nor authorizes a
-publication decision.
+이 모듈은 외부 검토 라벨을 일부러 입력받지 않는다. 검토 대기열에 쓸 시도 단위 receipt를 만들며,
+공개 판정을 바꾸거나 허가하지 않는다.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
 import re
 import unicodedata
 from typing import Any, Mapping
+
+from ..domain.confidence import confidence_is
 
 
 SEMANTIC_REVIEW_ROUTER_SCHEMA = "semantic_review_router_receipt_v1"
@@ -89,7 +90,7 @@ _NON_NOVEL_PAGE_TYPES = frozenset(
 
 
 class SemanticReviewRouterError(ValueError):
-    """Raised when a receipt or its publication binding is not trustworthy."""
+    """receipt나 공개 결속을 믿을 수 없으면 발생한다."""
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -190,7 +191,7 @@ def _unknown_view(errors: list[str]) -> dict[str, Any]:
 
 
 def _source_view(result: Any) -> tuple[dict[str, Any], list[str]]:
-    """Return a title-free, whitelisted evidence snapshot and validation errors."""
+    """제목을 뺀 허용 목록 증거 스냅숏과 검증 오류를 반환한다."""
 
     errors: list[str] = []
     if not isinstance(result, Mapping):
@@ -400,7 +401,7 @@ def _route(source_view: Mapping[str, Any], errors: list[str]) -> tuple[str, list
     if any(candidate["page_type"] in _NON_NOVEL_PAGE_TYPES for candidate in candidates):
         triggers.add("NON_NOVEL_MEDIA_CANDIDATE")
     if publish_allowed and (
-        source_view["scope_confidence"] != "high"
+        not confidence_is(source_view["scope_confidence"], "high")
         or any(
             candidate["reference_role"] == "primary"
             and candidate["title_relation"] == "DIFFERS_PUBLIC"
@@ -556,7 +557,7 @@ def build_semantic_review_router_receipt(
     attempt_run_id: str,
     rule_version: str = SEMANTIC_REVIEW_ROUTER_RULE_VERSION,
 ) -> dict[str, Any]:
-    """Build a self-hashed, no-public-write receipt from result evidence only."""
+    """결과 증거만으로 self-hash를 담은 receipt를 만든다. 공개에는 쓰지 않는다."""
 
     if rule_version not in _RULE_VERSIONS:
         raise SemanticReviewRouterError("receipt rule version mismatch")
@@ -603,7 +604,7 @@ def validate_semantic_review_router_receipt(
     expected_post_id: Any = None,
     expected_attempt_run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Validate exact schema, hashes, routing semantics, and optional bindings."""
+    """스키마, 해시, 라우팅 의미, 선택적 결속을 정확히 검증한다."""
 
     if not isinstance(value, Mapping):
         raise SemanticReviewRouterError("receipt must be an object")

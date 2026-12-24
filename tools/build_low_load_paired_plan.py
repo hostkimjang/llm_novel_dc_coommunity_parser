@@ -1,4 +1,4 @@
-"""고정 RunSpec v3를 검증해 새 폴더에 실행 계획만 저장한다. 실행 기능 없음."""
+"""고정 RunSpec v3/v4를 검증해 새 폴더에 실행 계획만 저장한다. 실행 기능 없음."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ for entry in (ROOT, ROOT / "src"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from llm_batch.measurement.paired_execution_policy import endpoint_pool_fingerprint
+from llm_batch.measurement.paired_execution_policy import endpoint_pool_fingerprint, hybrid_m3_environment
 from llm_batch.measurement.paired_measurement_readback import read_prebound_execution_measurement
 from tools import run_independent_plan as runner
 
@@ -50,6 +50,9 @@ def build_low_load_paired_plan(
     python_path: str | Path, output_root: str | Path, mcp_endpoints: Sequence[str],
     dashboard_url: str = runner.DEFAULT_DASHBOARD_URL,
     extra_environment: Mapping[str, str] | None = None,
+    pipeline_engine: str | None = None, hybrid_catalog: str | Path | None = None,
+    hybrid_official_catalog: str | Path | None = None, hybrid_meta_cache: str | Path | None = None,
+    m3_verifier_mode: str | None = None, m3_work_entity_graph: str | Path | None = None,
 ) -> dict[str, Any]:
     """계획 파일만 exclusive 생성한다. health/서버/child/model 호출은 하지 않는다.
 
@@ -71,6 +74,16 @@ def build_low_load_paired_plan(
         file_sha256=spec_ref["sha256"], self_sha256=spec["run_spec_sha256"], pair_id=spec["pair_id"], arm="BEFORE")
     policy = bound["execution_policy"]
     runtime = policy["config_projection"]["runtime"]
+    hybrid = runtime.get("hybrid_m3")
+    # The frozen policy is authoritative. CLI values are optional assertions, never overrides.
+    if pipeline_engine is not None and pipeline_engine != (hybrid["pipeline_engine"] if hybrid else "agentic"):
+        raise ValueError("plan-only pipeline engine differs from frozen policy")
+    for key, supplied in (("catalog", hybrid_catalog), ("official_catalog", hybrid_official_catalog),
+                          ("meta_cache", hybrid_meta_cache), ("work_entity_graph", m3_work_entity_graph)):
+        if supplied is not None and (not hybrid or str(Path(supplied)) != hybrid[key]["path"]):
+            raise ValueError(f"plan-only Hybrid M3 {key} differs from frozen policy")
+    if m3_verifier_mode is not None and (not hybrid or m3_verifier_mode != hybrid["verifier_mode"]):
+        raise ValueError("plan-only M3_VERIFIER_MODE differs from frozen policy")
     if runtime["slang_mode"] != "OFF":
         raise ValueError("plan-only expert_main v3/v4 currently requires Slang OFF")
     endpoints = list(mcp_endpoints)
@@ -87,6 +100,7 @@ def build_low_load_paired_plan(
         "input": _reference(input_file), "source_manifest": _reference(source_path),
         "publication_wal": _reference(wal_path)}
     fixed = {
+        **(hybrid_m3_environment(hybrid) if hybrid else {}),
         "EXPERT_DASHBOARD_FORWARD": "1", "DASHBOARD_URL": dashboard_url,
         "DASHBOARD_PORT": str(dashboard.port or 80), "PYTHONDONTWRITEBYTECODE": "1",
         "PIPELINE_DECISION_CALL_LEDGER_MODE": "REQUIRED",
@@ -172,6 +186,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--mcp-endpoint", action="append", required=True)
     parser.add_argument("--dashboard-url", default=runner.DEFAULT_DASHBOARD_URL)
+    parser.add_argument("--pipeline-engine", choices=("agentic", "hybrid-m3"))
+    for name in ("hybrid-catalog", "hybrid-official-catalog", "hybrid-meta-cache", "m3-work-entity-graph"):
+        parser.add_argument("--" + name, type=Path, help="v4 정책과 대조할 절대 경로")
+    parser.add_argument("--m3-verifier-mode", help="v4 정책과 대조할 M3_VERIFIER_MODE")
     parser.add_argument("--environment-json", type=Path, help="비밀값 없는 명시 환경 JSON 객체")
     return parser.parse_args(argv)
 
@@ -181,6 +199,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     result = build_low_load_paired_plan(run_spec_path=args.run_spec, source_manifest_path=args.source_manifest,
         input_path=args.input, python_path=args.python, output_root=args.output_root, mcp_endpoints=args.mcp_endpoint,
         dashboard_url=args.dashboard_url,
+        pipeline_engine=args.pipeline_engine, hybrid_catalog=args.hybrid_catalog,
+        hybrid_official_catalog=args.hybrid_official_catalog, hybrid_meta_cache=args.hybrid_meta_cache,
+        m3_verifier_mode=args.m3_verifier_mode, m3_work_entity_graph=args.m3_work_entity_graph,
         extra_environment=runner._load_json(args.environment_json) if args.environment_json else None)
     print(json.dumps({key: value for key, value in result.items() if key != "plan"}, ensure_ascii=False, indent=2))
     return 0
