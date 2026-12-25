@@ -859,6 +859,7 @@ tests/inputs/test01.jsonl
 !/tools/build_research_evaluation_snapshot.py
 !/tools/read_identity_grade_accuracy.py
 !/tests/test_identity_grade_accuracy.py
+!/tests/test_hybrid_m3_vlm_and_augmentation.py
 
 # README 정리 전 작업 기록은 로컬에만 보존
 /docs/devs/archive/20261015/

@@ -20,6 +20,7 @@ import hashlib
 import html
 from itertools import permutations
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -47,6 +48,8 @@ from ..domain.models import (
 from ..llm.client import LLMClient
 from ..monitor.event_bus import monitor as _monitor_bus
 from ..search.client import MCPClient, mcp_fetch_trace_context
+from .content_enrichment import (CommunityContentEnricher, EnrichmentResult, apply_enrichment,
+                                 promote_uev_to_augmentation)
 from .catalog import (
     ALIAS_ENDING_RE,
     ANON_NICKS,
@@ -158,7 +161,10 @@ from .uev_verifier import (
     structural_risk_flags,
     uev_stage_notes,
 )
+from .vlm_ocr_assist import extract_inline_post_image_ocr
 
+
+logger = logging.getLogger(__name__)
 
 NUMERIC_UNIT_TITLE = re.compile(r"\d+(?:호|층|번|화|편|권|년|월|일|시|분|초|살|세|명|원|회|기|부)?")
 MULTI_WORK_FRAME = re.compile(
@@ -1716,6 +1722,85 @@ def _edition_ambiguous(fields, title, url, official_catalog) -> bool:
     return len(editions) >= 2
 
 
+OCR_ONLY_FLAG = "single_channel_ocr_only_grounding"
+
+
+def _work_surfaces(decision, title, *, min_character=2) -> set[str]:
+    """글에서 이 작품을 가리키는 표기. 흔한 호칭과 장르어는 정식 제목일 때만 인정한다."""
+    generic = GENERIC_ENTITY_NAMES | GENERIC_2CHAR_WORDS | GENERIC_STOP_ABBREV
+    clue = (decision.get("t2_web_decode") or {}).get("post_clue")
+    named = {norm_compact(n) for n in (decision.get("matched_surface"), clue, *(decision.get("aliases") or ()),
+                                       *(decision.get("product_aliases") or ()))}
+    people = {norm_compact(n) for n in (*(decision.get("characters") or ()), *(decision.get("product_characters") or ()))}
+    names = {n for n in named - people if len(n) >= 2} | {n for n in people if len(n) >= min_character}
+    names -= {norm_compact(g) for g in generic}
+    return names | {n for n in (norm_compact(title), norm_compact(edition_text(title or ""))) if n}
+
+
+def _transcript_silent(fields, decision, title) -> bool:
+    """인라인 전사가 있지만 이 작품에 대해서는 아무것도 말하지 않으면 True.
+
+    여러 가드가 'OCR이 비어 있음'을 '이미지를 읽지 못함'으로 보고 글을 보류한다. 관계없는 글자가 읽혔다고
+    그 가드가 풀리면 안 된다. 입력에 원래 들어 있던 OCR에는 적용하지 않는다.
+    """
+    ocr = str(fields.get("ocr") or "").strip()
+    if not fields.get("ocr_inline") or not ocr or (decision.get("quote_span") or {}).get("source") == "ocr":
+        return False
+    url = canonical_official_url(decision.get("url"))
+    return not (surface_spans(ocr, _work_surfaces(decision, title)) or (url and url in official_urls_in_text(ocr)))
+
+
+def _image_aware_triggers(fields, decision, title, check) -> List[str]:
+    """전사가 이 작품에 대해 침묵하면 OCR이 없을 때의 위험 단서까지 합친다. 단서를 빼지는 않는다."""
+    found = check(fields)
+    if _transcript_silent(fields, decision, title):
+        return merge_risk_flags(found, check({**fields, "ocr": ""}))
+    return found
+
+
+def _ocr_only_grounding(fields, decision, title, url) -> bool:
+    """작품을 가리키는 근거가 이미지 전사에만 있고 제목·본문·댓글에는 없으면 True.
+
+    두 글자 인물명은 다른 작품에도 흔하므로 글 쪽의 교차 근거로 세지 않는다.
+    """
+    ocr = str(fields.get("ocr") or "").strip()
+    if not ocr:
+        return False
+    comment_units = fields.get("comment_items")
+    if comment_units is None:
+        comment_units = [c for c in str(fields.get("comments") or "").splitlines() if c.strip()]
+    written = [
+        str(fields.get("title") or ""),
+        str(fields.get("body") or ""),
+        *[str(c or "") for c in comment_units],
+    ]
+    link = canonical_official_url(url)
+    if link and link in official_urls_in_text("\n".join(written)):
+        return False
+    surfaces = _work_surfaces(decision, title, min_character=3)
+    if any(surface_spans(text, surfaces) for text in written):
+        return False
+    return ((decision.get("quote_span") or {}).get("source") == "ocr"
+            or bool(surface_spans(ocr, _work_surfaces(decision, title)))
+            or bool(link and link in official_urls_in_text(ocr)))
+
+
+def _hold_ocr_only_tier(reason_lines: List[str]) -> None:
+    """두 등급을 모두 `tier2_review`에 묶는다.
+
+    등급 계산과 저장 결과의 재계산이 똑같이 `uev_triggers=`를 읽으므로 표식을 그 줄에 남긴다.
+    `single_`로 시작하는 플래그는 강한 단서를 부정하고 S 교차 승격도 막는다.
+    """
+    for index, line in enumerate(reason_lines):
+        if line.startswith("uev_triggers="):
+            flags = [f for f in line.partition("=")[2].split(",") if f]
+            reason_lines[index] = "uev_triggers=" + ",".join(merge_risk_flags(flags, OCR_ONLY_FLAG))
+            break
+    else:
+        reason_lines.append("uev_triggers=" + OCR_ONLY_FLAG)
+    reason_lines.append("ocr_only_grounding=tier2_review")
+
+
 def _single_entity_quote_mismatch(fields, decision, title, url, *, has_image: bool = False) -> bool:
     """뒷받침 없는 단일 등장인물 글에서, 짧은 본문의 T1 인용에 그 인물이 빠져 있으면 보류한다."""
     if has_image:
@@ -2101,6 +2186,8 @@ def _extract_post_channels(post: PostInput) -> Tuple[Dict[str, Any], bool]:
         "comments": "\n".join(comment_parts),
         "ocr": "\n".join(ocr_parts),
     }
+    if comment_parts:
+        fields["comment_items"] = tuple(comment_parts)
     if author_answers:
         fields["author_title_answer"] = "\n".join(author_answers)
     recommendations = {url for r in records if _ADDITIONAL_REC.search(r["text"])
@@ -2372,10 +2459,14 @@ def pre_uev_focus_triggers(fields: Dict[str, Any], decision: Dict[str, Any], tit
     `decision`은 파이프라인이 SubjectFocus에 넘기는 것과 같은 공개 결정이다. `author_named_works`를 담고,
     알 수 있으면 `official_metadata`, `rival_authors_map`, `series_subtitle_rivals`도 담는다.
     """
-    with_u2 = check_subject_focus_triggers(fields, decision, title, u2_triggers=u2_triggers, has_image=has_image)
+    with_u2 = _image_aware_triggers(
+        fields, decision, title,
+        lambda view: check_subject_focus_triggers(view, decision, title, u2_triggers=u2_triggers, has_image=has_image))
     if not str(u2_bypass_hint or "").startswith("headline_surface_"):
         return list(with_u2), list(with_u2)
-    legacy = check_subject_focus_triggers(fields, decision, title, u2_triggers=(), has_image=has_image)
+    legacy = _image_aware_triggers(
+        fields, decision, title,
+        lambda view: check_subject_focus_triggers(view, decision, title, u2_triggers=(), has_image=has_image))
     return merge_risk_flags(with_u2, legacy), list(legacy)
 
 
@@ -2992,8 +3083,17 @@ class HybridM3Pipeline:
         output_dir: Optional[Path] = None,
         verifier_mode: Optional[str] = None,
         work_entity_graph: Optional[WorkEntityGraph] = None,
+        enable_vlm: bool = False,
+        enable_ocr: bool = False,
+        enable_content_enrichment: bool = False,
+        image_fetcher: Any = None,
     ) -> None:
         self.llm = llm
+        self.enable_vlm = bool(enable_vlm)
+        self.enable_ocr = bool(enable_ocr)
+        self.enable_content_enrichment = bool(enable_content_enrichment)
+        self.image_fetcher = image_fetcher
+        self._content_enricher = CommunityContentEnricher(llm)
         self.product_alignment_mode = resolve_product_alignment_mode()
         self._product_alignment = ProductAlignmentVerifier(llm)
         self.catalog = catalog
@@ -3306,6 +3406,76 @@ class HybridM3Pipeline:
             )
         except Exception:
             pass
+
+    def _read_inline_images(self, post: PostInput, fields: Dict[str, Any], pid: int) -> Dict[str, Any]:
+        """첨부 이미지를 옮겨 적어 OCR 채널을 채운다. 둘 중 하나라도 꺼졌거나 OCR이 이미 있으면 부르지 않는다."""
+        if not (self.enable_vlm and self.enable_ocr) or str(fields.get("ocr") or "").strip():
+            return {}
+
+        def activity(name: str, state: str) -> None:
+            if _monitor_bus is not None:
+                _monitor_bus.emit("worker_activity", {"post_id": pid, "worker_id": self.worker_id, "activity": name,
+                                                      "state": state, "at_epoch": time.time()})
+
+        read = extract_inline_post_image_ocr(post, self.llm, image_fetcher=self.image_fetcher, on_activity=activity)
+        if not read["images_found"]:
+            return {}
+        if read["ocr_text"]:
+            fields["ocr"] = read["ocr_text"]
+            fields["ocr_inline"] = True
+        return read
+
+    def _evaluate_with_transcript(self, pid, fields, rows, answer, has_image):
+        """OCR이 있으면 후보 게이트가 댓글 표기까지 근거로 인정한다. 전사가 고른 작품과 무관하면 없는 셈 친다."""
+        decision, groups = self._evaluate_candidates(pid, fields, rows, answer, has_image)
+        if decision.get("status") == "publish" and _transcript_silent(fields, decision, decision.get("title") or ""):
+            return self._evaluate_candidates(pid, {**fields, "ocr": ""}, rows, answer, has_image)
+        return decision, groups
+
+    def _enrich_published(self, output, fields, decision, stage_notes, image_catalog, pid) -> Dict[str, int]:
+        """Stage 2. 판정이 끝난 공개 행에만 내용 필드를 더하며, 실패해도 판정 결과를 바꾸지 않는다."""
+        usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        if output.identity.publication_status != "published":
+            return usage
+        title = output.identity.novel_identity.official_title
+        try:
+            if self.enable_content_enrichment:
+                self._emit_stage("expert_start", "ContentEnricher", pid, "stage2 content enrichment")
+                result, usage = self._content_enricher.enrich(
+                    fields, work_title=title, authors=decision.get("official_product_authors") or decision.get("authors") or (),
+                    stage_notes=stage_notes, image_catalog=image_catalog)
+                self._emit_stage("expert_done", "ContentEnricher", pid, result.augmentation.enrichment_status)
+            else:
+                promoted = promote_uev_to_augmentation(
+                    work_title=title, stage_notes=stage_notes, image_catalog=image_catalog, ocr=fields.get("ocr") or "")
+                if promoted is None:
+                    return usage
+                result = EnrichmentResult(promoted)
+            apply_enrichment(output, result)
+        except Exception as exc:
+            # 내용 증강은 검색 보조 자료다. 여기서 난 오류로 이미 끝난 판정을 잃지 않는다.
+            logger.warning("content enrichment not applied: %s", type(exc).__name__)
+            try:
+                from llm_batch.domain.models import CommunityAugmentation
+                err_msg = f"{type(exc).__name__}: {exc}"[:200]
+                fallback_aug = promote_uev_to_augmentation(
+                    work_title=title, stage_notes=stage_notes, image_catalog=image_catalog,
+                    ocr=fields.get("ocr") or "")
+                if fallback_aug is not None:
+                    fallback_aug = fallback_aug.model_copy(update={
+                        "enrichment_status": "failed_fallback",
+                        "enrichment_error": err_msg,
+                    })
+                else:
+                    fallback_aug = CommunityAugmentation(
+                        augmentation_source="fallback",
+                        enrichment_status="failed_fallback",
+                        enrichment_error=err_msg,
+                    )
+                output.analysis.community_augmentation = fallback_aug
+            except Exception:
+                pass
+        return usage
 
     def _product_title_evidence(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """경쟁 상품 URL에 대해서만 이미 가진 메타데이터와 로컬 스냅샷을 확인한다."""
@@ -4986,7 +5156,8 @@ class HybridM3Pipeline:
                 return "ambiguous_alias_author_mismatch"
             if full_title or any(surface_spans(ch, distinctive) for ch in channels):
                 return ""
-            if (has_image and decision.get("ambiguous_shared_alias") and not (fields.get("ocr") or "").strip()
+            if (has_image and decision.get("ambiguous_shared_alias")
+                    and (not (fields.get("ocr") or "").strip() or _transcript_silent(fields, decision, title))
                     and not norm_compact(fields.get("body")) and not norm_compact(fields.get("comments"))):
                 return "ambiguous_alias_no_disambiguator"
             independent_credits = {a for r in independent for a in _author_credits(r.get("authors"))}
@@ -5083,7 +5254,7 @@ class HybridM3Pipeline:
         if _unspecific_derivative(fields, decision, title, url):
             return "unspecific_derivative_parody"
         if (has_image and decision.get("surface_grounding_reason") == "single_character_in_post"
-                and not (fields.get("ocr") or "").strip()
+                and (not (fields.get("ocr") or "").strip() or _transcript_silent(fields, decision, title))
                 and len(_caption_text(fields.get("title") or "")) <= 10
                 and not norm_compact(fields.get("body")) and not norm_compact(fields.get("comments"))):
             return "single_character_image_uncorroborated"
@@ -5445,8 +5616,9 @@ class HybridM3Pipeline:
         pid = int(post.post_id)
         pid_str = str(pid)
         fields, has_image = _extract_post_channels(post)
-        prompt_tokens = 0
-        completion_tokens = 0
+        image_read = self._read_inline_images(post, fields, pid)
+        prompt_tokens = image_read.get("prompt_tokens", 0)
+        completion_tokens = image_read.get("completion_tokens", 0)
         queries_issued = 0
         fetches_issued = 0
         t2_used = False
@@ -5481,7 +5653,7 @@ class HybridM3Pipeline:
         t1_ans, u1 = self._t1_judge.assess(fields, top_cold_groups, allow_no_candidate_hint_call=True)
         prompt_tokens += u1["prompt_tokens"]
         completion_tokens += u1["completion_tokens"]
-        dec, groups = self._evaluate_candidates(pid_str, fields, top_cold_rows, t1_ans, has_image)
+        dec, groups = self._evaluate_with_transcript(pid_str, fields, top_cold_rows, t1_ans, has_image)
         if (answer_url and dec["status"] != "publish"
                 and not any(answer_url in g.verified_urls for g in top_cold_groups)):
             dec["disputed_url"] = answer_url
@@ -5543,7 +5715,7 @@ class HybridM3Pipeline:
                 t2_ans, u2 = self._t1_judge.assess(fields, top_mg, allow_no_candidate_hint_call=False)
                 prompt_tokens += u2["prompt_tokens"]
                 completion_tokens += u2["completion_tokens"]
-                dec, groups = self._evaluate_candidates(pid_str, fields, top_mr, t2_ans, has_image)
+                dec, groups = self._evaluate_with_transcript(pid_str, fields, top_mr, t2_ans, has_image)
                 stage_notes.append(f"t2:{t2_mode}:hits={len(vrows)}")
             self._emit_stage("expert_done", "Verifier", pid, f"t2_status={dec['status']}")
 
@@ -5997,15 +6169,17 @@ class HybridM3Pipeline:
 
                     # 5. 위험 단서가 있는 후보는 U2의 긍정 확인이 필요하다.
                     if final_dec.get("status") == "publish":
-                        triggers = check_adversarial_triggers(
-                            fields,
-                            final_dec,
-                            t2_used=t2_used,
-                            final_title=refreshed_title,
-                            title_changed=title_changed,
-                            has_image=has_image,
-                            lookup_character=getattr(self.catalog, "lookup_character", None),
-                        )
+                        triggers = _image_aware_triggers(
+                            fields, final_dec, refreshed_title,
+                            lambda view: check_adversarial_triggers(
+                                view,
+                                final_dec,
+                                t2_used=t2_used,
+                                final_title=refreshed_title,
+                                title_changed=title_changed,
+                                has_image=has_image,
+                                lookup_character=getattr(self.catalog, "lookup_character", None),
+                            ))
                         mandatory = final_dec.get("l1_binding_grounded") or bool(set(triggers) - {"title_refreshed", "ocr_only_grounding"})
                         if "single_entity_only" in triggers and _single_entity_quote_mismatch(
                             fields, final_dec, refreshed_title, curl, has_image=has_image,
@@ -6191,9 +6365,11 @@ class HybridM3Pipeline:
             if series_rivals:
                 sf_dec["series_subtitle_rivals"] = series_rivals
                 stage_notes.append("series_subtitle_homonym_detected")
-            focus_triggers = check_subject_focus_triggers(
-                fields, sf_dec, title, u2_triggers=sf_u2_triggers, has_image=has_image,
-            )
+            focus_triggers = _image_aware_triggers(
+                fields, sf_dec, title,
+                lambda view: check_subject_focus_triggers(
+                    view, sf_dec, title, u2_triggers=sf_u2_triggers, has_image=has_image,
+                ))
             if u2_bypass and "u2_bypassed_focus_check" not in focus_triggers:
                 if u2_bypass.startswith("headline_surface_") or not (
                         {"body_only_alias_no_reading_relation", "body_yardstick_only"} & set(focus_triggers)):
@@ -6305,16 +6481,20 @@ class HybridM3Pipeline:
             except Exception as exc:
                 # 스냅샷이 오래됐거나 쓸 수 없어도 관찰 때문에 결정이 실패하거나 바뀌면 안 된다.
                 diagnostics["observer_error"] = type(exc).__name__
-        self.orchestrator._last_ctx = SimpleNamespace(
-            post_id=pid,
-            token_usage={
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
-        )
-        return self._to_output_item(
-            pid=pid, post=post,
+
+        def record_tokens() -> SimpleNamespace:
+            return SimpleNamespace(
+                post_id=pid,
+                token_usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            )
+
+        self.orchestrator._last_ctx = record_tokens()
+        output = self._to_output_item(
+            pid=pid, post=post, fields=fields, image_read=image_read,
             created_at=fields.get("post_day"),
             binding_action=binding_action,
             tier_product=tier_product,
@@ -6327,6 +6507,12 @@ class HybridM3Pipeline:
             t2_receipt={**t2_receipt, "retrieval_diagnostics": diagnostics},
             elapsed_s=round(time.perf_counter() - t0, 4),
         )
+        enrichment_usage = self._enrich_published(
+            output, fields, final_dec, stage_notes, image_read.get("catalog"), pid)
+        prompt_tokens += enrichment_usage["prompt_tokens"]
+        completion_tokens += enrichment_usage["completion_tokens"]
+        self.orchestrator._last_ctx = record_tokens()
+        return output
 
     # --- Wave 33 (U6): 작품 엔터티 그래프 ---
 
@@ -6946,6 +7132,24 @@ class HybridM3Pipeline:
         self._emit_stage("expert_done", "UnifiedEvidenceVerifier", pid, notes[-1])
         return final_dec, usage
 
+    def _image_receipt(self, image_read: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """행마다 VLM/OCR 설정과 실제 실행 횟수를 남긴다. 설정만 보고 실행했다고 읽히지 않게 한다."""
+        enable_vlm, enable_ocr = getattr(self, "enable_vlm", None), getattr(self, "enable_ocr", None)
+        if enable_vlm is None or enable_ocr is None:
+            return {}
+        read = image_read or {}
+        return dict(
+            vlm_enabled=enable_vlm,
+            ocr_enabled=enable_ocr,
+            vlm_enrichment_used=bool(read.get("vlm_enrichment_used")),
+            image_fetch_count=read.get("image_fetch_count", 0),
+            image_fetch_success=read.get("image_fetch_success", 0),
+            vlm_chunks_sent=read.get("vlm_chunks_sent", 0),
+            vlm_total_bytes=read.get("vlm_total_bytes", 0),
+            image_enrichment_limitations=read.get("limitations") or None,
+            image_evidence_catalog=read.get("catalog") or None,
+        )
+
     def _to_output_item(
         self,
         *,
@@ -6962,6 +7166,8 @@ class HybridM3Pipeline:
         tier_product=None,
         page_entry=None,
         post=None,
+        fields=None,
+        image_read=None,
     ) -> PickvelOutputItemV2:
         contract_id = decision.get("contract_identity") or {}
         is_pub = decision.get("status") == "publish" and bool(decision.get("title")) and bool(decision.get("url"))
@@ -7028,6 +7234,8 @@ class HybridM3Pipeline:
         if (listing or {}).get("edition_format") == "webtoon":
             reason_lines = [line for line in reason_lines
                             if not line.startswith(PRODUCT_DEFER_PREFIX + EDITION_PLATFORM_CONFLICT)]
+        if is_pub and fields and _ocr_only_grounding(fields, decision, pub_title, pub_url):
+            _hold_ocr_only_tier(reason_lines)
         tier_input = dict(
             publish_allowed=(contract_id.get("promotion_decision") or {}).get("publish_allowed"),
             binding_action=binding_action, official_title=pub_title, official_url=pub_url,
@@ -7104,6 +7312,7 @@ class HybridM3Pipeline:
             reason_lines=reason_lines,
             system_state="clean",
             identity_state=identity_state,
+            **self._image_receipt(image_read),
         )
         analysis = PickvelAnalysis(
             detected_titles=detected_titles,

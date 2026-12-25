@@ -373,6 +373,31 @@ class SentimentProfile(BaseModel):
     sentiment: Optional[Literal["Positive", "Neutral", "Negative", "Mixed", "Unknown"]] = "Unknown"
 
 
+class CommunityAugmentation(BaseModel):
+    """공개된 글의 내용을 자연어 검색용으로 정리한 결과. 작품·상품 판정에는 쓰지 않는다."""
+
+    schema_version: Literal["pickvel_community_aug_v1"] = "pickvel_community_aug_v1"
+    # UEV가 판정한 담화 역할 6종 중 하나. UEV 기록이 없으면 None이다.
+    discourse_role: Optional[Literal[
+        "primary_story", "primary_work_meta", "side_mention_only",
+        "comparison_or_multi", "community_or_author_meta", "other_medium_or_non_novel",
+    ]] = None
+    topic_summary: str = ""
+    story_elements: List[str] = Field(default_factory=list, max_length=12)
+    characters: List[str] = Field(default_factory=list, max_length=10)
+    scene_or_dialogue_summary: Optional[str] = None
+    captured_excerpt_highlights: List[str] = Field(default_factory=list, max_length=5)
+    reader_reaction_summary: Optional[str] = None
+    spoiler_level: Literal["none", "mild", "major", "unknown"] = "unknown"
+    # 작품명 + 주제 + 소재 + 캐릭터 + 장면/대화 요약 + 캡쳐 발췌
+    search_index_text: str = ""
+    augmentation_source: Literal["llm_stage2", "uev_promoted_only", "fallback"] = "fallback"
+    enrichment_status: Literal["ok", "disabled", "failed_fallback"] = "ok"
+    enrichment_error: Optional[str] = None
+    # 모델이 본 글 유형. 공개 행에 쓸 수 없는 유형이면 identity.discussion_type에는 반영하지 않는다.
+    observed_discussion_type: Optional[str] = None
+
+
 class PickvelAnalysis(BaseModel):
     """
     벡터 DB 적재를 위한 담론 분석 결과.
@@ -396,6 +421,7 @@ class PickvelAnalysis(BaseModel):
     ]] = None
     user_segment: Optional[str] = None
     notes: Optional[str] = None
+    community_augmentation: Optional[CommunityAugmentation] = None
 
 
 class PickvelOutputItemV2(BaseModel):

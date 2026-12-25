@@ -1760,7 +1760,15 @@ def _decision_env_key_is_secret(key: str) -> bool:
 # ─── CLI 인자 파싱 ──────────────────────────────────────
 def _build_arg_parser(*, add_help: bool) -> argparse.ArgumentParser:
     """CLI parser를 만든다. 선언은 ``runtime.expert_cli``에 있고 기존 이름·시그니처를 유지한다."""
-    return build_arg_parser(add_help=add_help)
+    parser = build_arg_parser(add_help=add_help)
+    parser.add_argument(
+        "--hybrid-content-enrichment",
+        choices=("on", "off"),
+        default=None,
+        help="Hybrid M3 Stage 2: 공개된 글의 소재·인물·장면·반응을 검색용으로 추출. "
+             "기본 on(paired 측정은 off), 환경변수 M3_CONTENT_ENRICHMENT",
+    )
+    return parser
 
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -10655,6 +10663,17 @@ def _effective_pipeline_engine(args: argparse.Namespace, environment: Mapping[st
                or "agentic").strip().lower()
 
 
+def _content_enrichment_enabled(args: argparse.Namespace, environment: Mapping[str, str], *, paired: bool = False) -> bool:
+    """CLI > M3_CONTENT_ENRICHMENT > 기본값. paired 측정은 호출 수를 고정해 비교하므로 명시할 때만 켠다."""
+    raw = getattr(args, "hybrid_content_enrichment", None) or environment.get("M3_CONTENT_ENRICHMENT") or ""
+    value = str(raw).strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return not paired
+
+
 def _hybrid_publication_fields(args, environment, measurement, paired_policy):
     """Put the same Hybrid inputs in the authoritative WAL scope and both fresh arms."""
     from llm_batch.measurement.paired_execution_policy import build_hybrid_m3_binding, validate_hybrid_m3_launch
@@ -12020,6 +12039,10 @@ def main() -> None:
     }
     _run_config_payload.update(_hybrid_publication_fields(
         _CLI_ARGS, os.environ, _decision_call_measurement, _paired_policy))
+    content_enrichment_enabled = _content_enrichment_enabled(
+        _CLI_ARGS, os.environ, paired=_paired_policy is not None)
+    if _effective_pipeline_engine(_CLI_ARGS, os.environ) in ("hybrid-m3", "hybrid-m3-fast"):
+        _run_config_payload["content_enrichment_enabled"] = content_enrichment_enabled
     _run_config_payload.update(community_knowledge_decision_fields(_community_knowledge_snapshot))
     _config_hash = hashlib.sha256(
         json.dumps(_run_config_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -13576,7 +13599,8 @@ def main() -> None:
                     _hybrid_enable_adv = (_adv_flag == "on")
                 print(
                     f"[expert_main] Hybrid M3 engine={_pipeline_engine} catalog={_cat_path or 'none'} "
-                    f"meta_cache={_meta_path or 'none'} official_catalog={_official_path or 'none'} adversarial={_hybrid_enable_adv}",
+                    f"meta_cache={_meta_path or 'none'} official_catalog={_official_path or 'none'} adversarial={_hybrid_enable_adv} "
+                    f"vlm={vlm_enabled} ocr={ocr_enabled} content_enrichment={content_enrichment_enabled}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -13610,6 +13634,9 @@ def main() -> None:
                         worker_id=worker_id,
                         parallel_count=_PARALLEL,
                         output_dir=OUT_DIR,
+                        enable_vlm=vlm_enabled,
+                        enable_ocr=ocr_enabled,
+                        enable_content_enrichment=content_enrichment_enabled,
                     )
                     _pipe.orchestrator.run_id = ts
                     print(f"[expert_main] worker W{worker_id} ({worker_engine}) -> MCP shard {_endpoint}", file=sys.stderr, flush=True)

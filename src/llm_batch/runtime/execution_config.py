@@ -14,11 +14,14 @@ PROFILES = ("general", "low-load-validation", "paired-measurement")
 NUMERIC_THREAD_KEYS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 PROFILE_DEFAULTS = {
-    "general": {},
+    "general": {"vlm": True, "ocr": True},
     "low-load-validation": {"vlm": True, "ocr": True, "ledger_mode": "SHADOW",
                             "context_diagnostics": True, "requested_parallel": 1},
     "paired-measurement": {"ledger_mode": "REQUIRED", "context_diagnostics": True},
 }
+# general 프로필의 이미지 전사 기본값은 이 엔진에만 적용한다. agentic은 VLM을 묶음 호출하는 다른 경로라
+# 엔진을 고르지 않은 기존 실행의 호출량이 바뀌지 않게 이전 기본값을 유지한다.
+INLINE_VISION_ENGINES = frozenset({"hybrid-m3", "hybrid-m3-fast"})
 SETTING_CONTRACT = {
     "vlm": ("vlm", "LLM_VLM", False),
     "ocr": ("ocr", "LLM_OCR", True),
@@ -44,6 +47,9 @@ def resolve_execution_settings(args: argparse.Namespace, environment: Mapping[st
     if profile not in PROFILES:
         raise ValueError("알 수 없는 실행 프로필: " + str(profile))
     defaults = PROFILE_DEFAULTS[profile]
+    engine = str(getattr(args, "pipeline_engine", None) or environment.get("PIPELINE_ENGINE") or "agentic")
+    if profile == "general" and engine.strip().lower() not in INLINE_VISION_ENGINES:
+        defaults = {key: value for key, value in defaults.items() if key not in ("vlm", "ocr")}
     settings, updates = {}, {}
     for key, (attribute, env_key, legacy_default) in SETTING_CONTRACT.items():
         cli = getattr(args, attribute, None)
