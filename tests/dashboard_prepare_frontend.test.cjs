@@ -39,6 +39,73 @@ function harness(fetchImpl) {
   return s;
 }
 function prepare(s) {s.handleEvent({type:'batch_prepare',data:{run_id:'new-failed',parallel_count:1,total:1}});}
+
+test('실시간·이력 모달에서 작품 배너, LLM 설명, 증강 분석, OCR이 원문과 기술 진단보다 먼저 나온다', () => {
+  const s = harness();
+  s.document.body = {style:{}};
+  Object.assign(s, {DashboardPresentation:require('../src/llm_batch/monitor/static/presentation.js'),
+    historyFileName:'run', _updateModalNavButtons(){}, TOPICALITY_LABELS:{}, SUBTYPE_LABELS:{},
+    WORK_RESOLUTION_LABELS:{}, ANCHOR_TYPE_LABELS:{}, ANCHOR_STRENGTH_LABELS:{}});
+  vm.runInContext(['showModal','topicalityMeta','pickDisplayWorkTitle','enumLabel','confBadge','dkv',
+    'mergeLiveDetail','hasDetailPayload'].map(actual).join('\n'),s);
+  s.escHtml = value => s.DashboardPresentation.safeLink('', String(value ?? ''));
+  const identity = {reason:'약어 일치', work_resolution:'resolved', candidate_ledger:{count:1},
+    novel_identity:{official_title:'괴담 동아리',heretic_url:'https://example.com/novel'},
+    image_evidence_catalog:[{ocr_text:'캡처 대사'}]};
+  const analysis = {community_augmentation:{topic_summary:'방탈출 속 인물'}};
+  const row = {post_id:8323735, title:'질문', comments:['댓글'], token_usage:{},
+    run_meta:{decision_call_measurement:{mode:'측정 모드 테스트'}}};
+  assert.equal(s.hasDetailPayload({image_evidence_catalog:identity.image_evidence_catalog}), true);
+  for (const mode of ['live','history']) {
+    const modal = s.document.getElementById('modal-body');
+    modal.style = {};
+    modal.scrollTop = 500;
+    s.document.getElementById('detail-modal').style = {};
+    s.showModal(mode === 'live' ? s.mergeLiveDetail(row,{...identity,analysis})
+      : {...row,analysis_result:{identity,analysis}},mode);
+    assert.equal(modal.scrollTop,0);
+    const body = modal.innerHTML;
+    let previous = -1;
+    for (const text of ['괴담 동아리','https://example.com/novel','LLM 판정 이유','약어 일치',
+      'Pickvel 증강 분석','방탈출 속 인물','캡처 대사','판정 사유 원문','행 token_usage 기록',
+      '후보 검토 기록 · JSON','측정 모드 테스트','행 호출·측정 원본 · JSON','원본 게시글과 댓글']) {
+      const position = body.indexOf(text);
+      assert.ok(position > previous, mode + ' ' + text);
+      previous = position;
+    }
+    assert.equal(body.match(/캡처 대사/g).length,1);
+  }
+});
+
+test('Slang DB 상태별 배지와 공통 색상은 두 테마에서 본문 대비를 유지한다', () => {
+  const s = harness();
+  Object.assign(s,{slangDbUpdatedAt:'',slangDbTotalRows:1,slangDbSummary:{},slangDbCurrentPage:0,
+    slangDbPageSize:100,formatDateTimeLabel:String,fmtNum:String,escHtml:String,updateSlangDbPager(){},
+    slangDbRows:[{title:'제목',conflict_terms:['21세기무림'],pending_terms:['검토'],slang_terms:['별칭'],family_alias_terms:['계열']}]});
+  vm.runInContext(actual('renderSlangDbRows'),s);
+  s.renderSlangDbRows();
+  const body = s.document.getElementById('slang-db-body').innerHTML;
+  for (const [name,text] of Object.entries({conflict:'21세기무림',pending:'검토',slang:'별칭',family:'계열'})) {
+    assert.ok(body.includes('term-chip term-' + name + '">' + text));
+  }
+  const css = fs.readFileSync(path.join(__dirname,'../src/llm_batch/monitor/static/dashboard.css'),'utf8');
+  const themes = [...css.matchAll(/:root(?:\[data-theme="dark"\])?\s*\{([^}]+)\}/g)];
+  assert.equal(themes.length,2);
+  function luminance(hex) {
+    const [r,g,b] = hex.match(/../g).map(value => parseInt(value,16)/255)
+      .map(x => x <= .04045 ? x/12.92 : ((x+.055)/1.055)**2.4);
+    return .2126*r + .7152*g + .0722*b;
+  }
+  for (const [,theme] of themes) {
+    const colors = Object.fromEntries([...theme.matchAll(/--([\w-]+):#([\da-f]{6});/gi)].map(([,key,value])=>[key,value]));
+    for (const key of ['danger','warning','info','family','accent','secondary','ink']) {
+      const bg = colors[key + '-soft'] || colors['surface-hover'];
+      const ratio = (luminance(colors[key])+.05)/(luminance(bg)+.05);
+      assert.ok(Math.max(ratio,1/ratio) >= 7, key + ' ' + bg);
+    }
+  }
+});
+
 test('old50 → prepare → failed에서 결과 행·복원 캐시·누계를 지운다',async()=>{
   const s=harness();prepare(s);
   assert.equal(s.liveResultPage.length,0);assert.equal(s.liveTotalResults,0);

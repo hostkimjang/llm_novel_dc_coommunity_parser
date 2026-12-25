@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
+import llm_batch.monitor.run_index as run_index
 import llm_batch.monitor.server as server_module
 from llm_batch.monitor.event_bus import MonitorState
 
@@ -290,6 +292,112 @@ class LargeDashboardRunTest(unittest.IsolatedAsyncioTestCase):
         row = dict(post_id=pid, global_idx=pid, status="completed", publication_commit=commit, result=item)
         row.update(changes)
         return json.dumps(row).encode() + b"\n"
+
+    async def history_client(self):
+        self.enterContext(patch.object(run_index, "RESULT_LIMIT", 128))
+        self.enterContext(patch.multiple(server_module, _run_index=run_index.RunIndex(), monitor=_State()))
+        self.addCleanup(server_module._history_index.cache_clear)
+        transport = httpx.ASGITransport(app=server_module.app)
+        return await self.enterAsyncContext(httpx.AsyncClient(transport=transport, base_url="http://test"))
+
+    async def test_large_history_pages_detail_and_bound_worker_log(self):
+        client = await self.history_client()
+        self.manifest.write_text(json.dumps(dict(self.binding, completed_count=2,
+                                                 checkpoint_jsonl=str(self.checkpoint))), encoding="utf-8")
+        first, second = (json.loads(self.row(i)) for i in (1, 2))
+        for row in (first, second):
+            row["result"]["run_meta"]["publication_scope_id"] = "scope"
+        first["result"]["analysis_result"]["analysis"] = {"notes": "uev_topic=원문"}
+        second["result"]["analysis_result"]["identity"] = {"is_relevant": False}
+        second["result"]["title"] = "한글 검색"
+        self.checkpoint.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n"
+                                           for row in (second, first)), encoding="utf-8")
+        (self.root / f"expert_run_{self.rid}.log").write_bytes(b"Post ID: 1\nmixed\n")
+        (self.root / f"expert_run_{self.rid}_W1.log").write_bytes(b"Post ID: 1\nwrong\n")
+        key = (await client.get("/api/runs")).json()[0]["run_key"]
+        url = f"/api/runs/{key}"
+        with patch.object(server_module, "_load_result_file", side_effect=AssertionError("full read")):
+            page = (await client.get(url + "?summary=1&limit=1")).json()
+            self.assertEqual(page["run_manifest"]["binding_status"], "BOUND")
+            self.assertEqual(page["stats"], dict(relevant=1, identified=1, noise=1))
+            self.assertEqual((page["total"], page["has_more"], page["items"][0]["post_id"]), (2, True, 1))
+            record = server_module._run_index.resolve(key, self.root)
+            index = server_module._history_checkpoint(record)
+            with patch.object(index.parser, "parse", wraps=index.parser.parse) as parse:
+                self.assertEqual((await client.get(url + "/results?limit=1")).json(), page)
+                for query in ("offset=1", "relevance=noise", "q=한글", "order=desc&limit=1"):
+                    data = (await client.get(url + "/results?" + query)).json()
+                    self.assertEqual([it["post_id"] for it in data["items"]], [2])
+                filtered = (await client.get(url + "/results?q=TITLE&relevance=relevant")).json()
+                self.assertEqual((filtered["total"], filtered["items"][0]["post_id"]), (1, 1))
+                self.assertEqual(filtered["stats"], page["stats"])
+                self.assertEqual((await client.get(url + "/posts/999")).status_code, 404)
+                log = (await client.get(url + "/post_log/1")).json()
+                self.assertEqual((log["source"], log["lines"][1], log["partial"]), (self.log.name, "file", False))
+                self.assertEqual((await client.get(url + "/log")).json()["run_id"], self.rid)
+                parse.assert_not_called()
+                detail = (await client.get(url + "/posts/1")).json()
+                self.assertEqual(detail["analysis_result"]["analysis"]["notes"], "uev_topic=원문")
+                parse.assert_called_once()
+                self.assertEqual(json.loads(parse.call_args.args[0]), first)
+            self.log.unlink()
+            self.assertEqual((await client.get(url + "/post_log/1")).status_code, 404)
+            self.checkpoint.write_bytes(self.row(3) + self.row(4))
+            self.assertEqual((await client.get(url + "/posts/1")).status_code, 404)
+            self.assertEqual((await client.get(url + "/posts/4")).status_code, 200)
+
+    async def test_history_rejects_stale_or_mismatched_checkpoint_even_off_page(self):
+        client = await self.history_client()
+        self.checkpoint.write_bytes(self.row(1))
+        url = "/api/runs/" + (await client.get("/api/runs")).json()[0]["run_key"]
+        self.assertEqual((await client.get(url + "/results")).status_code, 200)
+        stamp = self.checkpoint.stat()
+        self.checkpoint.write_bytes(self.row(2))
+        os.utime(self.checkpoint, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+        with patch.object(server_module._run_index, "records", side_effect=AssertionError("full rescan")):
+            self.assertEqual((await client.get(url + "/results")).json()["items"][0]["post_id"], 2)
+        self.checkpoint.write_bytes(self.row(1))
+        for change in (dict(publication_scope_id="different"), dict(run_id="20261224_180524_999999"),
+                       dict(output_file="../results_10000.json"), dict(checkpoint_jsonl="../other.jsonl"),
+                       dict(completed_count=3)):
+            self.manifest.write_text(json.dumps(dict(self.binding, **change)), encoding="utf-8")
+            for route in ("/results", "/posts/1", "/post_log/1", "/log"):
+                self.assertIn((await client.get(url + route)).status_code, (404, 422), (change, route))
+        self.manifest.write_text(json.dumps(self.binding), encoding="utf-8")
+        conflict = json.loads(self.row(2))
+        conflict["result"]["run_meta"]["decision_call_ledger"] = {"row": {"attempt_run_id": "other"}}
+        for invalid in (json.dumps(conflict).encode() + b"\n",
+                        self.row(2, run_id="conflict"), self.row(2, publication_scope_id="conflict"),
+                        self.row(2).replace(b'"scope"', b'"wrong"'), self.row(1), self.row(2)[:-1]):
+            self.checkpoint.write_bytes(self.row(1) + invalid)
+            for route in ("/results?limit=1", "/posts/1", "/post_log/1"):
+                self.assertEqual((await client.get(url + route)).status_code, 422)
+        self.checkpoint.unlink()
+        self.assertEqual((await client.get(url + "/results")).status_code, 422)
+
+    async def test_history_never_uses_checkpoint_for_official_or_small_results(self):
+        client = await self.history_client()
+        self.output.write_bytes(b"[]" + b" " * 126)
+        self.checkpoint.write_bytes(self.row(1))
+        folder = self.root / "run_root"
+        folder.mkdir()
+        output = folder / "results.json"
+        output.write_bytes(b"[" + b" " * 128 + b"{}]")
+        manifest = dict(output_file=str(output), run_id="a"*32, run_spec_sha256="b"*64, plan_pin="c"*64,
+                        wal_sha256="d"*64, results_sha256=hashlib.sha256(output.read_bytes()).hexdigest(),
+                        large_run_complete=True, input_post_count=1, completed_count=1, flushed_count=1,
+                        failed_count=0, pending_count=0)
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (folder / "results_checkpoint.jsonl").write_bytes(self.row(1))
+        runs = (await client.get("/api/runs")).json()
+        self.assertEqual([run["filename"] for run in runs], [self.output.name])
+        url = "/api/runs/" + runs[0]["run_key"]
+        with patch.object(server_module, "_history_index", side_effect=AssertionError("checkpoint")):
+            self.assertEqual((await client.get(url + "/results")).json()["total"], 0)
+            self.assertEqual((await client.get(url + "/posts/1")).status_code, 404)
+            self.assertEqual((await client.get(url)).json(), [])
+            with self.assertRaisesRegex(ValueError, "read limit"):
+                server_module._run_index.load_result(output, self.root)
 
     async def test_large_file_requires_live_manifest_and_never_parses_for_logs(self):
         def fetch():

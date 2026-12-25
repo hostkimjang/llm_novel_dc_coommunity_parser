@@ -18,7 +18,7 @@ from collections import deque
 from functools import lru_cache
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from .event_bus import monitor
 from .run_index import (
     RESULT_LIMIT, RunIndex, _row_bindings, bound_manifest, bound_manifest_rows,
-    direct_path, inside, official_result, row_meta,
+    direct_path, history_checkpoint_path, inside, official_result, row_meta,
 )
 from .recovery_view import bind_recovery_view_row, read_recovery_view
 from .recovery_provider_view import bind_recovery_provider_view_row, read_recovery_provider_view
@@ -523,7 +523,7 @@ class _CheckpointIndex(_AppendIndex):
                     or ("worker_id" in commit and commit["worker_id"] != worker)
                     or ("worker_id" in meta and worker is None)):
                 return None
-            return item, worker
+            return item, worker, row.get("global_idx")
         except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
             return None
 
@@ -531,7 +531,7 @@ class _CheckpointIndex(_AppendIndex):
         parsed = self.parse(raw)
         if not parsed:
             return
-        item, worker = parsed
+        item, worker, _ = parsed
         try:
             summary = _to_history_summary(item)
             summary["worker_id"] = worker
@@ -570,7 +570,7 @@ class _CheckpointIndex(_AppendIndex):
             stream.seek(offset)
             parsed = self.parse(stream.read(size))
             if parsed and parsed[0]["post_id"] == post_id:
-                return parsed
+                return parsed[:2]
 
 
 @lru_cache(maxsize=2)
@@ -958,13 +958,106 @@ def _history_item(item, record, recovery_view=None, provider_view=None, native_v
     return result
 
 
-def _history_detail(filename, offset, limit, summary):
+def _file_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+_CHECKPOINT_ROW_LIMIT = RESULT_LIMIT
+
+
+class _HistoryCheckpoint:
+    """이력은 현재 실행과 달리 손상된 행을 건너뛰거나 이전 색인에 이어 쓰지 않는다."""
+
+    def __init__(self, path, stamp, run_id, scope):
+        self.parser = _CheckpointIndex(path, run_id, scope)
+        self.stamp = stamp
+        self.offsets = {}
+        ordered = {}
+        self.missing = set()
+        with path.open("rb") as stream:
+            if _file_stamp(os.fstat(stream.fileno())) != stamp:
+                raise ValueError("checkpoint changed")
+            start = 0
+            while start < stamp[-1]:
+                raw = stream.readline(_CHECKPOINT_ROW_LIMIT + 1)
+                if len(raw) > _CHECKPOINT_ROW_LIMIT or not raw.endswith(b"\n"):
+                    raise ValueError("invalid checkpoint row size or terminator")
+                parsed = self.parser.parse(raw)
+                if not parsed:
+                    raise ValueError("invalid history checkpoint row")
+                item, worker, position = parsed
+                pid = item["post_id"]
+                if ("result" in item or type(position) is not int
+                        or position in ordered or pid in self.offsets):
+                    raise ValueError("ambiguous checkpoint row")
+                if not _row_bindings(item["run_meta"], "publication_scope_id"):
+                    self.missing.add("PUBLICATION_SCOPE_NOT_RECORDED")
+                try:
+                    ordered[position] = _to_history_summary(item)
+                except (TypeError, AttributeError) as exc:
+                    raise ValueError("invalid checkpoint summary") from exc
+                end = start + len(raw)
+                self.offsets[pid] = start, end, worker
+                start = end
+            if not ordered or _file_stamp(os.fstat(stream.fileno())) != stamp:
+                raise ValueError("empty or changed checkpoint")
+        self.items = [ordered[i] for i in sorted(ordered)]
+        self.stats = _history_stats(self.items)
+
+    def post(self, post_id):
+        entry = self.offsets.get(post_id)
+        if entry is None:
+            return None
+        start, end, worker = entry
+        with self.parser.path.open("rb") as stream:
+            if _file_stamp(os.fstat(stream.fileno())) != self.stamp:
+                raise ValueError("checkpoint changed")
+            stream.seek(start)
+            parsed = self.parser.parse(stream.read(end - start))
+            if (not parsed or parsed[0]["post_id"] != post_id or parsed[1] != worker
+                    or _file_stamp(os.fstat(stream.fileno())) != self.stamp):
+                raise ValueError("checkpoint offset mismatch")
+            return parsed[0]
+
+
+_history_index_lock = threading.Lock()
+
+
+@lru_cache(maxsize=2)
+def _history_index(path, stamp, run_id, scope):
+    return _HistoryCheckpoint(path, stamp, run_id, scope)
+
+
+def _history_checkpoint(record):
+    path = history_checkpoint_path(record, _OUT_DIR)
+    if path is None:
+        return None
+    # 동시 목록·상세 요청도 같은 파일을 한 번만 색인한다. 현재 실행의 잠금과 분리한다.
+    with _history_index_lock:
+        index = _history_index(path, _file_stamp(path.stat()), record.payload["run_id"],
+                               record.payload["publication_scope_id"])
+    count = record.payload.get("completed_count")
+    if ((count is not None and (type(count) is not int or count != len(index.items)))
+            or history_checkpoint_path(record, _OUT_DIR) != path or _file_stamp(path.stat()) != index.stamp):
+        raise ValueError("checkpoint count or binding changed")
+    return index
+
+
+def _history_stats(items):
+    relevant = sum(bool(item["is_relevant"]) for item in items)
+    identified = sum(bool(item["official_title"]) for item in items)
+    return {"relevant": relevant, "identified": identified, "noise": len(items) - relevant}
+
+
+def _history_detail(filename, offset, limit, summary, q="", relevance="all", order="asc"):
     record, error = _history_record(filename)
     if error is not None:
         return error
     try:
-        data = (_load_result_file(record.path, record=record) if official_result(record.path)
-                else _load_result_file(record.path))
+        index = _history_checkpoint(record) if summary else None
+        if index is None:
+            data = (_load_result_file(record.path, record=record) if official_result(record.path)
+                    else _load_result_file(record.path))
         if not summary:
             if official_result(record.path):
                 return JSONResponse([_history_item(item, record) for item in data])
@@ -972,15 +1065,33 @@ def _history_detail(filename, offset, limit, summary):
             provider = read_recovery_provider_view(record.path, _OUT_DIR)
             native = read_recovery_native_view(record.path, _OUT_DIR)
             return JSONResponse([_history_item(item, record, recovery, provider, native) for item in data])
-        data = [_unwrap_result_item(item) for item in data]
-        binding = bound_manifest_rows(record.path, _OUT_DIR, data, manifest_path=record.manifest)
-        relevant = sum(1 for item in data if ((item.get("analysis_result") or {}).get("identity") or {}).get("is_relevant"))
-        identified = sum(1 for item in data if ((((item.get("analysis_result") or {}).get("identity") or {}).get("novel_identity") or {}).get("official_title")))
+        if index is None:
+            data = [_unwrap_result_item(item) for item in data]
+            binding = bound_manifest_rows(record.path, _OUT_DIR, data, manifest_path=record.manifest)
+            items = [_to_history_summary(item) for item in data]
+            stats = _history_stats(items)
+        else:
+            items, stats = index.items, index.stats
+            binding = bound_manifest(record.path, _OUT_DIR, payload=record.payload)
+            if binding["binding_status"] != "BOUND":
+                raise ValueError("checkpoint binding changed")
+            if index.missing:
+                binding.update(binding_status="PARTIAL", reason_codes=sorted(index.missing))
+        needle = q.strip().lower()
+        if relevance != "all":
+            items = [it for it in items if bool(it["is_relevant"]) == (relevance == "relevant")]
+        if needle:
+            items = [it for it in items if any(needle in str(it[k] or "").lower()
+                                               for k in ("post_id", "title", "official_title"))]
+        if order == "desc":
+            stop = max(0, len(items) - offset)
+            page = items[max(0, stop - limit):stop][::-1]
+        else:
+            page = items[offset:offset + limit]
         return JSONResponse({
-            "items": [_to_history_summary(item) for item in data[offset:offset + limit]],
-            "total": len(data), "offset": offset, "limit": limit,
-            "has_more": offset + limit < len(data),
-            "stats": {"relevant": relevant, "identified": identified, "noise": len(data) - relevant},
+            "items": page, "total": len(items), "offset": offset, "limit": limit,
+            "has_more": offset + limit < len(items),
+            "stats": stats,
             "run": _run_public(record),
             "run_manifest": binding,
             **({} if official_result(record.path) else {
@@ -998,9 +1109,31 @@ async def api_run_detail(
     offset: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=1000),
     summary: bool = Query(False),
+    q: Annotated[str, Query(max_length=200)] = "",
+    relevance: Annotated[str, Query(pattern="^(all|relevant|noise)$")] = "all",
+    order: Annotated[str, Query(pattern="^(asc|desc)$")] = "asc",
 ):
     """불투명 실행 키와 기존 최상위 filename을 모두 지원한다."""
-    return await asyncio.to_thread(_history_detail, filename, offset, limit, summary)
+    return await asyncio.to_thread(_history_detail, filename, offset, limit, summary, q, relevance, order)
+
+
+@app.get("/api/runs/{filename}/results")
+def api_run_results(
+    filename: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=1000),
+    q: str = Query("", max_length=200),
+    relevance: str = Query("all", pattern="^(all|relevant|noise)$"),
+    order: str = Query("asc", pattern="^(asc|desc)$"),
+):
+    return _history_detail(filename, offset, limit, True, q, relevance, order)
+
+
+def _history_post(record, post_id):
+    index = _history_checkpoint(record)
+    if index is not None:
+        return index.post(post_id)
+    return _find_post_in_result_file(record.path, post_id, record)
 
 
 @app.get("/api/runs/{filename}/posts/{post_id}")
@@ -1010,7 +1143,7 @@ async def api_run_post_detail(filename: str, post_id: int):
     if error is not None:
         return error
     try:
-        item = await asyncio.to_thread(_find_post_in_result_file, record.path, post_id, record)
+        item = await asyncio.to_thread(_history_post, record, post_id)
     except (OSError, ValueError, RecursionError):
         return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
     if item is None:
@@ -1024,10 +1157,15 @@ def api_run_log(filename: str, tail: int = Query(300, ge=1, le=5000)):
     record, error = _history_record(filename)
     if error is not None:
         return error
-    run_id = _run_id_from_current_output(record.path)
+    try:
+        index = _history_checkpoint(record)
+        run_id = index.parser.run_id if index else _run_id_from_current_output(record.path)
+    except (OSError, ValueError, RecursionError):
+        run_id = None
     if not run_id:
         return JSONResponse({"lines": [], "source": None, "run_id": None}, status_code=404)
-    path = inside(_LOG_DIR / f"expert_run_{run_id}.log", _LOG_DIR)
+    resolve_log = direct_path if index else inside
+    path = resolve_log(_LOG_DIR / f"expert_run_{run_id}.log", _LOG_DIR)
     if path is None or not path.is_file():
         return JSONResponse({"lines": [], "source": None, "run_id": run_id}, status_code=404)
     try:
@@ -1171,6 +1309,35 @@ def _log_complete(lines, post_id):
         if result_seen and line.lstrip().startswith("reason:"):
             return True
     return False
+
+
+@app.get("/api/runs/{filename}/post_log/{post_id}")
+def api_run_post_log(filename: str, post_id: int):
+    """선택한 실행의 해당 게시글에 기록된 워커 로그만 노출한다."""
+    record, error = _history_record(filename)
+    if error is not None:
+        return error
+    try:
+        if not official_result(record.path):
+            index = _history_checkpoint(record)
+            if index is not None:
+                run_id = index.parser.run_id
+                entry = index.offsets.get(post_id)
+                worker = entry[2] if entry else None
+            else:
+                run_id = _run_id_from_current_output(record.path)
+                item = _find_post_in_result_file(record.path, post_id, record) if run_id else None
+                meta = (item or {}).get("run_meta")
+                worker = _worker_number(meta.get("worker_id")) if isinstance(meta, dict) else None
+            if run_id and worker is not None:
+                path = _LOG_DIR / f"expert_run_{run_id}_W{worker}.log"
+                lines = _extract_post_log_from_file(path, post_id)
+                if lines:
+                    return JSONResponse({"post_id": post_id, "source": path.name, "lines": lines,
+                                         "run_id": run_id, "partial": not _log_complete(lines, post_id)})
+    except (OSError, ValueError, RecursionError):
+        return JSONResponse({"error": "result unavailable or invalid"}, status_code=422)
+    return JSONResponse({"post_id": post_id, "source": None, "lines": []}, status_code=404)
 
 
 def _post_log_files(status, post_id, active, summary):

@@ -87,11 +87,31 @@
       : esc(label || value);
   }
 
-  function renderIdentity(identity) {
+  function renderEvidence(identity, image) {
+    const items = image ? identity.image_evidence_catalog : identity.search_evidence_catalog;
+    if (!Array.isArray(items) || !items.length) return '';
+    const title = image ? '이미지·OCR 근거' : '검색 근거';
     const publish = identity.publish_ledger;
     const candidateUrl = publish?.candidate_preservation?.official_url;
     const publicUrl = publish?.public_publish?.official_url;
     const heldCandidateUrl = candidateUrl && candidateUrl !== publicUrl ? candidateUrl : null;
+    return `<details class="evidence-list detail-section" open><summary>${title} · ${items.length}건</summary>${items.map((entry, index) => {
+      const item = object(entry);
+      const url = item.url || item.source_url;
+      const label = item.title || item.explicit_work_title || '출처 보기';
+      const source = image && !url && !item.title && !item.explicit_work_title
+        ? (item.eid ? '' : '이미지 ' + (index + 1)) : safeLink(url, label);
+      const candidateNote = url && url === heldCandidateUrl
+        ? '<p class="section-note">검토 출처 · 공식 작품 URL 미확정</p>' : '';
+      const description = image
+        ? detailRows([['이미지 유형', item.image_kind], ['표기된 제목', item.visible_title_verbatim],
+            ['캡처 본문·대사', item.ocr_text], ['화면 요약', item.visual_summary], ['발췌', item.snippet]])
+        : '<p>' + esc(item.snippet || item.ocr_text || item.visual_summary || '저장된 설명이 없습니다.') + '</p>';
+      return `<article class="evidence-card"><h4>${esc(item.eid || '')} ${source}</h4>${candidateNote}${description}${item.query ? `<p class="section-note">검색어: ${esc(item.query)}</p>` : ''}</article>`;
+    }).join('')}</details>`;
+  }
+
+  function renderIdentity(identity, { includeImages = true } = {}) {
     const groups = [
       ['판정 범위와 확정 상태', ['is_novel_related', 'is_resolved_work_discussion', 'title_resolution_state', 'title_resolution_allowed', 'identity_state', 'primary_subject_type', 'primary_subject_text', 'is_relevant']],
       ['후보 검토 상태', ['candidate_ledger_status', 'candidate_generation_miss', 'promotion_blocked', 'hold_unresolved', 'hold_without_candidates', 'safe_resolved', 'system_state']],
@@ -105,18 +125,8 @@
     if (health && typeof health === 'object') {
       html += `<section class="detail-section"><h3 class="detail-section-title">검색 상태</h3><div class="detail-grid">${Object.entries(health).map(([key, value]) => `<div class="detail-kv"><div class="label" title="${esc(key)}">${esc(FIELDS[key] || key)}</div><div class="value">${esc(value)}</div></div>`).join('')}</div></section>`;
     }
-    for (const [key, title] of [['search_evidence_catalog', '검색 근거'], ['image_evidence_catalog', '이미지·OCR 근거']]) {
-      const items = identity[key];
-      if (!Array.isArray(items) || !items.length) continue;
-      html += `<details class="evidence-list detail-section" open><summary>${title} · ${items.length}건</summary>${items.map(item => {
-        const url = item.url || item.source_url;
-        const label = item.title || item.explicit_work_title || '출처 보기';
-        const source = safeLink(url, label);
-        const candidateNote = url && url === heldCandidateUrl
-          ? '<p class="section-note">검토 출처 · 공식 작품 URL 미확정</p>' : '';
-        return `<article class="evidence-card"><h4>${esc(item.eid || '')} ${source}</h4>${candidateNote}<p>${esc(item.snippet || item.ocr_text || item.visual_summary || '저장된 설명이 없습니다.')}</p>${item.query ? `<p class="section-note">검색어: ${esc(item.query)}</p>` : ''}</article>`;
-      }).join('')}</details>`;
-    }
+    html += renderEvidence(identity, false);
+    if (includeImages) html += renderEvidence(identity, true);
     const diagnostics = [
       ['후보 검토 기록', ['candidate_ledger', 'candidate_preservation_sources', 'candidate_audit_lint']],
       ['제목 확정 검토', ['promotion_decision', 'promotion_gate_state', 'promotion_gate_evidence']],
@@ -139,16 +149,117 @@
   const rawRecord = (title, value) => '<details class="raw-record" open><summary>' + esc(title)
     + '</summary><pre>' + esc(JSON.stringify(value, null, 2)) + '</pre></details>';
 
+  const discourseLabels = {
+    primary_story: '작품 내용·장면 논의', primary_work_meta: '연재·휴재·플랫폼 메타',
+    side_mention_only: '곁가지 언급', comparison_or_multi: '여러 작품·비교 논의',
+    community_or_author_meta: '커뮤니티·작가 이야기', other_medium_or_non_novel: '다른 매체·소설 외 화제',
+  };
+  const tierLabels = { tier1_auto: '자동 판정', tier2_review: '검토 대상', not_applicable: '해당 없음' };
+  const spoilerLabels = { none: '없음', minor: '경미', mild: '경미', major: '중대', unknown: '미확인' };
+  const discussionLabels = {
+    review: '감상·평가', spoiler: '내용·전개 토론', anticipation: '기대·연재 대기', meme: '작품 관련 밈',
+    character_talk: '인물 이야기', general: '일반 토론', author_talk: '작가 이야기', recommendation: '추천',
+    meta: '작품 외 정보', trope_discussion: '소재·클리셰 토론', community_banter: '커뮤니티 잡담',
+    genre_opinion: '장르 의견', image_post: '이미지 게시글', off_topic: '주제 외', noise: '무관',
+    undecodable_reference: '해석되지 않은 언급',
+  };
+  const recorded = value => value != null && (typeof value === 'string' ? !!value.trim()
+    : typeof value === 'object' ? Object.values(value).some(recorded) : true);
+  const firstRecorded = (...values) => values.find(recorded);
+  const translated = (labels, value) => typeof value === 'string' && Object.hasOwn(labels, value)
+    ? labels[value] : value;
+
+  function detailRows(fields) {
+    const rows = fields.filter(([, value]) => recorded(value)).map(([label, value, chips]) => {
+      const parts = Array.isArray(value) ? value.filter(recorded) : [value];
+      const body = parts.map(part => {
+        const text = esc(displayValue(part));
+        return chips ? '<span class="tag-chip">' + text + '</span>' : text;
+      }).join(chips ? '' : '\n');
+      return '<div class="reason-field"><dt>' + esc(label) + '</dt><dd>' + body + '</dd></div>';
+    });
+    return rows.length ? '<dl class="reason-fields">' + rows.join('') + '</dl>' : '';
+  }
+
+  // 구형 hybrid-m3의 메모와 reason_lines에서 독립된 UEV 항목만 읽는다.
+  function readUev(notes, lines) {
+    const uev = {};
+    for (const line of [notes, ...lines]) {
+      for (const token of line.split(/[;\r\n]/)) {
+        const match = token.trim().match(/^uev_(discourse|topic|compare)\s*=\s*(.+)$/);
+        if (match && !uev[match[1]]) uev[match[1]] = match[2];
+      }
+    }
+    return uev;
+  }
+
+  function detailChips(fields) {
+    return fields.filter(([, value]) => recorded(value)).map(([label, value]) =>
+      '<span class="tag-chip">' + esc(label) + ' · ' + esc(displayValue(value)) + '</span>').join('');
+  }
+
+  function renderAugmentation(identity, analysis, uev) {
+    const aug = object(analysis.community_augmentation);
+    const field = key => firstRecorded(aug[key], analysis[key]);
+    const role = firstRecorded(field('discourse_role'), uev.discourse);
+    const topic = firstRecorded(field('topic_summary'), uev.topic);
+    const discussion = firstRecorded(aug.observed_discussion_type, field('discussion_type'));
+    const sentiment = field('sentiment_profile');
+    const sentimentLabels = { sentiment: '감성', pacing: '전개 속도', drift_risk: '이탈 위험' };
+    const profile = Object.entries(object(sentiment)).map(([key, value]) =>
+      [translated(sentimentLabels, key), value]);
+    const rows = detailRows([
+      ['핵심 주제', topic], ['소재·키워드', field('story_elements'), true],
+      ['언급 인물', field('characters'), true], ['장면·대사 요약', field('scene_or_dialogue_summary')],
+      ['캡처 본문 핵심 발췌', field('captured_excerpt_highlights')],
+      ['독자 반응', field('reader_reaction_summary')], ['세부 태그', field('micro_tags'), true],
+      ...(profile.length ? profile : [['감성', sentiment]]),
+    ]);
+    const badges = detailChips([
+      ['담화 역할', translated(discourseLabels, role)],
+      ['토론 유형', translated(discussionLabels, firstRecorded(discussion, identity.discussion_type))],
+      ['스포일러', translated(spoilerLabels, field('spoiler_level'))],
+    ]);
+    // identity.discussion_type은 일반 판정에도 저장되므로 단독으로 증강 여부를 판단하지 않는다.
+    const hasAnalysis = rows || recorded(role) || recorded(discussion)
+      || (recorded(field('spoiler_level')) && field('spoiler_level') !== 'unknown');
+    const fallback = aug.enrichment_status === 'failed_fallback'
+      ? '<p class="detail-block detail-warning">증강 분석 실패 · 저장된 대체 정보만 표시합니다.</p>' : '';
+    return '<section class="detail-section analysis-card"><h3>Pickvel 증강 분석 · 캡처 OCR</h3>'
+      + fallback
+      + (hasAnalysis ? badges + rows : '<p class="section-note">증강 내용 분석 미기록</p>')
+      + '</section>' + renderEvidence(identity, true);
+  }
+
   function renderExplanation(identity = {}, analysis = {}, fallbackNotes) {
+    const lines = Array.isArray(identity.reason_lines)
+      ? identity.reason_lines.filter(line => typeof line === 'string') : [];
     const reason = typeof identity.reason === 'string' && identity.reason.trim()
-      ? identity.reason : Array.isArray(identity.reason_lines)
-        ? identity.reason_lines.filter(line => typeof line === 'string').join('\n') : '';
-    const notes = analysis.notes ?? fallbackNotes;
+      ? identity.reason : lines.join('\n');
+    const notes = firstRecorded(analysis.notes, fallbackNotes);
     const notesText = typeof notes === 'string' ? notes.trim() : '';
+    const uev = readUev(notesText, lines);
+    const work = identity.work_attribution, product = identity.product_tier;
+    const tier = value => translated(tierLabels, typeof value === 'object' ? value?.tier : value);
+    const eligible = product?.first_episode_badge_eligible ?? identity.first_episode_badge_eligible;
+    const evidence = detailRows([
+      ['원문 인용', identity.evidence?.source_text],
+      ['담화 역할', translated(discourseLabels, uev.discourse)],
+      ['주제 요약', uev.topic], ['원문과 공식 정보 대조', uev.compare],
+    ]);
+    const tiers = detailChips([
+      ['작품 귀속', tier(work)], ['상품 등급', tier(product)],
+      ['첫 화 배지', eligible === true ? '대상' : eligible === false ? '비대상' : eligible],
+    ]);
     const notesBody = notesText
-      ? '<div class="detail-block" style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(notesText) + '</div>'
+      ? '<div class="detail-block">' + esc(notesText) + '</div>'
       : '<p class="presentation-empty">저장된 분석 메모가 없습니다.</p>';
-    return section('판정 사유', renderReason(reason)) + section('분석 메모', notesBody);
+    return '<section class="detail-section analysis-card"><h3>LLM 판정 이유 · 근거 설명</h3>'
+      + renderReason(reason, { raw: false }) + evidence + tiers + '</section>'
+      + renderAugmentation(identity, analysis, uev)
+      + (reason.trim() ? '<details class="raw-record" open><summary>판정 사유 원문</summary><pre>'
+        + esc(reason) + '</pre></details>' : '')
+      + section('분석 메모', notesBody);
   }
 
   function nsfwLabel(value, assessmentStatus) {

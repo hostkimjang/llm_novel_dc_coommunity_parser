@@ -848,6 +848,64 @@ test('사유와 메모를 동시에 보존하고 구형 notes-only·긴 메모�
   assert.doesNotMatch(long, /<details(?![^>]*\bopen\b)|펼치기/);
 });
 
+test('증강 분석·이미지별 제목, OCR, 화면 요약과 중첩 값은 HTML로 해석되지 않는다', () => {
+  const identity = {
+    reason_lines: ['[판정 요약]', '별칭 일치'], evidence: {source_text: '원문 <img>'},
+    work_attribution: {tier: 'tier1_auto'}, product_tier: {tier: 'tier2_review', first_episode_badge_eligible: false},
+    image_evidence_catalog: [
+      {eid: 'IMG1', image_kind: '본문 <svg>', visible_title_verbatim: '제목 & 1',
+        ocr_text: '대사 <script>', visual_summary: '장면 </article>'},
+      {eid: 'IMG2', ocr_text: '다음 이미지', url: 'javascript:alert(1)'},
+    ],
+  };
+  const analysis = {community_augmentation: {
+    discourse_role: 'primary_story', discussion_type: '감상', spoiler_level: 'major',
+    topic_summary: '탈출 & 반전', story_elements: ['드래곤', '방탈출'], characters: ['이준', '<img onerror=bad>'],
+    scene_or_dialogue_summary: '열쇠를 찾는 대화', captured_excerpt_highlights: ['첫 발췌', {quote: '<iframe>'}],
+    reader_reaction_summary: '결말에 놀람', micro_tags: ['놀라움'], sentiment_profile: {sentiment: '긍정', pacing: '빠름', drift_risk: 0},
+  }};
+  const result = ui.renderExplanation(identity, analysis);
+  for (const text of ['별칭 일치', '원문 &lt;img&gt;', '작품 귀속 · 자동 판정', '상품 등급 · 검토 대상', '첫 화 배지 · 비대상',
+    '작품 내용·장면 논의', '토론 유형 · 감상', '스포일러 · 중대', '탈출 &amp; 반전', '>드래곤<', '>방탈출<', '>이준<',
+    '&lt;img onerror=bad&gt;', '열쇠를 찾는 대화', '첫 발췌', '&lt;iframe&gt;', '결말에 놀람', '>놀라움<',
+    '긍정', '빠름', '이탈 위험</dt><dd>0', '이미지·OCR 근거 · 2건', '본문 &lt;svg&gt;', '제목 &amp; 1',
+    '대사 &lt;script&gt;', '장면 &lt;/article&gt;', '다음 이미지']) assert.ok(result.includes(text), text);
+  assert.doesNotMatch(result, /<img|<svg|<iframe|<script|javascript:|\[object Object\]/);
+});
+
+test('증강 전용 관측 유형과 분석 공통 필드를 구분하고 실패 시 대체 결과임을 밝힌다', () => {
+  const result = ui.renderExplanation({discussion_type:'general'}, {
+    community_augmentation:{observed_discussion_type:'trope_discussion',spoiler_level:'mild'},
+    sentiment_profile:{sentiment:'Mixed'}, micro_tags:['풍자'],
+  });
+  assert.match(result,/토론 유형 · 소재·클리셰 토론/);
+  assert.match(result,/스포일러 · 경미/);
+  assert.match(result,/풍자/);
+  assert.match(result,/Mixed/);
+  assert.doesNotMatch(result,/일반 토론|증강 분석 실패/);
+  const fallback = ui.renderExplanation({}, {community_augmentation:{enrichment_status:'failed_fallback',spoiler_level:'unknown'}});
+  assert.match(fallback,/증강 분석 실패/);
+  assert.match(fallback,/증강 내용 분석 미기록/);
+});
+
+test('기존 1만 건·Wave 50의 UEV 메모에서 기록된 값만 두 카드에 표시한다', () => {
+  const notes = 'hybrid_m3 elapsed=3s; uev_discourse=primary_story; uev_topic=방탈출 속 이준; uev_compare=글:방탈출 | 공식:괴담 동아리; uev_confirmed';
+  for (const result of [ui.renderExplanation({}, {notes}), ui.renderExplanation({}, {}, notes)]) {
+    const [reason, aug] = result.split('Pickvel 증강 분석');
+    assert.match(reason, /원문과 공식 정보 대조.*글:방탈출 \| 공식:괴담 동아리/);
+    for (const card of [reason, aug.split('분석 메모')[0]]) {
+      assert.match(card, /작품 내용·장면 논의/);
+      assert.match(card, /방탈출 속 이준/);
+      assert.doesNotMatch(card, /uev_confirmed|elapsed=|소재·키워드|언급 인물|스포일러|첫 화 배지/);
+    }
+  }
+  assert.match(ui.renderExplanation({reason_lines:['uev_discourse=primary_work_meta']}), /연재·휴재·플랫폼 메타/);
+  assert.match(ui.renderExplanation({discussion_type:'general'}, {micro_tags:[], sentiment_profile:{}}), /증강 내용 분석 미기록/);
+  for (const analysis of [{micro_tags:['소재']}, {sentiment_profile:{sentiment:'중립'}}]) {
+    assert.doesNotMatch(ui.renderExplanation({}, analysis), /증강 내용 분석 미기록/);
+  }
+});
+
 test('NSFW false와 결측·문자열 false를 혼동하지 않는다', () => {
   assert.equal(ui.nsfwLabel(true), 'true · NSFW 해당');
   assert.equal(ui.nsfwLabel(false), 'false · NSFW 해당 없음');

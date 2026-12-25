@@ -6,9 +6,9 @@
 <title>Expert — Pipeline Monitor</title>
 <meta name="color-scheme" content="light dark">
 <script src="/static/theme.js?v=20260922-reason-log-v1"></script>
-  <script src="/static/presentation.js?v=20261224-log-viewer-v1"></script>
+  <script src="/static/presentation.js?v=20261225-aug-detail-v1"></script>
 <link rel="stylesheet" href="/static/utilities.css?v=20260922-reason-log-v1">
-<link rel="stylesheet" href="/static/dashboard.css?v=20261224-log-viewer-v1">
+<link rel="stylesheet" href="/static/dashboard.css?v=20261225-aug-detail-v1">
 </head>
 <body>
 <a href="#main-content" class="skip-link">본문으로 건너뛰기</a>
@@ -62,8 +62,8 @@
 	        <div class="min-w-0">
 	          <div id="llm-suspend-title" class="text-sm font-semibold text-amber-200">LLM 서버 확인 대기 중</div>
 	          <div id="llm-suspend-message" class="text-xs text-amber-100 mt-1">HTTP 스트리밍 오류가 발생했습니다. LLM 서버 상태를 확인해 주세요.</div>
-	          <div id="llm-suspend-error" class="text-xs text-amber-300/90 mt-2 break-all"></div>
-	          <div class="flex flex-wrap gap-3 mt-2 text-[11px] text-amber-200/80">
+	          <div id="llm-suspend-error" class="text-xs text-amber-300 mt-2 break-all"></div>
+	          <div class="flex flex-wrap gap-3 mt-2 text-[11px] text-amber-200">
 	            <span id="llm-suspend-count"></span>
 	            <span id="llm-suspend-started"></span>
 	          </div>
@@ -71,9 +71,9 @@
 	            <button
 	              id="llm-suspend-resume-btn"
 	              onclick="resumeLlmSuspend('web_dashboard')"
-	              class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-400 text-slate-900 hover:bg-amber-300 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+	              class="px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
 	            >확인 후 재개 (Y)</button>
-	            <div id="llm-suspend-action-status" class="text-[11px] text-amber-200/80">
+	            <div id="llm-suspend-action-status" class="text-[11px] text-amber-200">
 	              대시보드에서 버튼을 누르거나 y 키를 눌러 재개할 수 있습니다.
 	            </div>
 	          </div>
@@ -253,7 +253,7 @@
       <div class="glass rounded-xl p-4 mb-4">
         <div class="flex items-center justify-between mb-3 gap-3">
           <h3 class="text-sm font-semibold text-slate-300"><span id="history-detail-title">-</span></h3>
-          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-white shrink-0">닫기</button>
+          <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-slate-100 shrink-0">닫기</button>
         </div>
         <p id="history-run-summary" class="text-xs text-slate-400 mb-3"></p>
         <details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
@@ -781,7 +781,7 @@ function enumLabel(value, labels) {
 
 function topicalityMeta(topicality, isRelevant) {
   if (!topicality && typeof isRelevant !== 'boolean') {
-    return { label: '미확인', cls: 'bg-slate-700 text-slate-300' };
+    return { label: '미확인', cls: 'badge-noise' };
   }
   if (topicality === 'core_relevant') {
     return { label: TOPICALITY_LABELS[topicality], cls: 'badge-core' };
@@ -883,7 +883,7 @@ function hasDetailPayload(data) {
   if (textKeys.some(key => String(data[key] || '').trim())) return true;
 
   const arrayKeys = [
-    'content', 'comments', 'reason_lines', 'context_sources', 'consistency_flags',
+    'content', 'comments', 'reason_lines', 'image_evidence_catalog', 'context_sources', 'consistency_flags',
     'title_candidates', 'mentioned_works', 'recommendation_candidates', 'entity_mentions',
   ];
   if (arrayKeys.some(key => Array.isArray(data[key]) && data[key].length > 0)) return true;
@@ -1291,10 +1291,10 @@ function buildLiveResultRowHtml(data, rowNum, withFade = false) {
         <div class="subtle-meta" title="${escHtml(structureText)}">${escHtml(structureText)}</div>
       </td>
       <td class="py-2 px-2 max-w-[320px]">
-        <div class="truncate" title="${escHtml(workTitle)}">${escHtml(workTitle)}</div>
+        <div class="work-title truncate" title="${escHtml(workTitle)}">${escHtml(workTitle)}</div>
         <div class="subtle-meta" title="${escHtml(workText)}">${escHtml(workText)}</div>
       </td>
-      <td class="py-2 px-2"><span class="px-1.5 py-0.5 rounded text-xs ${confClass}">${conf}</span></td>
+      <td class="py-2 px-2"><span class="px-1.5 py-0.5 rounded text-xs ${confClass}">${escHtml(conf)}</span></td>
       <td class="py-2 px-2 text-right text-slate-400">${data.elapsed ? data.elapsed.toFixed(1) + 's' : '-'}</td>
     </tr>
   `;
@@ -1542,18 +1542,12 @@ function renderSlangDbRows() {
   const renderTerms = (terms, tone) => {
     const items = Array.isArray(terms) ? terms.filter(Boolean) : [];
     if (!items.length) return '<span class="text-slate-500">-</span>';
-    const toneClass = {
-      sky: 'bg-sky-900/40 text-sky-300 ring-sky-700/60',
-      amber: 'bg-amber-900/40 text-amber-300 ring-amber-700/60',
-      rose: 'bg-rose-900/30 text-rose-300 ring-rose-700/60',
-      violet: 'bg-violet-900/30 text-violet-300 ring-violet-700/60',
-    }[tone] || 'bg-slate-800 text-slate-300 ring-slate-700/60';
-    return `<div class="flex flex-wrap gap-1">${items.map(term => `<span class="px-2 py-0.5 rounded-full ring-1 ${toneClass}">${escHtml(term)}</span>`).join('')}</div>`;
+    return `<div class="flex flex-wrap gap-1">${items.map(term => `<span class="term-chip term-${tone}">${escHtml(term)}</span>`).join('')}</div>`;
   };
   const renderPendingKinds = (counts) => {
     const entries = counts && typeof counts === 'object' ? Object.entries(counts) : [];
     if (!entries.length) return '';
-    return `<div class="mt-1 flex flex-wrap gap-1">${entries.map(([kind, count]) => `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">${escHtml(kind)} ${fmtNum(count)}</span>`).join('')}</div>`;
+    return `<div class="mt-1 flex flex-wrap gap-1">${entries.map(([kind, count]) => `<span class="tag-chip">${escHtml(kind)} ${escHtml(fmtNum(count))}</span>`).join('')}</div>`;
   };
   const renderExamples = (row) => {
     const examples = Array.isArray(row.example_preview) ? row.example_preview : [];
@@ -1575,20 +1569,20 @@ function renderSlangDbRows() {
       <tr class="border-t border-slate-700/50">
         <td class="py-2 px-2 text-slate-400">${rowNum}</td>
         <td class="py-2 px-2">
-          <div class="text-slate-100 break-words">${escHtml(row.title || '-')}</div>
+          <div class="work-title break-words">${escHtml(row.title || '-')}</div>
         </td>
         <td class="py-2 px-2">
-          ${renderTerms(slangTerms, 'sky')}
+          ${renderTerms(slangTerms, 'slang')}
         </td>
         <td class="py-2 px-2">
-          ${renderTerms(pendingTerms, 'amber')}
+          ${renderTerms(pendingTerms, 'pending')}
           ${renderPendingKinds(row.pending_kind_counts)}
         </td>
         <td class="py-2 px-2">
-          ${renderTerms(conflictTerms, 'rose')}
+          ${renderTerms(conflictTerms, 'conflict')}
         </td>
         <td class="py-2 px-2">
-          ${renderTerms(familyTerms, 'violet')}
+          ${renderTerms(familyTerms, 'family')}
         </td>
         <td class="py-2 px-2">
           ${renderExamples(row)}
@@ -2713,7 +2707,7 @@ function showModal(d, mode) {
 
   if (detailWarning) {
     html += `<div class="detail-section">`;
-    html += `<div class="detail-block text-amber-200" style="border:1px solid rgba(245,158,11,.25); background:rgba(120,53,15,.18)">${escHtml(detailWarning)}</div>`;
+    html += `<div class="detail-block detail-warning">${escHtml(detailWarning)}</div>`;
     html += `</div>`;
   }
   
@@ -2723,7 +2717,7 @@ function showModal(d, mode) {
   html += `<div class="detail-section">`;
   html += `<div class="detail-section-title">원본 게시글</div>`;
   html += `<div class="detail-grid">`;
-  html += dkv('게시글 ID', postId);
+  html += dkv('게시글 ID', escHtml(postId));
   html += dkv('제목', `<span class="detail-primary font-medium">${escHtml(titleText)}</span>`);
   if (d.author) html += dkv('작성자', escHtml(d.author));
   if (d.created_at) html += dkv('작성일', escHtml(d.created_at));
@@ -2751,6 +2745,15 @@ function showModal(d, mode) {
   const originalHtml = html.slice(originalStart);
   html = html.slice(0, originalStart);
 
+  // 확정 URL의 기존 노출 조건을 유지하고 작품명 바로 아래에서 판정과 증강 내용을 읽는다.
+  const workUrl = novel.heretic_url || d.heretic_url || null;
+  const showWorkUrl = (identityState === 'resolved_title' || workResolution === 'resolved') && !!workUrl;
+  html += '<div class="work-banner">';
+  html += dkv('소설명', `<strong>${escHtml(displayWorkTitle)}</strong>`);
+  if (showWorkUrl) html += dkv('작품 URL', DashboardPresentation.safeLink(workUrl));
+  html += '</div>';
+  html += DashboardPresentation.renderExplanation(identity, analysis, d.analysis_notes);
+
   // ━━━ ② 판정 결과 ━━━
   html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px;">`;
   html += `<div class="detail-section-title">판정 결과</div>`;
@@ -2758,14 +2761,10 @@ function showModal(d, mode) {
   html += dkv('주제 관련성', `<span class="px-2 py-0.5 rounded ${topicalityBadge.cls} text-xs font-medium">${escHtml(topicalityBadge.label)}</span>`);
   html += dkv('세부 분류', escHtml(enumLabel(subtype === '-' ? null : subtype, SUBTYPE_LABELS)));
   html += dkv('작품 식별', escHtml(enumLabel(workResolution === '-' ? null : workResolution, WORK_RESOLUTION_LABELS)));
-  html += dkv('소설명', `<span class="detail-primary font-medium">${escHtml(displayWorkTitle)}</span>`);
   html += dkv('신뢰도', `<span class="px-1.5 py-0.5 rounded text-xs ${confBadge(confidence)}">${escHtml(confidence)}</span>`);
   html += dkv('토론 유형', escHtml(discussionType));
   html += dkv('작품 단서', escHtml(`${enumLabel(anchorType === '-' ? null : anchorType, ANCHOR_TYPE_LABELS)} / ${enumLabel(anchorStrength === '-' ? null : anchorStrength, ANCHOR_STRENGTH_LABELS)}`));
   if (Number.isFinite(d.elapsed)) html += dkv('소요 시간', d.elapsed.toFixed(1) + 's');
-  const workUrl = novel.heretic_url || d.heretic_url || null;
-  const showWorkUrl = (identityState === 'resolved_title' || workResolution === 'resolved') && !!workUrl;
-  if (showWorkUrl) html += dkv('작품 URL', DashboardPresentation.safeLink(workUrl));
   const tu = d.token_usage;
   if (tu && typeof tu === 'object') {
     const tokenText = value => value === null ? 'null · 산정값 없음' : value === undefined ? '미기록' : fmtNum(value);
@@ -2773,7 +2772,7 @@ function showModal(d, mode) {
   }
   html += `</div></div>`;
 
-  const metadataStart = html.length;
+  html += DashboardPresentation.renderIdentity(identity, { includeImages: false });
   if (contextSources.length || consistencyFlags.length) {
     html += `<div class="detail-section">`;
     html += `<div class="detail-section-title">판정에 사용한 정보</div>`;
@@ -2796,15 +2795,6 @@ function showModal(d, mode) {
     html += `</div></div>`;
   }
   
-  const metadataHtml = html.slice(metadataStart);
-  html = html.slice(0, metadataStart);
-
-  // ━━━ ③ 판정 사유 ━━━
-  html += DashboardPresentation.renderExplanation(identity, analysis, d.analysis_notes);
-  
-  html += DashboardPresentation.renderIdentity(identity);
-  html += metadataHtml;
-
   // ━━━ ④ 분석 상세 ━━━
   const extras = [];
   if (slangInsight) {
@@ -2814,22 +2804,12 @@ function showModal(d, mode) {
     const tt = analysis.detected_titles.map(t => `${escHtml(t.official_title||'?')} (${escHtml(t.confidence||'-')})`).join(', ');
     extras.push(dkv('발견한 작품', tt));
   }
-  if (analysis.sentiment_profile) {
-    const sp = analysis.sentiment_profile;
-    extras.push(dkv('감성', `${escHtml(sp.sentiment||'-')} / 전개 속도: ${escHtml(sp.pacing||'-')} / 이탈 위험: ${escHtml(sp.drift_risk||'-')}`));
-  }
   extras.push(dkv('NSFW', escHtml(DashboardPresentation.nsfwLabel(analysis.is_nsfw, analysis.nsfw_assessment_status))));
   extras.push(dkv('NSFW 평가 사유', escHtml(DashboardPresentation.nsfwReasonLabel(
     analysis.is_nsfw, analysis.nsfw_assessment_status, analysis.nsfw_assessment_reason))));
   if (analysis.user_segment) extras.push(dkv('독자 유형', escHtml(analysis.user_segment)));
   if (extras.length) {
     html += `<div class="detail-section"><div class="detail-section-title">분석 상세</div><div class="detail-grid">${extras.join('')}</div></div>`;
-  }
-  // 마이크로 태그
-  if (analysis.micro_tags && analysis.micro_tags.length) {
-    html += `<div class="detail-section"><div class="detail-section-title">세부 태그</div><div>`;
-    html += analysis.micro_tags.map(t => `<span class="tag-chip">${escHtml(t)}</span>`).join('');
-    html += `</div></div>`;
   }
   
   html += DashboardPresentation.renderContextDiagnostics(d.run_meta?.source_context_diagnostics);
@@ -2848,7 +2828,7 @@ function showModal(d, mode) {
   const fl = d.flow_log;
   if (fl && fl.length) {
     html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px;">`;
-    html += `<div class="detail-section-title">실행 타임라인 <span class="text-xs text-slate-500 font-normal">(${fl.length}단계${d.flow_dropped ? `, 앞 ${d.flow_dropped}단계 생략` : ''})</span></div>`;
+    html += `<div class="detail-section-title">실행 타임라인 <span class="text-xs text-slate-500 font-normal">(${fl.length}단계${d.flow_dropped ? `, 앞 ${escHtml(d.flow_dropped)}단계 생략` : ''})</span></div>`;
     html += `<div class="flex flex-wrap items-center gap-1">`;
     fl.forEach((f, i) => {
       if (i > 0) {
@@ -2870,11 +2850,12 @@ function showModal(d, mode) {
   // ━━━ ⑥ 처리 로그 보기 버튼 ━━━
   html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px; text-align:center;">`;
   html += isHistory
-    ? '<button onclick="openHistoryRunLog()" class="detail-log-button">선택 실행 로그 보기 · 최근 500줄</button>'
-    : `<button onclick="openPostLog(${postId})" class="detail-log-button">처리 로그 보기</button>`;
+    ? '<button onclick="openHistoryRunLog()" class="detail-log-button">게시글 처리 로그 보기</button>'
+    : `<button onclick="openPostLog(${/^\d+$/.test(postId) ? postId : 'null'})" class="detail-log-button">처리 로그 보기</button>`;
   html += `</div>`;
   
   document.getElementById('modal-body').innerHTML = html;
+  document.getElementById('modal-body').scrollTop = 0;
   document.getElementById('detail-modal').style.display = 'flex';
   document.body.style.overflow = 'hidden';
 }
@@ -2926,7 +2907,7 @@ let _logExport = null;
 const LOG_PAGE_SIZE = 200;
 
 function openHistoryRunLog() {
-  if (modalHistoryRunKey) openPostLog(_modalCurrentData?.post_id, false, modalHistoryRunKey);
+  if (modalHistoryRunKey) openPostLog(_modalCurrentData?.post_id, false, modalHistoryRunKey, true);
 }
 
 function setLogExport(payload) {
@@ -2963,8 +2944,10 @@ function downloadLogJson() {
   }
 }
 
-async function openPostLog(postId, preferFile = false, runKey = '') {
+async function openPostLog(postId, preferFile = false, runKey = '', historyPostLog = false) {
   const requestId = ++_logRequestId;
+  const numericPostId = Number.isSafeInteger(Number(postId)) && Number(postId) > 0 ? Number(postId) : null;
+  let usedHistoryPostLog = Boolean(runKey && historyPostLog && numericPostId !== null);
   // 같은 게시글의 로그를 보는 중이면 화면을 비우지 않고 파일 로그만 다시 확인한다.
   if (preferFile && !runKey && _logExport?.post_id === postId) return upgradePostLog(postId, requestId);
   const liveRunId = lastKnownStatus.run_id;
@@ -2973,7 +2956,9 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
   const sourceEl = document.getElementById('log-modal-source');
   const countEl = document.getElementById('log-modal-count');
   
-  titleEl.textContent = runKey ? '선택 실행 로그 · 최근 500줄' : `게시글 #${postId} 처리 로그`;
+  titleEl.textContent = runKey
+    ? (usedHistoryPostLog ? `게시글 #${numericPostId} 처리 로그 (실행 이력)` : '선택 실행 로그 · 최근 500줄')
+    : `게시글 #${postId} 처리 로그`;
   sourceEl.textContent = '불러오는 중...';
   countEl.textContent = '';
   body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted)">로그를 불러오는 중입니다.</div>';
@@ -3011,7 +2996,7 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
       _logRawLines = payload.lines;
       const src = payload.source || '캐시';
       sourceEl.textContent = `(캐시: ${src}) · 서버 로그 조회 실패 · ${reason}`;
-      sourceEl.style.color = '#f59e0b';
+      sourceEl.style.color = 'var(--warning)';
       renderLogLines();
       return true;
     }
@@ -3019,10 +3004,18 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
   }
 
   try {
-    const resp = await fetch(runKey
-      ? `/api/runs/${encodeURIComponent(runKey)}/log?tail=500`
+    let resp = await fetch(runKey
+      ? (usedHistoryPostLog
+        ? `/api/runs/${encodeURIComponent(runKey)}/post_log/${numericPostId}`
+        : `/api/runs/${encodeURIComponent(runKey)}/log?tail=500`)
       : `/api/post_log/${postId}${preferFile ? '?source=file' : ''}`);
     if (requestId !== _logRequestId) return;
+    if (usedHistoryPostLog && resp.status === 404) {
+      usedHistoryPostLog = false;
+      titleEl.textContent = '선택 실행 로그 · 최근 500줄';
+      resp = await fetch(`/api/runs/${encodeURIComponent(runKey)}/log?tail=500`);
+      if (requestId !== _logRequestId) return;
+    }
 
     // 서버가 JSON이 아닌 HTML을 반환하는 경우 (구 버전 서버 등)
     const ct = resp.headers.get('content-type') || '';
@@ -3050,7 +3043,8 @@ async function openPostLog(postId, preferFile = false, runKey = '') {
     const data = await resp.json();
     if (requestId !== _logRequestId) return;
     const payload = DashboardPresentation.logExportPayload(data, {
-      postId, runTail: Boolean(runKey),
+      postId: usedHistoryPostLog ? numericPostId : postId,
+      runTail: Boolean(runKey && !usedHistoryPostLog),
       liveRunId: liveRunId === lastKnownStatus.run_id ? liveRunId : null,
     });
     
@@ -3210,7 +3204,7 @@ function dkv(label, value) {
 }
 
 function confBadge(conf) {
-  return conf === 'High' || conf === 'Max' ? 'badge-high' : conf === 'Medium' ? 'badge-medium' : conf === 'Low' ? 'badge-low' : 'bg-slate-600';
+  return conf === 'High' || conf === 'Max' ? 'badge-high' : conf === 'Medium' ? 'badge-medium' : conf === 'Low' ? 'badge-low' : 'badge-noise';
 }
 
 function appendLog(line, workerId) {
@@ -3570,10 +3564,12 @@ function renderHistoryResults() {
     const conf = d.confidence || '-';
     const dtype = d.discussion_type || '-';
     const rowNum = historyCurrentPage * HISTORY_PAGE_SIZE + i + 1;
+    const safePostId = Number.isSafeInteger(Number(d.post_id)) ? Number(d.post_id) : null;
+    const rowClick = safePostId !== null ? ` onclick="openHistoryModal(${safePostId})"` : '';
     return `
-      <tr class="border-t border-slate-700/50 row-clickable" onclick="openHistoryModal(${d.post_id})">
+      <tr class="border-t border-slate-700/50 row-clickable"${rowClick}>
         <td class="py-2 px-2 text-slate-400">${rowNum}</td>
-        <td class="py-2 px-2">${d.post_id || '-'}</td>
+        <td class="py-2 px-2">${escHtml(String(d.post_id ?? '-'))}</td>
         <td class="py-2 px-2 max-w-[260px] truncate" title="${escHtml(title)}">${escHtml(title.slice(0, 60))}</td>
         <td class="py-2 px-2">
           <div><span class="px-2 py-0.5 rounded text-xs ${badge.cls}">${escHtml(badge.label)}</span></div>
@@ -3583,11 +3579,11 @@ function renderHistoryResults() {
           <div class="subtle-meta" title="${escHtml(structureText)}">${escHtml(structureText)}</div>
         </td>
         <td class="py-2 px-2 max-w-[320px]">
-          <div class="truncate" title="${escHtml(workTitle)}">${escHtml(workTitle)}</div>
+          <div class="work-title truncate" title="${escHtml(workTitle)}">${escHtml(workTitle)}</div>
           <div class="subtle-meta" title="${escHtml(workText)}">${escHtml(workText)}</div>
         </td>
-        <td class="py-2 px-2"><span class="px-1.5 py-0.5 rounded text-xs ${confBadge(conf)}">${conf}</span></td>
-        <td class="py-2 px-2 text-slate-400">${dtype}</td>
+        <td class="py-2 px-2"><span class="px-1.5 py-0.5 rounded text-xs ${confBadge(conf)}">${escHtml(conf)}</span></td>
+        <td class="py-2 px-2 text-slate-400">${escHtml(dtype)}</td>
       </tr>`;
   }).join('');
   updateHistoryPager();

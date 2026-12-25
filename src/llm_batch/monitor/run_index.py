@@ -328,10 +328,44 @@ class RunRecord:
     manifest: Path | None
     payload: dict[str, Any]
     public: dict[str, Any]
+    oversized: bool = False
 
     def row_binding(self, item):
         # 선택한 기록은 이미 전체 결과와 다시 대조했다.
         return _row_binding(self.payload, item, self.public["artifact_kind"])
+
+
+def history_checkpoint_path(record: RunRecord, root: Path) -> Path | None:
+    """일반 대형 결과에만 같은 이름의 체크포인트를 허용한다."""
+    if official_result(record.path) or record.path.stat().st_size <= RESULT_LIMIT:
+        return None
+    if record.manifest != _sidecar(record.path) or record.public["artifact_kind"] != "RESULT":
+        raise ValueError("missing result sidecar")
+    payload = read_object(record.manifest, root)
+    if payload is None or payload != record.payload:
+        raise ValueError("result manifest changed")
+    binding = bound_manifest(record.path, root, manifest_path=record.manifest, payload=payload)
+    scope = payload.get("publication_scope_id")
+    if (binding["binding_status"] != "BOUND" or binding["artifact_kind"] != "RESULT"
+            or not record.public["run_id"] or record.public["run_id"] != payload.get("run_id")
+            or not isinstance(scope, str) or not scope.strip()):
+        raise ValueError("invalid checkpoint binding")
+    path = record.path.with_name(f"{record.path.stem}_checkpoint.jsonl")
+    if direct_path(path, root) != path or not path.is_file():
+        raise ValueError("missing checkpoint")
+    if "checkpoint_jsonl" in payload:
+        name = payload["checkpoint_jsonl"]
+        if not isinstance(name, str) or not name:
+            raise ValueError("invalid checkpoint path")
+        candidate = Path(name)
+        if candidate.anchor and not candidate.is_absolute():
+            raise ValueError("invalid checkpoint path")
+        if not candidate.is_absolute():
+            base = root.parent if root.name == "out" and candidate.parts[:1] == ("out",) else root
+            candidate = base / candidate
+        if direct_path(candidate, root) != path:
+            raise ValueError("checkpoint path mismatch")
+    return path
 
 
 def _started(value):
@@ -540,7 +574,7 @@ class RunIndex:
             started = _started(payload.get("started_at"))
             public["timestamp"] = started.strftime("%Y-%m-%d %H:%M:%S") if started else None
             public["result_format"] = "single_exposure"
-        return RunRecord(safe, manifest, payload, public)
+        return RunRecord(safe, manifest, payload, public, oversized=stat.st_size > RESULT_LIMIT)
 
     def _current_record(self, output: Path | None, root: Path) -> RunRecord | None:
         """탐색 상한과 별개로 현재 실행 한 건의 유효한 sidecar만 읽는다."""
@@ -635,7 +669,14 @@ class RunIndex:
                         self._records.pop(name, None)
                         return None
                 else:
-                    record = self.records(resolved_root, current_output=current_output).get(name)
+                    cached = self._records.get(name) if resolved_root == self._root else None
+                    # 대형 이력의 페이지·상세마다 무관한 공식 실행 전체를 재탐색하지 않는다.
+                    # 아래 공통 경로에서 선택한 파일과 sidecar는 반드시 다시 확인한다.
+                    if (cached and cached.oversized and cached.manifest and not official_result(cached.path)
+                            and time.monotonic() < self._expires):
+                        record = cached
+                    else:
+                        record = self.records(resolved_root, current_output=current_output).get(name)
             if record is None:
                 return None
         elif FINAL_RESULT.fullmatch(name):
