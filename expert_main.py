@@ -11605,6 +11605,15 @@ def main() -> None:
         posts = posts[:LIMIT]
 
     _INPUT_POST_COUNT = len(posts)
+    with_comments = total_comments = 0
+    for post in posts:
+        n_comments = len(post.comments)
+        with_comments += int(n_comments > 0)
+        total_comments += n_comments
+    input_comment_counts = {
+        "input_posts_with_comments_count": with_comments,
+        "input_total_comments_count": total_comments,
+    }
     _effective_parallel = _effective_parallel_for_post_count(len(posts))
     _parallel_adjusted = _effective_parallel != _REQUESTED_PARALLEL
     _PARALLEL = _effective_parallel
@@ -12486,6 +12495,18 @@ def main() -> None:
             print(f"[expert_main] 결과 저장: {out_result_path}", file=sys.stderr, flush=True)
             print(f"[expert_main] LLM_MODE: {LLM_MODE}", file=sys.stderr, flush=True)
             print(f"[expert_main] 입력: {INPUT_PATH}", file=sys.stderr, flush=True)
+            print(
+                f"[expert_main] input_post_count={len(posts)} "
+                f"input_posts_with_comments_count={with_comments} "
+                f"input_total_comments_count={total_comments}",
+                file=sys.stderr, flush=True,
+            )
+            if len(posts) >= 10 and total_comments == 0:
+                print(
+                    f"[WARN] 게시글 {len(posts)}건에 연결된 댓글이 0개입니다. "
+                    "표본에 같은 post_id의 별도 comment_id 행이나 내장 댓글이 있는지 확인하세요.",
+                    file=sys.stderr, flush=True,
+                )
             print(
                 f"[expert_main] MCP shards: {_format_mcp_endpoint_pool(_get_mcp_endpoint_pool())}",
                 file=sys.stderr,
@@ -14552,11 +14573,14 @@ def main() -> None:
                     _novel_id = _identity.get("novel_identity") or {}
                     _monitor.emit("post_complete", {
                         "post_id": post.post_id,
+                        "gallery_id": getattr(post, "gallery_id", ""),
                         "title": post.title,
                         "author": post.author,
                         "created_at": post.created_at,
                         "url": post.url,
                         "content": content_texts[:20],
+                        "image_count": len(image_urls),
+                        "comment_count": len(comment_texts),
                         "comments": comment_texts[:30],
                         "is_relevant": _identity.get("is_relevant"),
                         "identity_state": _identity.get("identity_state"),
@@ -15161,6 +15185,7 @@ def main() -> None:
                     "dashboard_standalone_forwarding": _dashboard_standalone_forwarding,
                     "dashboard_start_error": _dashboard_start_error,
                     "input_post_count": len(posts),
+                    **input_comment_counts,
                     "vlm_enabled": vlm_enabled,
                     "ocr_enabled": ocr_enabled,
                     "image_post_count": image_post_count,

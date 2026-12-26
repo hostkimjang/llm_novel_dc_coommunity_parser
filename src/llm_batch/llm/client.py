@@ -3258,8 +3258,12 @@ ws ::= [ \t\n\r]*
         tag: str = "complete_multimodal_json",
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        enable_thinking: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Remote vLLM 전용 멀티모달 JSON-object completion helper."""
+        """Remote vLLM 전용 멀티모달 JSON-object completion helper.
+
+        vLLM은 최상위 enable_thinking을 무시한다. False를 넘기면 chat_template_kwargs로 보내 실제로 끈다.
+        """
         if self.backend == "local" or self.server_type != "vllm":
             return {}
 
@@ -3307,6 +3311,8 @@ ws ::= [ \t\n\r]*
             "response_format": {"type": "json_object"},
             "enable_thinking": False,
         }
+        if enable_thinking is False:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         body = self._adapt_body_for_server(body)
 
         def _do_http() -> Dict[str, Any]:

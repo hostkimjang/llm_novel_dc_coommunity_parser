@@ -1,7 +1,9 @@
+import ast
 import io
 import json
 import hashlib
 import os
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -684,6 +686,71 @@ class ExpertMainInputLoaderTest(unittest.TestCase):
 
     def test_expert_main_default_vlm_image_limit_matches_pipeline_default(self):
         self.assertEqual(expert_main_module._DEFAULT_VLM_MAX_IMAGE_BYTES, "16777216")
+
+    def test_input_comment_counts_and_empty_batch_warning(self):
+        # 집계와 경고는 main 내부에 있다. 실제 구문만 실행해 샤드·대시보드·모델 기동을 피한다.
+        path = Path(expert_main_module.__file__)
+        source = path.read_text(encoding="utf-8")
+        [main] = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == "main"]
+        assignments = {target.id: i for i, node in enumerate(main.body) if isinstance(node, ast.Assign)
+                       for target in node.targets if isinstance(target, ast.Name)}
+        counts = main.body[assignments["_INPUT_POST_COUNT"]:assignments["input_comment_counts"] + 1]
+        [report] = [node for node in ast.walk(main) if isinstance(node, ast.Expr)
+                    and any(isinstance(part, ast.Constant) and isinstance(part.value, str)
+                            and "input_posts_with_comments_count=" in part.value for part in ast.walk(node))]
+        [warning] = [node for node in ast.walk(main) if isinstance(node, ast.If)
+                     and any(isinstance(part, ast.Name) and part.id == "total_comments" for part in ast.walk(node.test))]
+        block = ast.Module(body=[*counts, report, warning], type_ignores=[])
+        code = compile(block, str(path), "exec")
+        [manifest] = [node for node in ast.walk(main)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_parallel_manifest_fields"]
+        [fields] = [node.value for node in manifest.body if isinstance(node, ast.Return)]
+        self.assertTrue(any(key is None and isinstance(value, ast.Name) and value.id == "input_comment_counts"
+                            for key, value in zip(fields.keys, fields.values)))
+
+        empty = [{"post_id": i, "title": f"게시글 {i}", "content": ["본문"]} for i in range(1, 12)]
+        comment = {"post_id": 2, "comment_id": "c1", "content": "별도 댓글"}
+        mixed = [dict(empty[0], comments=["내장 댓글", "내장 답글"]), *empty[1:10], comment, comment]
+        for rows, post_count, with_comments, total, warn in (
+            (empty[:9], 9, 0, 0, False), (empty[:10], 10, 0, 0, True),
+            (empty, 11, 0, 0, True), (mixed, 10, 2, 3, False),
+        ):
+            with self.subTest(posts=post_count, comments=total):
+                snapshot = "\n".join(json.dumps(row) for row in rows).encode("utf-8")
+                posts = load_jsonl_posts(Path("synthetic.jsonl"), snapshot_bytes=snapshot)
+                self.assertEqual(len(posts), post_count)
+                namespace = {"posts": posts, "sys": sys}
+                with redirect_stderr(io.StringIO()) as stderr:
+                    exec(code, namespace)
+                expected = {"input_posts_with_comments_count": with_comments, "input_total_comments_count": total}
+                self.assertEqual(namespace["input_comment_counts"], expected)
+                log = stderr.getvalue()
+                self.assertIn(f"input_post_count={post_count} input_posts_with_comments_count={with_comments} "
+                              f"input_total_comments_count={total}", log)
+                self.assertEqual(log.count("[WARN]"), int(warn))
+                if warn:
+                    self.assertIn(f"게시글 {post_count}건에 연결된 댓글이 0개", log)
+
+    def test_post_complete_reports_full_comment_count_before_preview_cutoff(self):
+        # 대시보드가 받은 뒤에는 이미 잘린 목록만으로 전체 개수를 복구할 수 없다.
+        path = Path(expert_main_module.__file__)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        [emit] = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "emit"
+                  and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "post_complete"]
+        comments = [f"댓글 {i}" for i in range(37)]
+        context = {
+            "post": Namespace(post_id=7, title="제목", author="글쓴이", created_at="", gallery_id="g", url=""),
+            "content_texts": ["본문"] * 21, "comment_texts": comments, "image_urls": ["a.png", "b.png"],
+            "_identity": {}, "_novel_id": {}, "_ctx_token": {}, "_post_elapsed": 1.2, "worker_id": 1,
+            "result_dict": {"analysis": {"community_augmentation": {"augmentation_source": "llm_stage2"}}},
+        }
+        event = eval(compile(ast.Expression(emit.args[1]), str(path), "eval"), context)
+        self.assertEqual(event["comment_count"], 37)
+        self.assertEqual(event["comments"], comments[:30])
+        self.assertEqual(event["content"], ["본문"] * 20)
+        self.assertEqual((event["gallery_id"], event["image_count"]), ("g", 2))
+        self.assertEqual(event["analysis"]["community_augmentation"]["augmentation_source"], "llm_stage2")
 
     def test_load_jsonl_posts_rehydrates_comment_metadata_for_embedded_strings(self):
         with tempfile.TemporaryDirectory() as tmpdir:

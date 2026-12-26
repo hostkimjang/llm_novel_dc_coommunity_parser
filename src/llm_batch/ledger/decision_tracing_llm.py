@@ -552,7 +552,7 @@ class DecisionTracingLLMClient(LLMClient):
     def complete_multimodal_json(
         self, system_prompt: str, user_text: str, images: List[Dict[str, Any]], *,
         tag: str = "complete_multimodal_json", max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
+        temperature: Optional[float] = None, enable_thinking: Optional[bool] = None,
     ) -> Dict[str, Any]:
         # 지원하지 않는 로컬/비-vLLM 설정이면 기본 클라이언트가 바로 반환한다.
         # 따라서 셀 실제 provider 호출이 없다.
@@ -564,16 +564,19 @@ class DecisionTracingLLMClient(LLMClient):
                 tag=tag,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                enable_thinking=enable_thinking,
             )
         request = {
             "system_prompt": system_prompt, "user_text": user_text, "images": images,
             "tag": tag, "max_tokens": max_tokens, "temperature": temperature,
         }
+        if enable_thinking is not None:
+            request["enable_thinking"] = enable_thinking
         return self._trace_call(
             stage_tag=tag, modality="VLM", request_value=request,
             invoke=lambda: super(DecisionTracingLLMClient, self).complete_multimodal_json(
                 system_prompt, user_text, images, tag=tag,
-                max_tokens=max_tokens, temperature=temperature,
+                max_tokens=max_tokens, temperature=temperature, enable_thinking=enable_thinking,
             ),
         )
 

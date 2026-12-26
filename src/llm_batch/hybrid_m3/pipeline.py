@@ -2046,6 +2046,57 @@ _UID_KEYS = ("author_id", "user_id", "gallog_id", "gallog", "uid")
 _POST_DATE_RE = re.compile(r"^\s*((?:19|20)\d{2})[-./]\s*(\d{1,2})(?!\d)")
 
 
+_CID_IN_REASON_RE = re.compile(r"(?:후보\s*)?(?<![0-9A-Za-z_/])c([1-9]\d?)(?![0-9A-Za-z_/])(?:(과|와|이|가|은|는|을|를)(?![가-힣]))?")
+# output_tiers가 reason_lines에서 찾는 기계 키. 작품명에 섞이면 등급 판정이 그 줄을 기록으로 잘못 읽을 수 있다.
+_MACHINE_KEY_RE = re.compile(r"s_corroboration|uev_|u1_verified_receipt|product_defer|llm_product_align", re.I)
+_JOSA_PAIRS = {j: pair for pair in ("과와", "이가", "은는", "을를") for j in pair}
+
+
+def _public_reason(reason: str, titles: Dict[str, str]) -> str:
+    """T1 reason 속 후보 번호(c1)를 그 후보의 작품명으로 바꾼다. 출력 전용이며 판정 dict에는 쓰지 않는다."""
+    def named(match):
+        title, josa = " ".join((titles.get("c" + match[1]) or "").split()), match[2] or ""
+        if _MACHINE_KEY_RE.search(title):
+            title = ""
+        shown = f"「{title}」" if title else "후보 작품"
+        last = re.sub(r"[^0-9A-Za-z가-힣]+$", "", title or shown)[-1:]
+        if josa and "가" <= last <= "힣":
+            josa = _JOSA_PAIRS[josa][0 if (ord(last) - 0xAC00) % 28 else 1]
+        return shown + josa
+    return _CID_IN_REASON_RE.sub(named, reason)
+
+
+def _written_aliases(fields, decision, title) -> List[str]:
+    """글·댓글·OCR에 실제로 적힌 별칭만 Stage 2에 넘긴다. 카탈로그에만 있는 별칭은 근거가 아니다."""
+    written = norm_compact("\n".join(str(fields.get(k) or "") for k in ("title", "body", "comments", "ocr")))
+    names = (decision.get("matched_surface"), *(decision.get("product_aliases") or ()), *(decision.get("aliases") or ()))
+    return list(dict.fromkeys(n for n in names if n and len(norm_compact(n)) >= 2 and norm_compact(n) in written
+                              and norm_compact(n) != norm_compact(title)))
+
+
+_COMPARE_POST_RE = re.compile(r"(?:^|[|｜])\s*글\s*[:：]")
+_COMPARE_OFFICIAL_RE = re.compile(r"[|｜]|공식[^:：|｜]{0,6}[:：]")
+
+
+def _compare_post_side(memo: str) -> str:
+    """UEV 대조 메모(`글:… | 공식:…`)에서 글 쪽만 남긴다. 공식 소개·태그는 글에 적힌 내용이 아니다."""
+    label = _COMPARE_POST_RE.search(memo)
+    side = _COMPARE_OFFICIAL_RE.split(memo[label.end() if label else 0:], maxsplit=1)[0].strip(" /,·(")
+    return "" if side == "NO_META" else side
+
+
+def _identification_hint(identity, stage_notes) -> str:
+    """Stage 2가 식별 이유를 풀어 쓸 재료: 공개 reason, UEV 대조의 글 쪽, 근거 인용."""
+    parts = [identity.reason or ""]
+    compare = next((n.split("=", 1)[1] for n in reversed(stage_notes) if n.startswith("uev_compare=")), "")
+    if side := _compare_post_side(compare):
+        parts.append("글 요약: " + side)
+    quote = (identity.evidence.source_text if identity.evidence else "") or ""
+    if quote:
+        parts.append(("댓글" if identity.evidence.found_in_comment else "글") + f" 인용: {quote[:80]}")
+    return " / ".join(p for p in parts if p)
+
+
 def _comment_speaker_roles(post: PostInput) -> List[Dict[str, Any]]:
     """댓글마다 레코드 하나. 글쓴이를 기준으로 말한 사람이 누구인지 담는다.
 
@@ -3442,8 +3493,13 @@ class HybridM3Pipeline:
             if self.enable_content_enrichment:
                 self._emit_stage("expert_start", "ContentEnricher", pid, "stage2 content enrichment")
                 result, usage = self._content_enricher.enrich(
-                    fields, work_title=title, authors=decision.get("official_product_authors") or decision.get("authors") or (),
-                    stage_notes=stage_notes, image_catalog=image_catalog)
+                    fields, work_title=title,
+                    authors=(decision.get("official_product_authors") or decision.get("verified_page_authors")
+                             or decision.get("authors") or ()),
+                    stage_notes=stage_notes, image_catalog=image_catalog,
+                    official_url=output.identity.novel_identity.heretic_url,
+                    aliases=_written_aliases(fields, decision, title),
+                    identification_hint=_identification_hint(output.identity, stage_notes))
                 self._emit_stage("expert_done", "ContentEnricher", pid, result.augmentation.enrichment_status)
             else:
                 promoted = promote_uev_to_augmentation(
@@ -5626,6 +5682,7 @@ class HybridM3Pipeline:
         t2_receipt = {}
         stage_notes: list[str] = []
         diagnostics = {}
+        reason_titles: Dict[str, str] = {}
 
         # 1. 로컬 카탈로그 검색(작품 상위 5개)
         self._emit_stage("expert_start", "Gatekeeper", pid, "hybrid-m3 catalog retrieval")
@@ -5651,6 +5708,7 @@ class HybridM3Pipeline:
         # 2. Stage-1 구조화 판정기(M2.5)
         self._emit_stage("expert_start", "Decoder", pid, "hybrid-m3 T1 structured judge")
         t1_ans, u1 = self._t1_judge.assess(fields, top_cold_groups, allow_no_candidate_hint_call=True)
+        reason_titles = {g.cid: g.title for g in top_cold_groups}
         prompt_tokens += u1["prompt_tokens"]
         completion_tokens += u1["completion_tokens"]
         dec, groups = self._evaluate_with_transcript(pid_str, fields, top_cold_rows, t1_ans, has_image)
@@ -5713,6 +5771,7 @@ class HybridM3Pipeline:
                 top_mg = mg[:MAX_T1_CANDIDATES]
                 top_mr = [r for g in top_mg for r in g.rows]
                 t2_ans, u2 = self._t1_judge.assess(fields, top_mg, allow_no_candidate_hint_call=False)
+                reason_titles = {g.cid: g.title for g in top_mg}
                 prompt_tokens += u2["prompt_tokens"]
                 completion_tokens += u2["completion_tokens"]
                 dec, groups = self._evaluate_with_transcript(pid_str, fields, top_mr, t2_ans, has_image)
@@ -6506,6 +6565,7 @@ class HybridM3Pipeline:
             stage_notes=stage_notes,
             t2_receipt={**t2_receipt, "retrieval_diagnostics": diagnostics},
             elapsed_s=round(time.perf_counter() - t0, 4),
+            reason_titles=reason_titles,
         )
         enrichment_usage = self._enrich_published(
             output, fields, final_dec, stage_notes, image_read.get("catalog"), pid)
@@ -7168,6 +7228,7 @@ class HybridM3Pipeline:
         post=None,
         fields=None,
         image_read=None,
+        reason_titles=None,
     ) -> PickvelOutputItemV2:
         contract_id = decision.get("contract_identity") or {}
         is_pub = decision.get("status") == "publish" and bool(decision.get("title")) and bool(decision.get("url"))
@@ -7220,7 +7281,7 @@ class HybridM3Pipeline:
                 for pos, item in enumerate(detected_titles, 1)
             ]
         identity_state = "resolved_title" if is_pub else ("unresolved_title" if groups else "non_relevant")
-        reason_str = str(decision.get("role_reason") or "")
+        reason_str = _public_reason(str(decision.get("role_reason") or ""), reason_titles or {})
         reason_lines = [f"engine={VERSION}", f"role={decision.get('role')}", f"reason={reason_str}", *stage_notes]
 
         # 모든 공개 검사 뒤에 관찰한다. 게이트 결정의 두 사본은 건드리지 않는다.

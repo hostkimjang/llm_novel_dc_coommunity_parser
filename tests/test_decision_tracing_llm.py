@@ -99,6 +99,20 @@ class DecisionTracingLLMClientTest(unittest.TestCase):
         client.seal_row_attempt()
         self.assertFalse(any(f["frame_kind"] == "DISPATCH_INTENT" for f in self.frames()))
 
+    def test_vlm_thinking_switch_reaches_the_request_and_keeps_the_ledger(self):
+        client = self.client()
+        answer = _Response({"choices": [{"message": {"content": '{"ok":true}'}}]})
+        with mock.patch("src.llm_batch.llm.client.httpx.post", return_value=answer) as post:
+            for options in ({}, {"enable_thinking": False}):
+                self.assertEqual(client.complete_multimodal_json("s", "u", [], tag="vlm_ocr_inline", **options), {"ok": True})
+        client.seal_row_attempt()
+        plain, off = (call.kwargs["json"] for call in post.call_args_list)
+        self.assertNotIn("chat_template_kwargs", plain)
+        self.assertEqual(off["chat_template_kwargs"], {"enable_thinking": False})
+        terminals = [f["payload"] for f in self.frames() if f["frame_kind"] == "TERMINAL"]
+        self.assertEqual([p["terminal_status"] for p in terminals], ["SUCCEEDED", "SUCCEEDED"])
+        self.assertEqual(len({p["request_sha256"] for p in terminals}), 2)
+
     def test_thread_pool_calls_share_instance_row(self):
         client = self.client()
         with mock.patch.object(LLMClient, "_stream_chat_http", return_value="{}"):
