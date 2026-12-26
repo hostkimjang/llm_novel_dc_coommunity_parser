@@ -105,14 +105,19 @@ class DashboardStaticUiContractTest(unittest.TestCase):
         version = "20260922-reason-log-v1"
         for name in ("theme.js", "presentation.js", "utilities.css", "dashboard.css"):
             with self.subTest(name=name):
-                asset_version = "20261225-aug-detail-v1" if name in {"presentation.js", "dashboard.css"} else version
+                asset_version = "20261226-pickvel-aug-v2" if name in {"presentation.js", "dashboard.css"} else version
                 self.assertIn(f"/static/{name}?v={asset_version}", html)
 
     def test_modal_json_copy_sanitizes_internal_warning_and_has_fallback(self):
         html = STATIC_INDEX.read_text(encoding="utf-8")
         self.assertIn("const { _detail_warning, ...payload } = _modalCurrentData;", html)
-        self.assertIn("navigator.clipboard && navigator.clipboard.writeText", html)
-        self.assertIn("document.execCommand('copy')", html)
+        self.assertIn("await copyTextToClipboard(JSON.stringify(payload, null, 2))", html)
+        self.assertIn("copyTextToClipboard(this, this.dataset.url)", html)
+        copier = html.split("async function copyTextToClipboard(", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(copier, r"navigator\.clipboard(?:\?| && navigator\.clipboard)\.writeText")
+        self.assertIn("await navigator.clipboard.writeText(text)", copier)
+        self.assertIn("document.execCommand('copy')", copier)
+        self.assertIn("input.remove()", copier)
 
 
 class DashboardStaticAssetTest(unittest.IsolatedAsyncioTestCase):
@@ -588,6 +593,16 @@ class MonitorIngestTest(unittest.TestCase):
         import llm_batch.monitor.event_bus as event_bus_module
 
         state = MonitorState()
+        forwarded = []
+        state.attach_forwarder(SimpleNamespace(enqueue=forwarded.append))
+        comments = [f"댓글 {i}" for i in range(37)]
+        event = {
+            "post_id": 1, "title": "t", "gallery_id": "synthetic", "is_relevant": True,
+            "reason": "긴 판정 사유 " * 100, "reason_lines": ["a"] * 50, "analysis_notes": "노트",
+            "official_title": "공식 제목", "comments": list(comments), "content": ["본문"] * 21,
+            "image_urls": ["a.png", "b.png"], "content_blocks": [{"type": "image", "src": "a.png"}],
+            "analysis": {"community_augmentation": {"augmentation_source": "llm_stage2", "vector_document": "전문"}},
+        }
         captured = {}
         real_dumps = json.dumps
 
@@ -597,15 +612,7 @@ class MonitorIngestTest(unittest.TestCase):
             return real_dumps(obj, **kwargs)
 
         with patch.object(event_bus_module.json, "dumps", _spy_dumps):
-            state.emit("post_complete", {
-                "post_id": 1,
-                "title": "t",
-                "is_relevant": True,
-                "reason": "긴 판정 사유 " * 100,
-                "reason_lines": ["a"] * 50,
-                "analysis_notes": "노트",
-                "official_title": "공식 제목",
-            })
+            state.emit("post_complete", event)
         data = captured.get("data") or {}
         self.assertNotIn("reason", data)
         self.assertNotIn("reason_lines", data)
@@ -614,6 +621,35 @@ class MonitorIngestTest(unittest.TestCase):
         self.assertEqual(data.get("official_title"), "공식 제목")
         # 저장본(post_summaries)에는 reason이 그대로 남는다
         self.assertEqual(state.post_summaries[0].get("analysis_notes"), "노트")
+        self.assertEqual(event["comments"], comments)
+        [sent] = forwarded
+        self.assertEqual(sent["data"]["comments"], comments[:30])
+        self.assertEqual(sent["data"]["comment_count"], 37)
+        remote = MonitorState()
+        remote.ingest_event(sent["type"], sent["data"])
+        restored = MonitorState()
+        snapshot = DashboardForwarder("http://127.0.0.1:9", monitor=remote)._make_snapshot_item()
+        restored.load_status_snapshot(snapshot["data"])
+        expected = {
+            "url": "https://gall.dcinside.com/mgallery/board/view/?id=synthetic&no=1",
+            "gallery_id": "synthetic", "comment_count": 37, "image_count": 2,
+            "has_augmentation": True, "augmentation_source": "llm_stage2",
+        }
+        for summary in (data, state.get_result_summary(1), remote.get_result_summary(1), restored.get_result_summary(1)):
+            self.assertEqual({key: summary[key] for key in expected}, expected)
+            for heavy in ("content", "comments", "image_urls", "content_blocks", "analysis", "community_augmentation"):
+                self.assertNotIn(heavy, summary)
+
+    def test_snapshot_and_replayed_preview_keep_total_without_double_counting(self):
+        state = MonitorState()
+        preview = {"post_id": 7, "comments": ["댓글"] * 30}
+        state.ingest_event("post_complete", preview)
+        self.assertEqual(state.get_result_summary(7)["comment_count"], 30)
+        state.load_status_snapshot({"done_count": 1, "post_summaries": [{"post_id": 7, "comment_count": 37}]})
+        self.assertEqual(state.get_result_summary(7)["comment_count"], 37)
+        state.ingest_event("post_complete", preview)
+        self.assertEqual(state.get_result_summary(7)["comment_count"], 37)
+        self.assertEqual(state.done_count, 1)
 
     def test_get_results_search_and_relevance_filter(self):
         state = MonitorState()

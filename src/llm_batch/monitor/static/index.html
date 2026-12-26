@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Expert — Pipeline Monitor</title>
 <meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23075b50'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-weight='700' fill='%23ffffff'%3EE%3C/text%3E%3C/svg%3E">
 <script src="/static/theme.js?v=20260922-reason-log-v1"></script>
-  <script src="/static/presentation.js?v=20261225-aug-detail-v1"></script>
+<script src="/static/presentation.js?v=20261226-pickvel-aug-v2"></script>
 <link rel="stylesheet" href="/static/utilities.css?v=20260922-reason-log-v1">
-<link rel="stylesheet" href="/static/dashboard.css?v=20261225-aug-detail-v1">
+<link rel="stylesheet" href="/static/dashboard.css?v=20261226-pickvel-aug-v2">
 </head>
 <body>
 <a href="#main-content" class="skip-link">본문으로 건너뛰기</a>
@@ -171,7 +172,7 @@
           <div class="flex items-center gap-2 text-xs flex-wrap">
             <input id="live-search" type="search" placeholder="제목, 작품, ID 검색" aria-label="처리 결과 검색"
                    oninput="onLiveSearchInput()"
-                   class="px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 w-44">
+                   class="px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-slate-200 focus:outline-none focus:border-blue-500 w-44">
             <div class="flex rounded overflow-hidden border border-slate-700">
               <button id="live-filter-all" onclick="setLiveFilter('all')" class="px-2 py-1 bg-blue-600 text-white">전체</button>
               <button id="live-filter-relevant" onclick="setLiveFilter('relevant')" class="px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700">관련</button>
@@ -249,14 +250,14 @@
     </div>
 
     <!-- History Detail -->
-    <div id="history-detail" class="hidden">
+    <div id="history-detail" class="hidden" role="region" aria-labelledby="history-detail-title" tabindex="-1">
       <div class="glass rounded-xl p-4 mb-4">
         <div class="flex items-center justify-between mb-3 gap-3">
           <h3 class="text-sm font-semibold text-slate-300"><span id="history-detail-title">-</span></h3>
           <button onclick="closeHistoryDetail()" class="text-xs text-slate-400 hover:text-slate-100 shrink-0">닫기</button>
         </div>
         <p id="history-run-summary" class="text-xs text-slate-400 mb-3"></p>
-        <details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
+        <details class="raw-record mb-3"><summary>이 실행의 설정과 종료 계측</summary><div id="history-run-meta"></div></details>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
           <div class="text-center">
             <div id="hist-total" class="text-xl font-bold text-blue-400">0</div>
@@ -1270,6 +1271,14 @@ function renderLiveResults() {
   scheduleRender('results');
 }
 
+function resultRowAction(postId, mode) {
+  const id = Number(postId);
+  if (!/^\d+$/.test(postId) || !Number.isSafeInteger(id) || id <= 0) return '';
+  const open = mode === 'history' ? 'openHistoryModal' : 'openLiveModal';
+  const argument = typeof postId === 'string' ? 'this.dataset.postId' : id;
+  return ` tabindex="0" aria-haspopup="dialog" aria-controls="detail-modal" data-post-id="${postId}" onclick="${open}(${argument})"`;
+}
+
 function buildLiveResultRowHtml(data, rowNum, withFade = false) {
   const badge = topicalityMeta(data.topicality, data.is_relevant);
   const conf = data.confidence || '-';
@@ -1278,10 +1287,11 @@ function buildLiveResultRowHtml(data, rowNum, withFade = false) {
   const workTitle = pickDisplayWorkTitle(data);
   const workText = compactWorkMetaText(data);
   const tint = data.is_relevant ? ' row-relevant' : ' row-noise';
+  const rowClick = resultRowAction(data.post_id, 'live');
   return `
-    <tr class="border-t border-slate-700/50${withFade ? ' fade-in' : ''} row-clickable${tint}" onclick="openLiveModal(${data.post_id})">
+    <tr class="border-t border-slate-700/50${withFade ? ' fade-in' : ''}${rowClick ? ' row-clickable' : ''}${tint}"${rowClick}>
       <td class="py-2 px-2 text-slate-400">${rowNum}</td>
-      <td class="py-2 px-2">${data.post_id || '-'}</td>
+      <td class="py-2 px-2">${escHtml(data.post_id || '-')}</td>
       <td class="py-2 px-2 max-w-[260px] truncate" title="${escHtml(data.title || '')}">${escHtml((data.title || '').slice(0, 60))}</td>
       <td class="py-2 px-2">
         <div><span class="px-2 py-0.5 rounded text-xs ${badge.cls}">${escHtml(badge.label)}</span></div>
@@ -2546,30 +2556,48 @@ async function copyModalJson(btn) {
   setTimeout(() => { if (btn.textContent === feedback) btn.textContent = 'JSON'; }, 1200);
 }
 
-async function copyTextToClipboard(text) {
+async function copyTextToClipboard(btn, text) {
+  // 상세·로그 JSON은 문자열 하나를 전달하고 각자 복사 결과를 표시한다.
+  if (text === undefined) {
+    text = btn;
+    btn = null;
+  }
+  let copied = false;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
-      return true;
+      copied = true;
     }
   } catch {}
-  const input = document.createElement('textarea');
-  const focused = document.activeElement;
-  input.value = text;
-  input.setAttribute('readonly', '');
-  input.style.position = 'fixed';
-  input.style.left = '-9999px';
-  input.style.top = '0';
-  document.body.appendChild(input);
-  input.select();
-  try {
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    input.remove();
-    focused?.focus({ preventScroll: true });
+  if (!copied) {
+    const input = document.createElement('textarea');
+    const focused = document.activeElement;
+    input.value = text;
+    input.setAttribute('readonly', '');
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.top = '0';
+    document.body.appendChild(input);
+    try {
+      input.select();
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    } finally {
+      input.remove();
+      focused?.focus({ preventScroll: true });
+    }
   }
+  if (btn) {
+    clearTimeout(btn._copyTimer);
+    btn.textContent = copied ? '복사됨' : '복사 실패';
+    btn.classList.toggle('copied', copied);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = '복사';
+      btn.classList.remove('copied');
+    }, 1500);
+  }
+  return copied;
 }
 
 function showModalLoading(title, subtitle = '') {
@@ -2579,8 +2607,7 @@ function showModalLoading(title, subtitle = '') {
   document.getElementById('modal-subtitle').textContent = subtitle;
   document.getElementById('modal-body').innerHTML = '<div class="text-center text-slate-500 py-12">상세 정보를 불러오는 중...</div>';
   _updateModalNavButtons();
-  document.getElementById('detail-modal').style.display = 'flex';
-  document.body.style.overflow = 'hidden';
+  openDashboardModal('detail-modal');
 }
 
 async function openLiveModal(postId) {
@@ -2658,113 +2685,135 @@ function showModal(d, mode) {
   const titleEl = document.getElementById('modal-title');
   titleEl.textContent = `#${postId} — ${titleText}`;
   titleEl.title = titleEl.textContent;
-  
+
   const sub = [];
+  const httpUrl = value => typeof value === 'string' && /^https?:\/\/[^\s/?#\\]+(?:[/?#]\S*)?$/i.test(value.trim())
+    ? value.trim() : '';
+  const galleryId = String(d.gallery_id || '').trim();
+  // 구버전의 원글 주소 함수도 잘못된 글 번호로 링크를 만들지 않도록 호출 전에 확인한다.
+  const validPostId = typeof d.post_id === 'number' ? Number.isSafeInteger(d.post_id) && d.post_id > 0
+    : typeof d.post_id === 'string' && /^[0-9]+$/.test(d.post_id) && Number(d.post_id) > 0;
+  const sourceUrl = httpUrl(d.url) || (galleryId && validPostId
+    ? httpUrl(DashboardPresentation.resolveSourcePostUrl?.(d))
+      || `https://gall.dcinside.com/mgallery/board/view/?id=${encodeURIComponent(galleryId)}&no=${encodeURIComponent(postId)}`
+    : '');
   if (d.author) sub.push(escHtml(d.author));
   if (d.created_at) sub.push(escHtml(d.created_at));
-  if (d.url) sub.push(DashboardPresentation.safeLink(d.url, '원본 보기'));
+  if (sourceUrl) sub.push(`<span class="text-blue-400 font-semibold hover:underline">${DashboardPresentation.safeLink(sourceUrl, '원글 새 탭')}</span>`);
   document.getElementById('modal-subtitle').innerHTML = sub.join(' · ');
-  
-  let html = '';
-  
+
   // ─── 데이터 추출 ───
   const identity = isHistory ? (d.analysis_result?.identity || {}) : d;
-  const novel = isHistory ? (identity.novel_identity || {}) : (d.novel_identity || {});
+  const novel = identity.novel_identity || {};
   const analysis = isHistory ? (d.analysis_result?.analysis || {}) : (d.analysis || {});
-  const isRelevant = isHistory ? identity.is_relevant : d.is_relevant;
-  const confidence = isHistory ? (novel.confidence || '-') : (d.confidence || '-');
-  const officialTitle = isHistory ? (novel.official_title || '-') : (d.official_title || '-');
-  const discussionType = isHistory ? (identity.discussion_type || '-') : (d.discussion_type || '-');
-  const topicality = isHistory ? (identity.topicality || '-') : (d.topicality || '-');
-  const identityState = isHistory ? (identity.identity_state || null) : (d.identity_state || null);
-  const relevanceScope = isHistory ? (identity.relevance_scope || '-') : (d.relevance_scope || '-');
-  const subtype = isHistory ? (identity.subtype || '-') : (d.subtype || '-');
-  const workResolution = isHistory ? (identity.work_resolution || '-') : (d.work_resolution || '-');
-  const anchorType = isHistory ? (identity.anchor_type || '-') : (d.anchor_type || '-');
-  const anchorStrength = isHistory ? (identity.anchor_strength || '-') : (d.anchor_strength || '-');
-  const contextSources = isHistory ? (identity.context_sources || []) : (d.context_sources || []);
-  const consistencyFlags = isHistory ? (identity.consistency_flags || []) : (d.consistency_flags || []);
-  const titleCandidates = isHistory ? (identity.title_candidates || []) : (d.title_candidates || []);
-  const primaryWork = isHistory ? identity.primary_work : d.primary_work;
-  const mentionedWorks = isHistory ? (identity.mentioned_works || []) : (d.mentioned_works || []);
-  const futureWatchTarget = isHistory ? identity.future_watch_target : d.future_watch_target;
-  const comparisonTarget = isHistory ? identity.comparison_target : d.comparison_target;
-  const recommendationCandidates = isHistory ? (identity.recommendation_candidates || []) : (d.recommendation_candidates || []);
+  const confidence = (!isHistory && d.confidence) || novel.confidence || '-';
+  const discussionType = identity.discussion_type || '-';
+  const workResolution = identity.work_resolution;
+  const contextSources = identity.context_sources || [];
+  const consistencyFlags = identity.consistency_flags || [];
+  const titleCandidates = identity.title_candidates || [];
+  const primaryWork = identity.primary_work;
+  const mentionedWorks = identity.mentioned_works || [];
+  const futureWatchTarget = identity.future_watch_target;
+  const comparisonTarget = identity.comparison_target;
+  const recommendationCandidates = identity.recommendation_candidates || [];
   const displayWorkTitle = pickDisplayWorkTitle({
-    official_title: officialTitle === '-' ? null : officialTitle,
-    novel_identity: novel,
-    identity_state: isHistory ? (identity.identity_state || null) : (d.identity_state || null),
-    primary_work: primaryWork,
-    title_candidates: titleCandidates,
-    work_resolution: workResolution === '-' ? null : workResolution,
-    relevance_scope: relevanceScope === '-' ? null : relevanceScope,
-    anchor_type: anchorType === '-' ? null : anchorType,
-    anchor_strength: anchorStrength === '-' ? null : anchorStrength,
+    official_title: !isHistory && d.official_title !== '-' ? d.official_title : null,
+    novel_identity: novel, identity_state: identity.identity_state, work_resolution: workResolution,
   });
   const detailWarning = !isHistory ? String(d._detail_warning || '').trim() : '';
-  const slangInsight = isHistory ? identity.slang_insight : d.slang_insight;
-  const topicalityBadge = topicalityMeta(topicality === '-' ? null : topicality, isRelevant);
+  const slangInsight = identity.slang_insight;
+  const topicalityBadge = topicalityMeta(identity.topicality === '-' ? null : identity.topicality, identity.is_relevant);
+  const resolved = identity.identity_state === 'resolved_title' || workResolution === 'resolved';
+  const resolutionLabel = resolved ? '작품 확정' : workResolution === 'multi_work' ? '복수 작품'
+    : workResolution === 'none' ? '대상 작품 없음' : '작품 미확정';
+  const workUrl = httpUrl(novel.heretic_url || d.heretic_url);
+  const showWorkUrl = resolved && !!workUrl;
+  const comments = Array.isArray(d.comments) ? d.comments : null;
+  const blocks = Array.isArray(d.content_blocks) ? d.content_blocks : [];
+  const countOr = (value, fallback) => Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+  const commentCount = countOr(d.comment_count, comments?.length ?? null);
+  const commentLabel = commentCount === null ? '댓글 수 미확인' : `댓글 ${commentCount}개`;
+  const imageCount = countOr(d.image_count, (Array.isArray(d.image_urls) && d.image_urls.length)
+    || blocks.filter(b => b?.type === 'image').length);
+
+  // URL은 데이터 속성으로 전달해 클릭 코드와 분리한다.
+  const urlCard = (label, url, emptyText) => {
+    const escapedUrl = escHtml(url);
+    const row = url
+      ? `<a class="url-link" href="${escapedUrl}" title="${escapedUrl}" target="_blank" rel="noopener noreferrer">${escapedUrl}</a>
+         <button type="button" class="copy-url-btn" data-url="${escapedUrl}" aria-label="${escHtml(label)} 복사"
+           aria-live="polite" onclick="copyTextToClipboard(this, this.dataset.url)">복사</button>`
+      : `<span class="text-xs text-slate-500">${escHtml(emptyText)}</span>`;
+    return `<div class="url-card"><div class="url-card-label">${escHtml(label)}</div>
+      <div class="url-card-row">${row}</div></div>`;
+  };
+  const relevanceBadge = `<span class="px-2 py-0.5 rounded ${escHtml(topicalityBadge.cls)} text-xs font-medium">${escHtml(topicalityBadge.label)}</span>`;
+  let html = `<div class="work-banner">
+    <div class="work-banner-head">
+      <div class="work-banner-title">
+        <span class="text-xs text-slate-500">소설명</span> <strong>${escHtml(displayWorkTitle)}</strong>
+        ${relevanceBadge}
+        <span class="px-2 py-0.5 rounded text-xs ${escHtml(confBadge(confidence))}">신뢰도 ${escHtml(confidence)}</span>
+        <span class="px-2 py-0.5 rounded text-xs ${resolved ? 'badge-high' : 'badge-noise'}">${escHtml(resolutionLabel)}</span>
+      </div>
+      <div class="work-banner-meta">
+        <span class="meta-pill">작성자 ${escHtml(d.author || '미기록')}</span>
+        <span class="meta-pill">작성일시 ${escHtml(d.created_at || '미기록')}</span>
+        <span class="meta-pill${commentCount === 0 ? ' warning' : ''}">${escHtml(commentLabel)}</span>
+        <span class="meta-pill">이미지 ${escHtml(imageCount)}장</span>
+      </div>
+    </div>
+    <div class="work-banner-urls">
+      ${urlCard('작품 URL', showWorkUrl ? workUrl : '', resolved ? '작품 URL 미기록' : resolutionLabel)}
+      ${urlCard('원글 URL', sourceUrl, '원글 주소 정보 없음')}
+    </div>
+  </div>`;
 
   if (detailWarning) {
     html += `<div class="detail-section">`;
     html += `<div class="detail-block detail-warning">${escHtml(detailWarning)}</div>`;
     html += `</div>`;
   }
-  
-  // 원문은 사유 뒤에 배치해 판정부터 읽도록 한다.
-  const originalStart = html.length;
-  // ━━━ ① 원본 게시글 정보 ━━━
+
+  // 구버전은 판정 사유와 메모를 설명에 함께 반환한다.
+  const splitDiagnostics = typeof DashboardPresentation.renderDiagnostics === 'function';
+  html += splitDiagnostics
+    ? DashboardPresentation.renderExplanation(identity, analysis, d.analysis_notes, { includeDiagnostics: false })
+    : DashboardPresentation.renderExplanation(identity, analysis, d.analysis_notes);
+
+  html += '<details class="source-record detail-section" open><summary>원본 게시글과 댓글</summary>';
+  html += `<div class="detail-section"><h3 class="detail-section-title break-words">#${escHtml(postId)} · ${escHtml(titleText)}</h3>`;
+  const contentLines = Array.isArray(d.content) ? d.content : typeof d.content === 'string' ? [d.content] : [];
+  const content = contentLines.length ? contentLines : blocks.filter(b => b?.type === 'text');
+  const bodyText = content.map(line => typeof line === 'string' ? line : line?.text || '').join('\n');
+  html += `<div class="detail-block">${escHtml(bodyText || '저장된 본문이 없습니다.')}</div></div>`;
+  html += `<h3 class="detail-section-title">${escHtml(commentLabel)}</h3>`;
+  if (commentCount === 0) {
+    html += '<p class="detail-block detail-warning">이 실행 입력에는 댓글이 포함되지 않았습니다 (0건)</p>';
+  } else if (comments?.length) {
+    html += '<ol class="detail-block">' + comments.map((comment, index) => {
+      const text = typeof comment === 'string' ? comment : comment?.content ?? comment?.text ?? JSON.stringify(comment);
+      const label = [`#${comment?.comment_id ?? index + 1}`, comment?.author, comment?.created_at,
+        comment?.reply_to_comment_id ? `#${comment.reply_to_comment_id}에 대한 답글` : ''].filter(Boolean).join(' · ');
+      return `<li class="mb-2"><strong>${escHtml(label)}</strong><br>${escHtml(text)}</li>`;
+    }).join('') + '</ol>';
+  } else {
+    html += '<p class="detail-block">저장된 댓글 내용이 없습니다.</p>';
+  }
+  html += '</details>';
+
+  html += '<details class="tech-diagnostics"><summary>기술 진단 · 판정 결과와 상세 기록</summary>';
   html += `<div class="detail-section">`;
-  html += `<div class="detail-section-title">원본 게시글</div>`;
-  html += `<div class="detail-grid">`;
-  html += dkv('게시글 ID', escHtml(postId));
-  html += dkv('제목', `<span class="detail-primary font-medium">${escHtml(titleText)}</span>`);
-  if (d.author) html += dkv('작성자', escHtml(d.author));
-  if (d.created_at) html += dkv('작성일', escHtml(d.created_at));
-  html += `</div></div>`;
-  
-  // 게시글 내용
-  const contentLines = d.content;
-  if (contentLines && contentLines.length) {
-    html += `<div class="detail-section">`;
-    html += `<div class="detail-section-title">게시글 내용 <span class="text-xs text-slate-500 font-normal">(${contentLines.length}줄)</span></div>`;
-    // 긴 본문도 높이를 자르지 않고 모두 보여 준다.
-    html += `<div class="detail-block">${contentLines.map(l => escHtml(typeof l === 'string' ? l : '')).join('\n')}</div>`;
-    html += `</div>`;
-  }
-
-  // 댓글
-  const comments = d.comments;
-  if (comments && comments.length) {
-    html += `<div class="detail-section">`;
-    html += `<div class="detail-section-title">댓글 <span class="text-xs text-slate-500 font-normal">(${comments.length}개)</span></div>`;
-    html += `<div class="detail-block">${comments.map(c => escHtml(typeof c === 'string' ? c : JSON.stringify(c))).join('\n')}</div>`;
-    html += `</div>`;
-  }
-  
-  const originalHtml = html.slice(originalStart);
-  html = html.slice(0, originalStart);
-
-  // 확정 URL의 기존 노출 조건을 유지하고 작품명 바로 아래에서 판정과 증강 내용을 읽는다.
-  const workUrl = novel.heretic_url || d.heretic_url || null;
-  const showWorkUrl = (identityState === 'resolved_title' || workResolution === 'resolved') && !!workUrl;
-  html += '<div class="work-banner">';
-  html += dkv('소설명', `<strong>${escHtml(displayWorkTitle)}</strong>`);
-  if (showWorkUrl) html += dkv('작품 URL', DashboardPresentation.safeLink(workUrl));
-  html += '</div>';
-  html += DashboardPresentation.renderExplanation(identity, analysis, d.analysis_notes);
-
-  // ━━━ ② 판정 결과 ━━━
-  html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px;">`;
   html += `<div class="detail-section-title">판정 결과</div>`;
   html += `<div class="detail-grid">`;
-  html += dkv('주제 관련성', `<span class="px-2 py-0.5 rounded ${topicalityBadge.cls} text-xs font-medium">${escHtml(topicalityBadge.label)}</span>`);
-  html += dkv('세부 분류', escHtml(enumLabel(subtype === '-' ? null : subtype, SUBTYPE_LABELS)));
-  html += dkv('작품 식별', escHtml(enumLabel(workResolution === '-' ? null : workResolution, WORK_RESOLUTION_LABELS)));
-  html += dkv('신뢰도', `<span class="px-1.5 py-0.5 rounded text-xs ${confBadge(confidence)}">${escHtml(confidence)}</span>`);
+  html += dkv('주제 관련성', relevanceBadge);
+  html += dkv('세부 분류', escHtml(enumLabel(identity.subtype, SUBTYPE_LABELS)));
+  html += dkv('작품 식별', escHtml(enumLabel(workResolution, WORK_RESOLUTION_LABELS)));
+  html += dkv('신뢰도', `<span class="px-1.5 py-0.5 rounded text-xs ${escHtml(confBadge(confidence))}">${escHtml(confidence)}</span>`);
   html += dkv('토론 유형', escHtml(discussionType));
-  html += dkv('작품 단서', escHtml(`${enumLabel(anchorType === '-' ? null : anchorType, ANCHOR_TYPE_LABELS)} / ${enumLabel(anchorStrength === '-' ? null : anchorStrength, ANCHOR_STRENGTH_LABELS)}`));
-  if (Number.isFinite(d.elapsed)) html += dkv('소요 시간', d.elapsed.toFixed(1) + 's');
+  html += dkv('작품 단서', escHtml(`${enumLabel(identity.anchor_type, ANCHOR_TYPE_LABELS)} / ${enumLabel(identity.anchor_strength, ANCHOR_STRENGTH_LABELS)}`));
+  if (Number.isFinite(d.elapsed)) html += dkv('소요 시간', escHtml(d.elapsed.toFixed(1) + 's'));
   const tu = d.token_usage;
   if (tu && typeof tu === 'object') {
     const tokenText = value => value === null ? 'null · 산정값 없음' : value === undefined ? '미기록' : fmtNum(value);
@@ -2773,6 +2822,7 @@ function showModal(d, mode) {
   html += `</div></div>`;
 
   html += DashboardPresentation.renderIdentity(identity, { includeImages: false });
+  if (splitDiagnostics) html += DashboardPresentation.renderDiagnostics(identity, analysis, d.analysis_notes);
   if (contextSources.length || consistencyFlags.length) {
     html += `<div class="detail-section">`;
     html += `<div class="detail-section-title">판정에 사용한 정보</div>`;
@@ -2795,7 +2845,7 @@ function showModal(d, mode) {
     html += `</div></div>`;
   }
   
-  // ━━━ ④ 분석 상세 ━━━
+  // 분석 상세
   const extras = [];
   if (slangInsight) {
     extras.push(dkv(slangInsightDetailLabel(slangInsight), renderSlangInsightDetail(slangInsight)));
@@ -2822,13 +2872,12 @@ function showModal(d, mode) {
   html += DashboardPresentation.renderCandidateSemanticsCapture(d.run_meta?.candidate_reranker_semantics_capture);
   html += DashboardPresentation.renderCommunityKnowledge(d.run_meta?.community_knowledge_readback);
   html += DashboardPresentation.renderRunContext(d);
-  html += `<details class="source-record detail-section" open><summary>원본 게시글과 댓글</summary>${originalHtml}</details>`;
 
-  // ━━━ ⑤ 실행 흐름 ━━━
+  // 실행 흐름
   const fl = d.flow_log;
-  if (fl && fl.length) {
+  if (Array.isArray(fl) && fl.length) {
     html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px;">`;
-    html += `<div class="detail-section-title">실행 타임라인 <span class="text-xs text-slate-500 font-normal">(${fl.length}단계${d.flow_dropped ? `, 앞 ${escHtml(d.flow_dropped)}단계 생략` : ''})</span></div>`;
+    html += `<div class="detail-section-title">실행 타임라인 <span class="text-xs text-slate-500 font-normal">(${escHtml(fl.length)}단계${d.flow_dropped ? `, 앞 ${escHtml(d.flow_dropped)}단계 생략` : ''})</span></div>`;
     html += `<div class="flex flex-wrap items-center gap-1">`;
     fl.forEach((f, i) => {
       if (i > 0) {
@@ -2839,58 +2888,87 @@ function showModal(d, mode) {
         }
       }
       const cls = f.recall ? 'recall' : 'normal';
-      html += `<span class="flow-step ${cls}" title="${escHtml(f.reason||'')}">${escHtml(STEP_LABELS[f.expert]||f.expert)}</span>`;
+      html += `<span class="flow-step ${escHtml(cls)}" title="${escHtml(f.reason||'')}">${escHtml(STEP_LABELS[f.expert]||f.expert)}</span>`;
       if (f.recall && f.reason) {
         html += `<span class="flow-reason">(${escHtml(f.reason)})</span>`;
       }
     });
     html += `</div></div>`;
   }
-  
-  // ━━━ ⑥ 처리 로그 보기 버튼 ━━━
-  html += `<div class="detail-section" style="border-top:1px solid rgba(71,85,105,.3); padding-top:16px; text-align:center;">`;
+  html += '</details>';
+
+  html += '<div class="text-center">';
   html += isHistory
-    ? '<button onclick="openHistoryRunLog()" class="detail-log-button">게시글 처리 로그 보기</button>'
-    : `<button onclick="openPostLog(${/^\d+$/.test(postId) ? postId : 'null'})" class="detail-log-button">처리 로그 보기</button>`;
-  html += `</div>`;
-  
-  document.getElementById('modal-body').innerHTML = html;
-  document.getElementById('modal-body').scrollTop = 0;
-  document.getElementById('detail-modal').style.display = 'flex';
-  document.body.style.overflow = 'hidden';
+    ? '<button type="button" onclick="openHistoryRunLog()" class="detail-log-button">이 게시글 처리 로그 보기</button>'
+    : `<button type="button" onclick="openPostLog(${/^\d+$/.test(postId) ? escHtml(postId) : 'null'})" class="detail-log-button">이 게시글 처리 로그 보기</button>`;
+  html += '</div>';
+
+  const modalBody = document.getElementById('modal-body');
+  modalBody.innerHTML = html;
+  if (!splitDiagnostics) {
+    // 이전 버전이 설명 끝에 붙인 사유 원문과 분석 메모도 기술 진단에 넣는다.
+    const diagnostics = modalBody.querySelector?.('.tech-diagnostics');
+    if (diagnostics) {
+      modalBody.querySelectorAll(':scope > .raw-record, :scope > section.detail-section:not(.analysis-card)')
+        .forEach(record => diagnostics.append(record));
+      modalBody.querySelectorAll('.raw-record[open]').forEach(record => { record.open = false; });
+    }
+  }
+  modalBody.scrollTop = 0;
+  if (document.getElementById('detail-modal').style.display === 'none') openDashboardModal('detail-modal');
 }
 
 function closeModal() {
   historyModalVersion++;
   modalHistoryRunKey = '';
-  document.getElementById('detail-modal').style.display = 'none';
-  document.body.style.overflow = '';
+  hideDashboardModal('detail-modal');
   _modalCurrentData = null;
   _modalNav = { ids: [], index: -1, mode: 'live' };
 }
 
-// ESC로 닫기 + ←/→로 이전/다음 게시글
+// 접힌 진단 항목과 로그 보기 모드에 따라 탭으로 이동할 수 있는 요소가 달라진다.
+function trapModalTab(modal, event) {
+  const controls = Array.from(modal.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex]'))
+    .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length
+      && getComputedStyle(el).visibility === 'visible');
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  if (!first) {
+    event.preventDefault();
+    return;
+  }
+  if (!modal.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
+
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    if (document.getElementById('log-modal').style.display !== 'none') {
-      closeLogModal();
-    } else {
-      closeModal();
+  if (e.defaultPrevented || e.isComposing) return;
+  const log = document.getElementById('log-modal');
+  const detail = document.getElementById('detail-modal');
+  const modal = log.style.display === 'flex' ? log : detail.style.display === 'flex' ? detail : null;
+  if (!modal) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr.row-clickable')) {
+      e.preventDefault();
+      if (!e.repeat) e.target.click();
     }
     return;
   }
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    // 상세 모달이 열려 있고 로그 모달이 닫혀 있을 때만
-    const detailOpen = document.getElementById('detail-modal').style.display !== 'none'
-      && document.getElementById('detail-modal').style.display !== '';
-    const logOpen = document.getElementById('log-modal').style.display !== 'none'
-      && document.getElementById('log-modal').style.display !== '';
-    const target = e.target;
-    const tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
-    if (detailOpen && !logOpen && tag !== 'input' && tag !== 'textarea') {
-      e.preventDefault();
-      navModal(e.key === 'ArrowLeft' ? -1 : 1);
-    }
+  if (e.key === 'Tab') {
+    trapModalTab(modal, e);
+    return;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (modal === log) closeLogModal();
+    else closeModal();
+    return;
+  }
+  if (modal === detail && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      && !e.target.matches('input, textarea, select') && !e.target.isContentEditable) {
+    e.preventDefault();
+    navModal(e.key === 'ArrowLeft' ? -1 : 1);
   }
 });
 
@@ -2944,6 +3022,41 @@ function downloadLogJson() {
   }
 }
 
+// 상세에서 로그를 열거나 이전·다음 글로 이동해도 각 창을 처음 연 요소를 보존한다.
+const modalOpeners = new WeakMap();
+function openDashboardModal(id) {
+  const modal = document.getElementById(id);
+  const active = document.activeElement;
+  if (modal.style.display !== 'flex') {
+    modalOpeners.set(modal, active);
+    modal.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+  } else if (active && !active.disabled && modal.contains(active)) {
+    return;
+  }
+  modal.querySelector('.modal-close').focus?.({ preventScroll: true });
+}
+
+function hideDashboardModal(id) {
+  const modal = document.getElementById(id);
+  modal.style.display = 'none';
+  const detail = document.getElementById('detail-modal');
+  if (detail.style.display !== 'flex') document.body.style.overflow = '';
+  let opener = modalOpeners.get(modal);
+  modalOpeners.delete(modal);
+  // 목록 갱신이 행을 교체했으면 원래 표에서 같은 게시글을 다시 찾는다.
+  if (opener && !opener.isConnected) {
+    if (detail.style.display === 'flex') {
+      opener = detail.querySelector('.modal-close');
+    } else {
+      const table = _modalNav.mode === 'history' ? 'history-results-body' : 'results-body';
+      opener = document.querySelector(`#${table} [data-post-id="${CSS.escape(opener.dataset.postId)}"]`)
+        || document.getElementById('main-content');
+    }
+  }
+  opener?.focus();
+}
+
 async function openPostLog(postId, preferFile = false, runKey = '', historyPostLog = false) {
   const requestId = ++_logRequestId;
   const numericPostId = Number.isSafeInteger(Number(postId)) && Number(postId) > 0 ? Number(postId) : null;
@@ -2963,8 +3076,7 @@ async function openPostLog(postId, preferFile = false, runKey = '', historyPostL
   countEl.textContent = '';
   body.innerHTML = '<div style="padding:40px;text-align:center;color:var(--muted)">로그를 불러오는 중입니다.</div>';
   
-  document.getElementById('log-modal').style.display = 'flex';
-  document.body.style.overflow = 'hidden';
+  openDashboardModal('log-modal');
   
   clearTimeout(_logSearchTimer);
   _logRawLines = [];
@@ -3193,8 +3305,7 @@ function closeLogModal() {
   clearTimeout(_logSearchTimer);
   _logRecords = [];
   _logParsedSource = null;
-  document.getElementById('log-modal').style.display = 'none';
-  if (document.getElementById('detail-modal').style.display !== 'flex') document.body.style.overflow = '';
+  hideDashboardModal('log-modal');
   _logRawLines = [];
   setLogExport(null);
 }
@@ -3543,9 +3654,17 @@ async function loadHistoryList() {
       + (runs.length ? runs.map(DashboardPresentation.renderHistoryRun).join('')
         : '<div class="text-sm text-slate-500">과거 실행 기록이 없습니다</div>');
     container.querySelectorAll('[data-run-key]').forEach(button => {
+      button.setAttribute('aria-controls', 'history-detail');
+      if (historyFileName && button.dataset.runKey === historyFileName) selectHistoryCard(button);
       button.addEventListener('click', () => {
         const run = historyRunItems.get(button.dataset.runKey);
-        if (run) loadHistoryDetail(button.dataset.runKey, run.log_file || '');
+        if (!run) return;
+        selectHistoryCard(button);
+        loadHistoryDetail(button.dataset.runKey, run.log_file || '');
+        const detail = document.getElementById('history-detail');
+        detail.focus({ preventScroll: true });
+        const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        detail.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
       });
     });
   } catch (err) {
@@ -3564,10 +3683,9 @@ function renderHistoryResults() {
     const conf = d.confidence || '-';
     const dtype = d.discussion_type || '-';
     const rowNum = historyCurrentPage * HISTORY_PAGE_SIZE + i + 1;
-    const safePostId = Number.isSafeInteger(Number(d.post_id)) ? Number(d.post_id) : null;
-    const rowClick = safePostId !== null ? ` onclick="openHistoryModal(${safePostId})"` : '';
+    const rowClick = resultRowAction(d.post_id, 'history');
     return `
-      <tr class="border-t border-slate-700/50 row-clickable"${rowClick}>
+      <tr class="border-t border-slate-700/50${rowClick ? ' row-clickable' : ''}"${rowClick}>
         <td class="py-2 px-2 text-slate-400">${rowNum}</td>
         <td class="py-2 px-2">${escHtml(String(d.post_id ?? '-'))}</td>
         <td class="py-2 px-2 max-w-[260px] truncate" title="${escHtml(title)}">${escHtml(title.slice(0, 60))}</td>
@@ -3660,6 +3778,19 @@ function closeHistoryDetail() {
   historyTotalResults = 0;
   document.getElementById('history-results-body').innerHTML = '';
   updateHistoryPager();
+  selectHistoryCard(null);
+}
+
+function selectHistoryCard(button) {
+  const previous = document.getElementById('history-list').querySelector?.('.history-run-card.is-selected');
+  previous?.classList.remove('is-selected');
+  previous?.removeAttribute('aria-current');
+  if (button) {
+    button.classList.add('is-selected');
+    button.setAttribute('aria-current', 'true');
+  } else {
+    previous?.focus();
+  }
 }
 
 // ─── Helpers ────────────────────────────────────

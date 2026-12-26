@@ -4,6 +4,70 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ui = require('../src/llm_batch/monitor/static/presentation.js');
 
+// 렌더링한 HTML에서 해당 클래스의 요소를 모두 찾는다. 속성 순서와 open 유무에 관계없이 짝이 맞는 닫는 태그까지 읽는다.
+// open="false"도 브라우저에서는 열린 상태이므로 속성이 있으면 열린 것으로 센다.
+function elementsByClass(html, className) {
+  const found = [];
+  for (const match of html.matchAll(/<([a-z][\w-]*)((?:\s[^<>]*)?)>/g)) {
+    const classes = match[2].match(/\sclass="([^"]*)"/)?.[1].split(/\s+/) || [];
+    if (!classes.includes(className)) continue;
+    const contentStart = match.index + match[0].length;
+    const tags = new RegExp('<(/?)' + match[1] + '(?:\\s[^<>]*)?>', 'g');
+    tags.lastIndex = contentStart;
+    let depth = 1, contentEnd = contentStart, end = contentStart;
+    for (let tag; depth && (tag = tags.exec(html));) {
+      depth += tag[1] ? -1 : 1;
+      contentEnd = tag.index;
+      end = tags.lastIndex;
+    }
+    assert.equal(depth, 0, className + ' 닫는 태그 누락');
+    found.push({ start: match.index, end, inner: html.slice(contentStart, contentEnd),
+      open: /\sopen(?=[\s=]|$)/.test(match[2].replace(/"[^"]*"/g, '""')) });
+  }
+  return found;
+}
+
+function countOf(html, text) {
+  return html.split(text).length - 1;
+}
+
+// 접어 둔 원문·JSON을 빼고 처음부터 화면에 보이는 부분만 남긴다.
+function withoutRawRecords(html) {
+  let visible = '', at = 0;
+  for (const record of elementsByClass(html, 'raw-record')) {
+    if (record.start < at) continue;  // 다른 원문 안에 든 원문은 이미 뺐다.
+    visible += html.slice(at, record.start);
+    at = record.end;
+  }
+  return visible + html.slice(at);
+}
+
+// 속성 없는 같은 모양의 칩·문단에서 글자만 순서대로 읽는다.
+function textsByClass(html, className) {
+  return elementsByClass(html, className).map(element => element.inner);
+}
+
+// 식별 카드와 증강 카드를 제목 문구가 아니라 클래스로 나눈다.
+function analysisCards(html) {
+  const cards = elementsByClass(html, 'analysis-card'), aug = elementsByClass(html, 'analysis-card-aug');
+  assert.equal(cards.length, 2);
+  assert.equal(aug.length, 1);
+  assert.equal(aug[0].start, cards[1].start);
+  return { identity: cards[0].inner, aug: aug[0].inner };
+}
+
+// 요약과 구조화 진단 원본 JSON을 나눈다. 경계가 정확히 하나가 아니면 원본을 요약으로 잘못 검사할 수 있으므로 실패한다.
+function splitStructuredRecord(html) {
+  const records = elementsByClass(html, 'raw-record')
+    .filter(record => record.inner.startsWith('<summary>구조화 진단 원본 · JSON</summary>'));
+  assert.equal(records.length, 1, '구조화 진단 원본 경계 ' + records.length + '개');
+  return { structured: html.slice(0, records[0].start), raw: records[0].inner, open: records[0].open };
+}
+
+// 원글 주소를 만들 수 없는 글 번호. 문자열로 바꾸면 숫자처럼 보이는 값도 포함한다.
+const invalidPostIds = ['obj', true, false, -1, 0, '-1', '0', '000', '', ' ', '12a', '1e3', '0x10', '１２', 1.5, NaN, Infinity,
+  2 ** 53, [12], { no: 12 }, null, undefined];
+
 function nativeViewFixture(guard = 'PUBLISH') {
   const sha = 'a'.repeat(64), scope = 'b'.repeat(64);
   const flags = {public_apply: false, publication_authority: false, central_db_write: false,
@@ -502,7 +566,13 @@ test('현재 한 줄 사유를 구역과 항목으로 나누고 OCR·검색 참�
   const html = ui.renderReason(reason);
   assert.match(html, /웹소설 관련 여부/);
   assert.match(html, />false</);
-  assert.match(html, /<details class="raw-record" open><summary>판정 사유 원문<\/summary>/);
+  // 구역 카드는 바로 읽히고, 같은 내용인 원문은 하나만 접어 둔다.
+  const records = elementsByClass(html, 'raw-record');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].open, false);
+  assert.equal(records[0].inner, '<summary>판정 사유 원문</summary><pre>' + ui.safeLink('', reason) + '</pre>');
+  assert.match(withoutRawRecords(html), /본문 요약<\/dt><dd>\[이미지 OCR\] 제목 \[E001\]/);
+  assert.equal(elementsByClass(ui.renderReason(reason, { raw: false }), 'raw-record').length, 0);
 });
 
 test('알 수 없는 독립 구역과 구형 자유 서술 사유를 누락하지 않는다', () => {
@@ -841,11 +911,29 @@ test('사유와 메모를 동시에 보존하고 구형 notes-only·긴 메모�
   const old = ui.renderExplanation({}, {}, '과거 메모');
   assert.match(old, /저장된 판정 사유가 없습니다/);
   assert.match(old, /과거 메모/);
-  // 긴 메모와 긴 사유 구역도 접지 않는다. 판정 사유 원문은 열린 상태로 둔다.
+  // 근거 14개는 접지 않고 모두 보여 준다. 판정 사유 원문과 메모는 접어 두되 끝까지 남긴다.
   const long = ui.renderExplanation({ reason: ['[판정 요약]', ...Array.from({ length: 14 }, (_, i) => `- 근거${i}: 값${i}`)].join('\n') }, { notes: '가'.repeat(1001) });
-  assert.ok(long.includes('가'.repeat(1001)));
-  assert.match(long, /근거13<\/dt><dd>값13/);
-  assert.doesNotMatch(long, /<details(?![^>]*\bopen\b)|펼치기/);
+  const visible = withoutRawRecords(long);
+  for (let i = 0; i < 14; i++) assert.ok(visible.includes(`근거${i}</dt><dd>값${i}</dd>`), String(i));
+  assert.doesNotMatch(visible, /<details|펼치기|가가/);
+  const records = elementsByClass(long, 'raw-record');
+  assert.deepEqual(records.map(record => [record.inner.match(/^<summary>([^<]*)/)[1], record.open]),
+    [['판정 사유 원문', false], ['분석 메모', false]]);
+  assert.match(records[0].inner, /- 근거13: 값13<\/pre>$/);
+  assert.equal(records[1].inner, '<summary>분석 메모</summary><pre>' + '가'.repeat(1001) + '</pre>');
+});
+
+test('판정 사유 원문과 메모를 기술 진단에 따로 배치해도 빠지거나 겹치지 않는다', () => {
+  const identity = { reason: '사유 <b>원문</b>' }, analysis = { notes: '별도 메모' };
+  const cards = ui.renderExplanation(identity, analysis, undefined, { includeDiagnostics: false });
+  const diagnostics = ui.renderDiagnostics(identity, analysis);
+  assert.equal(elementsByClass(cards, 'raw-record').length, 0);
+  assert.doesNotMatch(cards, /별도 메모/);
+  assert.deepEqual(elementsByClass(diagnostics, 'raw-record').map(record => record.open), [false, false]);
+  assert.match(diagnostics, /사유 &lt;b&gt;원문&lt;\/b&gt;[\s\S]*별도 메모/);
+  // 옵션 없이 부르는 구형 화면에는 예전처럼 한 번에 반환한다.
+  assert.equal(ui.renderExplanation(identity, analysis), cards + diagnostics);
+  assert.equal(ui.renderDiagnostics({}, {}), '');
 });
 
 test('증강 분석·이미지별 제목, OCR, 화면 요약과 중첩 값은 HTML로 해석되지 않는다', () => {
@@ -888,22 +976,157 @@ test('증강 전용 관측 유형과 분석 공통 필드를 구분하고 실패
   assert.match(fallback,/증강 내용 분석 미기록/);
 });
 
-test('기존 1만 건·Wave 50의 UEV 메모에서 기록된 값만 두 카드에 표시한다', () => {
+test('기존 1만 건·Wave 50의 UEV 메모는 원문 대조를 식별 카드에, 담화 역할과 핵심 주제를 증강 카드에 한 번씩 표시한다', () => {
   const notes = 'hybrid_m3 elapsed=3s; uev_discourse=primary_story; uev_topic=방탈출 속 이준; uev_compare=글:방탈출 | 공식:괴담 동아리; uev_confirmed';
   for (const result of [ui.renderExplanation({}, {notes}), ui.renderExplanation({}, {}, notes)]) {
-    const [reason, aug] = result.split('Pickvel 증강 분석');
-    assert.match(reason, /원문과 공식 정보 대조.*글:방탈출 \| 공식:괴담 동아리/);
-    for (const card of [reason, aug.split('분석 메모')[0]]) {
-      assert.match(card, /작품 내용·장면 논의/);
-      assert.match(card, /방탈출 속 이준/);
-      assert.doesNotMatch(card, /uev_confirmed|elapsed=|소재·키워드|언급 인물|스포일러|첫 화 배지/);
-    }
+    const cards = analysisCards(result), visible = withoutRawRecords(result);
+    assert.match(cards.identity, /원문과 공식 정보 대조<\/dt><dd>글:방탈출 \| 공식:괴담 동아리<\/dd>/);
+    assert.doesNotMatch(cards.identity, /담화 역할|작품 내용·장면 논의|핵심 주제|방탈출 속 이준/);
+    assert.match(cards.aug, /담화 역할 · 작품 내용·장면 논의/);
+    assert.match(cards.aug, /<h4>핵심 주제 요약<\/h4><p class="rationale-prose">방탈출 속 이준<\/p>/);
+    assert.doesNotMatch(cards.aug, /원문과 공식 정보 대조|글:방탈출/);
+    // 접어 둔 메모 원문을 빼면 세 값은 화면 전체에서 한 번씩만 나온다.
+    for (const text of ['글:방탈출 | 공식:괴담 동아리', '작품 내용·장면 논의', '방탈출 속 이준']) assert.equal(countOf(visible, text), 1, text);
+    assert.doesNotMatch(visible, /uev_|elapsed=|소재 · 설정|등장인물|스포일러|첫 화 배지/);
+    assert.ok(elementsByClass(result, 'raw-record').some(record => record.inner.includes(notes)));
   }
   assert.match(ui.renderExplanation({reason_lines:['uev_discourse=primary_work_meta']}), /연재·휴재·플랫폼 메타/);
   assert.match(ui.renderExplanation({discussion_type:'general'}, {micro_tags:[], sentiment_profile:{}}), /증강 내용 분석 미기록/);
   for (const analysis of [{micro_tags:['소재']}, {sentiment_profile:{sentiment:'중립'}}]) {
     assert.doesNotMatch(ui.renderExplanation({}, analysis), /증강 내용 분석 미기록/);
   }
+});
+
+test('식별 근거의 후보 번호는 단일 확정작만 작품명으로 바꾸고 복수·미확정 후보는 번호로 구별한다', () => {
+  const title = '별의 등대';
+  const prose = (reason, identity, analysis) =>
+    textsByClass(analysisCards(ui.renderExplanation({ ...identity, reason }, analysis)).identity, 'rationale-prose').join('\n');
+  const resolved = { identity_state: 'resolved_title', work_resolution: 'resolved', novel_identity: { official_title: title } };
+  const unresolved = { ...resolved, identity_state: 'unresolved_title', work_resolution: 'unresolved' };
+  for (const [reason, expected] of [
+    ['c1이 원문과 일치한다', '「별의 등대」(c1)이 원문과 일치한다'],
+    ['후보 c12를 채택했다. c12의 작가도 같다', '후보 「별의 등대」(c12)를 채택했다. 「별의 등대」(c12)의 작가도 같다'],
+    // 기호가 둘 이상이면 어느 쪽이 확정작인지 모르므로 작품명을 붙이지 않는다.
+    ['c1과 후보 c2를 비교하고 c10은 제외했다', '1번 후보(c1)과 2번 후보(c2)를 비교하고 10번 후보(c10)은 제외했다'],
+  ]) assert.equal(prose(reason, resolved), expected);
+  // 미확정 행에 후보 제목이 저장되어 있어도 확정 작품명처럼 쓰지 않는다.
+  assert.equal(prose('c1이 유력하지만 후보 c2도 남는다', unresolved), '1번 후보(c1)이 유력하지만 2번 후보(c2)도 남는다');
+  assert.equal(prose('후보 c1이 유력하다', unresolved), '1번 후보(c1)이 유력하다');
+  assert.equal(prose('후보 c1이 유력하다', { ...resolved, novel_identity: { official_title: '-' } }), '1번 후보(c1)이 유력하다');
+  // 다른 낱말의 일부, 원문에 나온 대문자 표기, 범위를 벗어난 번호는 그대로 둔다.
+  const literal = 'abc1 c1_meta c1a xc2 C4 c0 c01 c100';
+  for (const identity of [resolved, unresolved]) assert.equal(prose(literal, identity), literal);
+  assert.equal(prose('abc1과 c1_meta는 두고 c1만 바꾼다', resolved), 'abc1과 c1_meta는 두고 「별의 등대」(c1)만 바꾼다');
+  // 작품명에 치환 기호나 태그가 있어도 문자 그대로 표시한다.
+  assert.equal(prose('c1 일치', { ...resolved, novel_identity: { official_title: "$& $1 <b>별</b>" } }), '「$&amp; $1 &lt;b&gt;별&lt;/b&gt;」(c1) 일치');
+});
+
+test('후보 번호 치환은 구역으로 나눈 사유와 근거 전용 필드에도 적용하고 원문·인용·입력은 바꾸지 않는다', () => {
+  const identity = { identity_state: 'resolved_title', novel_identity: { official_title: '별의 등대' },
+    reason: '[판정 요약] - 채택: c1 일치 [최종 종합] - 결론: 후보 c1 확정', evidence: { source_text: '댓글의 c1 표기' } };
+  const analysis = { notes: '메모의 c1' }, before = JSON.stringify([identity, analysis]);
+  const result = ui.renderExplanation(identity, analysis), card = analysisCards(result).identity;
+  assert.match(card, /<dt title="채택">채택<\/dt><dd>「별의 등대」\(c1\) 일치<\/dd>/);
+  assert.match(card, /<dd>후보 「별의 등대」\(c1\) 확정<\/dd>/);
+  assert.match(card, /원문 인용<\/dt><dd>댓글의 c1 표기<\/dd>/);
+  assert.deepEqual(textsByClass(result, 'raw-record'), ['<summary>판정 사유 원문</summary><pre>' + identity.reason + '</pre>',
+    '<summary>분석 메모</summary><pre>메모의 c1</pre>']);
+  // 근거 전용 필드가 있으면 구형 사유 대신 문단으로 보여 주고, 구형 사유는 접어 둔 원문에만 남긴다.
+  const augmented = { ...analysis, community_augmentation: { identification_rationale: '작가 표기가 같다.\n c1만 조건에 맞는다. <script>bad()</script>' } };
+  const next = ui.renderExplanation(identity, augmented), cards = analysisCards(next);
+  assert.deepEqual(textsByClass(cards.identity, 'rationale-prose'),
+    ['작가 표기가 같다.', '「별의 등대」(c1)만 조건에 맞는다. &lt;script&gt;bad()&lt;/script&gt;']);
+  assert.doesNotMatch(cards.identity, /채택|최종 종합|판정 요약/);
+  assert.doesNotMatch(cards.aug, /작가 표기가 같다|조건에 맞는다/);
+  assert.ok(textsByClass(next, 'raw-record')[0].includes(identity.reason));
+  // 빈 값이나 문자열이 아닌 근거는 구형 사유로 대체한다.
+  for (const identification_rationale of ['', ' \n ', null, ['c1'], { text: 'c1' }]) {
+    assert.equal(analysisCards(ui.renderExplanation(identity, { ...analysis, community_augmentation: { identification_rationale } })).identity, card);
+  }
+  assert.equal(JSON.stringify([identity, analysis]), before);
+});
+
+test('독자 평판과 반응은 내용이 같으면 한 번만, 다르면 둘 다 표시한다', () => {
+  const boxes = fields => textsByClass(analysisCards(ui.renderExplanation({}, { community_augmentation: fields })).aug, 'reputation-box');
+  const reputation = '1.5점대라는 혹평과 결말이 좋다는 호평이 함께 있다.';
+  for (const reaction of [reputation, ' 1.5점대라는  혹평과\n결말이 좋다는 호평이 함께 있다', '1.5점대라는 혹평과, 결말이 좋다는 호평이 함께 있다!']) {
+    const shown = boxes({ community_reputation_summary: reputation, reader_reaction_summary: reaction });
+    assert.equal(shown.length, 1, reaction);
+    assert.ok(shown[0].includes('<p>' + reputation + '</p>'), reaction);
+  }
+  // 숫자 사이의 부호만 달라도 뜻이 다르므로 합치지 않는다.
+  for (const reaction of ['15점대라는 혹평과 결말이 좋다는 호평이 함께 있다.', '댓글은 <b>휴재</b>를 걱정한다.']) {
+    const shown = boxes({ community_reputation_summary: reputation, reader_reaction_summary: reaction });
+    assert.equal(shown.length, 2, reaction);
+    assert.ok(shown[0].includes(reputation) && shown[1].includes('<p>' + ui.safeLink('', reaction) + '</p>'), reaction);
+  }
+  for (const fields of [{ community_reputation_summary: reputation }, { reader_reaction_summary: reputation },
+    { community_reputation_summary: ' ', reader_reaction_summary: reputation }]) {
+    assert.equal(countOf(boxes(fields).join(''), reputation), 1, JSON.stringify(fields));
+  }
+  assert.equal(boxes({ topic_summary: '주제' }).length, 0);
+});
+
+test('맥락 메모가 있는 인물만 이름 목록에서 빼고 이름 일부가 겹치는 인물은 남긴다', () => {
+  const shown = (characters, character_notes) => {
+    const { aug } = analysisCards(ui.renderExplanation({}, { community_augmentation: { characters, character_notes } }));
+    return { names: textsByClass(aug, 'element-chip'),
+      notes: elementsByClass(aug, 'character-note-list').flatMap(list => [...list.inner.matchAll(/<li>(.*?)<\/li>/gs)].map(match => match[1])) };
+  };
+  // "은달"의 메모가 이름이 겹치는 "은"을 가리면 안 된다. 메모 본문에 이름이 나와도 마찬가지다.
+  assert.deepEqual(shown(['은', '은달'], ['은달: 은을 돕는 등대지기']),
+    { names: ['은'], notes: ['<strong>은달:</strong> 은을 돕는 등대지기'] });
+  assert.deepEqual(shown(['은달', '은'], ['은: 주인공']), { names: ['은달'], notes: ['<strong>은:</strong> 주인공'] });
+  assert.deepEqual(shown(['은', '은달'], ['은: 주인공', '은달: 조력자']).names, []);
+  // 띄어쓰기와 전각 쌍점만 다르면 같은 인물이다.
+  assert.deepEqual(shown(['이 준', 'ANNA'], ['이준: 탐정', 'Ａnna：의뢰인']).names, []);
+  // 누구의 메모인지 알 수 없는 문장은 이름을 가리지 않는다.
+  assert.deepEqual(shown(['은', '은달'], ['은달과 은이 함께 나온다']), { names: ['은', '은달'], notes: ['은달과 은이 함께 나온다'] });
+  assert.deepEqual(shown(['<img src=x>'], []), { names: ['&lt;img src=x&gt;'], notes: [] });
+  assert.deepEqual(shown([], ['<b>은</b>: <script>bad()</script>']).notes, ['<strong>&lt;b&gt;은&lt;/b&gt;:</strong> &lt;script&gt;bad()&lt;/script&gt;']);
+});
+
+test('예상 검색 질의는 순서대로 모두 표시하고 벡터 문서는 같은 내용이면 하나만 접어 둔다', () => {
+  const card = fields => analysisCards(ui.renderExplanation({}, { community_augmentation: { topic_summary: '주제', ...fields } })).aug;
+  const queries = ['등대지기가 나오는 소설', '별의 등대 결말 평가', '<img src=x onerror=bad()>', '휴재 뒤 복귀한 작품'];
+  const shown = card({ natural_search_queries: ['', ...queries, null, '  '] });
+  assert.deepEqual(textsByClass(shown, 'query-chip'), queries.map(query => ui.safeLink('', query)));
+  assert.doesNotMatch(shown, /<img/);
+  const document = '작품명: 별의 등대\n주제: 귀환 <script>bad()</script>\n' + '긴 문서 '.repeat(600) + '마지막 문장';
+  const documents = fields => elementsByClass(card(fields), 'vector-doc-details').map(item => {
+    assert.equal(item.open, false);
+    return item.inner.match(/^<summary>([^<]*)<\/summary><pre class="vector-doc-body">([^<]*)<\/pre>$/).slice(1);
+  });
+  // 줄바꿈과 앞뒤 공백만 다르면 같은 문서다.
+  for (const vector_document of [document, ' ' + document.replaceAll('\n', '  ') + '\n']) {
+    assert.deepEqual(documents({ search_index_text: document, vector_document }),
+      [['벡터 검색 색인 문서 (search_index_text)', ui.safeLink('', document)]]);
+  }
+  assert.deepEqual(documents({ vector_document: document }), [['임베딩용 서술 문서 (vector_document)', ui.safeLink('', document)]]);
+  assert.deepEqual(documents({ search_index_text: '색인 문서', vector_document: document }).map(([, text]) => text),
+    ['색인 문서', ui.safeLink('', document)]);
+  // v2 필드가 없는 구형 증강에는 빈 제목이나 상자를 만들지 않는다.
+  const legacy = card({});
+  assert.doesNotMatch(legacy, /예상 자연어 검색 질의|독자 평판|등장인물|vector-doc|query-chip|undefined|null/);
+});
+
+test('원글 주소는 저장된 URL을 먼저 쓰고 양의 정수 글 번호로만 새로 만든다', () => {
+  const stored = 'https://gall.dcinside.com/board/view/?id=other&no=9&page=2#comment_1';
+  assert.equal(ui.resolveSourcePostUrl({ url: ' ' + stored + ' ', gallery_id: 'novel', post_id: 12 }), stored);
+  assert.equal(ui.resolveSourcePostUrl({ url: stored, post_id: -1 }), stored);
+  for (const gallery_id of ['webnovel', 'aa &한글#?=']) for (const post_id of [1, 8323735, '12', '0012']) {
+    const url = new URL(ui.resolveSourcePostUrl({ gallery_id, post_id }));
+    assert.equal(url.origin + url.pathname, 'https://gall.dcinside.com/mgallery/board/view/');
+    assert.deepEqual([...url.searchParams], [['id', gallery_id], ['no', String(post_id)]]);
+    assert.equal(url.hash, '');
+  }
+  for (const post_id of invalidPostIds) assert.equal(ui.resolveSourcePostUrl({ gallery_id: 'novel', post_id }), '', JSON.stringify(post_id));
+  for (const gallery_id of [undefined, null, '', '  ']) assert.equal(ui.resolveSourcePostUrl({ gallery_id, post_id: 12 }), '');
+  for (const url of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,<script>bad()</script>', '//evil.example/a', 'https://', 'https://a b']) {
+    assert.equal(ui.resolveSourcePostUrl({ url }), '', url);
+    assert.equal(ui.resolveSourcePostUrl({ url, gallery_id: 'novel', post_id: 12 }), 'https://gall.dcinside.com/mgallery/board/view/?id=novel&no=12', url);
+  }
+  for (const value of [undefined, null, 'text', []]) assert.equal(ui.resolveSourcePostUrl(value), '');
 });
 
 test('NSFW false와 결측·문자열 false를 혼동하지 않는다', () => {
@@ -1416,7 +1639,7 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
   assert.equal(JSON.stringify([context.unboundNsfwSummary, context.unboundNsfwDetail]), unboundBefore);
   context.historyFileName = 'opaque-run';
   // guard 진단도 같은 상세 payload 경로를 지나 live/history 공통 모달에 표시된다.
-  const scopeDiagnostics = scopeGuardDisplayFixture(), scopeBefore = JSON.stringify(scopeDiagnostics);
+  const scopeDiagnostics = manyGuardDiagnostics(), scopeBefore = JSON.stringify(scopeDiagnostics);
   const scopeMeta = {...base.run_meta, source_context_diagnostics: scopeDiagnostics};
   context.scopeLiveDetail = {...base, ...identity, analysis, run_meta: scopeMeta};
   vm.runInContext('scopeLive = mergeLiveDetail({post_id: 42}, scopeLiveDetail)', context);
@@ -1424,12 +1647,13 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
   for (const mode of ['live', 'history']) {
     vm.runInContext("showModal(" + (mode === 'live' ? 'scopeLive' : 'scopeHistory') + ", '" + mode + "')", context);
     const body = get('modal-body').innerHTML;
-    const structured = body.split('<details class="raw-record" open><summary>구조화 진단 원본 · JSON')[0];
+    const { structured, raw, open } = splitStructuredRecord(body);
+    assert.equal(open, false, mode);
     for (const text of ['상태 보정 guard · 저장 기록', '표면 제목 상태 검사', '질문 발화 범위 검사',
       '같은 문맥의 상태 반영 검사', 'DECODER_GENERAL_NOUN_HIGH_MISSING', 'LITERAL_TITLE_QUESTION_PROOF_BOUND',
       'CONTEXT_ONLY_SAME_NATIVE']) assert.ok(structured.includes(text), mode + ': ' + text);
     assert.match(structured, /기록된 공개 권한<\/div><div class="value">false</);
-    assert.match(body, /구조화 진단 원본 · JSON/);
+    assertRawOnlyValuesStayInRaw(structured, raw);
   }
   assert.equal(JSON.stringify(scopeDiagnostics), scopeBefore);
   // 주변 관련은 legacy is_relevant=false와 공존한다. 별도 '무관' 배지를 붙이지 않는다.
@@ -1454,7 +1678,7 @@ test('실제 상세 모달은 live와 history 모두 메모·NSFW·실행 기록
   }
 });
 
-test('게시글 상세 화면은 판정 사유 원문·근거 자료·진단 기록·분석 메모·본문을 모두 펼쳐 보여 준다', () => {
+test('게시글 상세 화면은 본문과 이미지 근거를 펼치고 기술 진단·원문·벡터 문서는 접은 채 끝까지 보존한다', () => {
   const elements = new Map();
   const get = id => {
     if (!elements.has(id)) elements.set(id, { innerHTML: '', textContent: '', style: {} });
@@ -1478,7 +1702,7 @@ test('게시글 상세 화면은 판정 사유 원문·근거 자료·진단 기
     image_evidence_catalog: [{ eid: 'IMG001', ocr_text: '이미지 글자' }],
     candidate_ledger: { status: 'HELD' }, publish_contract_trace: { stage: 'final' },
   };
-  const analysis = { notes: longNotes };
+  const analysis = { notes: longNotes, community_augmentation: { topic_summary: '핵심 주제', search_index_text: '색인 문서', vector_document: '서술 문서' } };
   const base = { post_id: 7, title: '제목', recovery_execution: recoveryViewFixture(),
     content: Array.from({ length: 30 }, (_, i) => `본문 ${i}줄`), comments: Array.from({ length: 20 }, (_, i) => `댓글 ${i}번`),
     run_meta: { source_context_diagnostics: scopeGuardDisplayFixture() } };
@@ -1486,29 +1710,83 @@ test('게시글 상세 화면은 판정 사유 원문·근거 자료·진단 기
   for (const mode of ['live', 'history']) {
     vm.runInContext(`showModal(samples.${mode}, '${mode}')`, context);
     const body = get('modal-body').innerHTML;
-    const tags = body.match(/<details\b[^>]*>/g) || [];
-    assert.ok(tags.length >= 8, mode + ': ' + tags.length);
-    assert.deepEqual(tags.filter(tag => !/\bopen\b/.test(tag)), [], mode);
     assert.doesNotMatch(body, /펼치기|expand-toggle-btn|max-height/, mode);
-    for (const text of ['본문 29줄', '댓글 19번', longNotes, '근거13</dt><dd>값13', '<summary>판정 사유 원문</summary>',
-      '검색 근거 · 1건', '이미지·OCR 근거 · 1건', '상세 진단 기록', '후보 검토 기록 · JSON', '구조화 진단 원본 · JSON',
-      '원본 게시글과 댓글']) assert.ok(body.includes(text), mode + ': ' + text);
+    const only = className => {
+      const found = elementsByClass(body, className);
+      assert.equal(found.length, 1, mode + ': ' + className + ' ' + found.length);
+      return found[0];
+    };
+    const evidence = title => {
+      const found = elementsByClass(body, 'evidence-list').filter(item => item.inner.startsWith('<summary>' + title));
+      assert.equal(found.length, 1, mode + ': ' + title);
+      return found[0];
+    };
+    // 원글·댓글과 캡처 근거는 열려 있다.
+    const source = only('source-record'), images = evidence('이미지·OCR 근거 · 1건</summary>');
+    assert.equal(source.open, true, mode);
+    assert.equal(images.open, true, mode);
+    assert.ok(images.start < source.start, mode);
+    for (const text of ['<summary>원본 게시글과 댓글</summary>', '본문 0줄', '본문 29줄', '댓글 0번', '댓글 19번']) {
+      assert.ok(source.inner.includes(text), mode + ': ' + text);
+    }
+    // 기술 진단은 닫힌 구역 하나이고, 판정 기록과 원문은 모두 그 안에 있다.
+    const tech = only('tech-diagnostics');
+    assert.equal(tech.open, false, mode);
+    assert.ok(source.end <= tech.start, mode);
+    for (const text of [longNotes, '<summary>판정 사유 원문</summary>', '<summary>분석 메모</summary>', '검색 근거 · 1건', '상세 진단 기록',
+      '후보 검토 기록 · JSON', '출력 점검 기록 · JSON', '구조화 진단 원본 · JSON']) {
+      assert.ok(tech.inner.includes(text), mode + ': ' + text);
+      assert.equal(countOf(body, text), 1, mode + ': ' + text);
+    }
+    const detailed = evidence('상세 진단 기록</summary>');
+    assert.equal(detailed.open, false, mode);
+    assert.ok(detailed.start > tech.start && detailed.end < tech.end, mode);
+    const records = elementsByClass(body, 'raw-record');
+    assert.ok(records.length > 0, mode);
+    for (const record of records) {
+      assert.equal(record.open, false, mode + ': ' + record.inner.slice(0, 60));
+      assert.ok(record.start > tech.start && record.end < tech.end, mode + ': ' + record.inner.slice(0, 60));
+    }
+    const documents = elementsByClass(body, 'vector-doc-details');
+    assert.deepEqual(documents.map(item => item.open), [false, false], mode);
+    assert.ok(documents.every(item => item.end < source.start), mode);
+    // 판정 근거는 접힌 원문을 펼치지 않아도 마지막 항목까지 읽힌다.
+    assert.ok(analysisCards(body).identity.includes('근거13</dt><dd>값13'), mode);
   }
 });
 
-test('대시보드의 접는 구역은 모두 펼친 채 시작하고 원문·JSON 블록 높이를 자르지 않는다', () => {
+test('대시보드의 접는 구역은 종류별 기본 상태로 시작하고 원문·JSON·장문 블록 높이를 자르지 않는다', () => {
   const read = name => fs.readFileSync(require.resolve('../src/llm_batch/monitor/static/' + name), 'utf8');
   const html = read('index.html');
-  // 실행 이력의 설정·종료 계측도 게시글 상세 화면과 같은 규칙을 따른다.
-  assert.match(html, /<details class="raw-record mb-3" open><summary>이 실행의 설정과 종료 계측<\/summary>/);
-  const tags = [html, read('presentation.js')].flatMap(source => source.match(/<details\b[^>]*>/g) || []);
-  assert.ok(tags.length >= 10, String(tags.length));
-  assert.deepEqual(tags.filter(tag => !/\bopen\b/.test(tag)), []);
+  // 실행 이력의 설정·종료 계측도 원문처럼 접어 둔다.
+  const history = elementsByClass(html.slice(html.indexOf('<div id="history-detail"')), 'raw-record')
+    .filter(record => record.inner.includes('id="history-run-meta"'));
+  assert.equal(history.length, 1);
+  assert.match(history[0].inner, /^<summary>이 실행의 설정과 종료 계측<\/summary>/);
+  assert.equal(history[0].open, false);
+  // evidence-list는 근거 목록과 상세 진단 기록이 함께 쓰므로 제목으로 나눠 위의 화면 검사에서 확인한다.
+  const startsOpen = { 'source-record': true, 'log-stage': true,
+    'raw-record': false, 'tech-diagnostics': false, 'vector-doc-details': false };
+  const seen = new Set();
+  for (const [tag, attributes] of [html, read('presentation.js')].flatMap(source => [...source.matchAll(/<details\b([^>]*)>/g)])) {
+    const classes = attributes.match(/\sclass="([^"]*)"/)?.[1].split(/\s+/) || [];
+    if (classes.includes('evidence-list')) continue;
+    const kind = Object.keys(startsOpen).filter(name => classes.includes(name));
+    assert.equal(kind.length, 1, '기본 상태를 정하지 않은 접는 구역: ' + tag);
+    assert.equal(/\sopen(?=[\s=]|$)/.test(attributes), startsOpen[kind[0]], tag);
+    seen.add(kind[0]);
+  }
+  assert.deepEqual([...seen].sort(), Object.keys(startsOpen).sort());
+  const longBlocks = ['raw-record', 'source-record', 'evidence-list', 'detail-block', 'reason-card', 'log-record', 'analysis-card',
+    'rationale-prose', 'reputation-box', 'character-note-list', 'query-chip', 'vector-doc-details', 'vector-doc-body', 'tech-diagnostics'];
+  const styled = new Set();
   for (const [, selector, body] of read('dashboard.css').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (/\.(?:raw-record|source-record|evidence-list|detail-block|reason-card|log-record)\b/.test(selector)) {
-      assert.doesNotMatch(body, /max-height/, selector.trim());
+    for (const name of longBlocks) if (new RegExp('\\.' + name + '(?![\\w-])').test(selector)) {
+      styled.add(name);
+      assert.doesNotMatch(body, /max-height|line-clamp/, selector.trim());
     }
   }
+  assert.deepEqual([...styled].sort(), [...longBlocks].sort());
 });
 
 test('저부하 paired 관측은 저장과 검증을 구분하고 행·종료 기록을 함께 표시한다', () => {
@@ -2181,7 +2459,9 @@ test('manifest 의미 정책은 행 관측을 대신하지 않고 stale scope �
     const html = ui.renderRunContext({run_manifest: {binding_status, reason_codes: ['PUBLICATION_SCOPE_MISMATCH'],
       summary: {candidate_reranker_semantics_policy: policy}}});
     // The untrusted complete manifest stays in its existing raw-record section; the policy card must not adopt it.
-    const policyCard = html.slice(html.indexOf('<h3 class="detail-section-title">실행 manifest · 선행 의미 역할 정책'));
+    const policyStart = html.indexOf('<h3 class="detail-section-title">실행 manifest · 선행 의미 역할 정책');
+    assert.ok(policyStart >= 0);
+    const policyCard = html.slice(policyStart);
     assert.match(policyCard, /manifest 연결이 확인되지 않아/);
     assert.doesNotMatch(policyCard, /manifest-semantics-fixed/);
   }
@@ -2289,9 +2569,47 @@ function scopeGuardDisplayFixture() {
     ]};
 }
 
-function scopeGuardStructured(value) {
-  return ui.renderContextDiagnostics(value).split('<details class="raw-record" open><summary>구조화 진단 원본 · JSON')[0];
+// 25번째 guard와 화면에 따로 표시하지 않는 필드를 넣어 요약과 원본 JSON이 섞이면 드러나게 한다.
+function manyGuardDiagnostics() {
+  const value = scopeGuardDisplayFixture();
+  for (let i = value.scope_state_guards.length; i < 25; i++) {
+    value.scope_state_guards.push({gate: 'synthetic_' + i, status: 'REJECTED', code: 'DISPLAY_CODE_' + i});
+  }
+  return {...value, raw_only_marker: 'RAW_ONLY_VALUE <img src=x onerror=bad()>'};
 }
+
+function assertRawOnlyValuesStayInRaw(structured, raw) {
+  assert.match(structured, /앞 24개 guard 항목만 표시/);
+  assert.match(structured, /DISPLAY_CODE_23/);
+  assert.doesNotMatch(structured, /DISPLAY_CODE_24|RAW_ONLY_VALUE/);
+  assert.match(raw, /DISPLAY_CODE_23/);
+  assert.match(raw, /DISPLAY_CODE_24/);
+  assert.match(raw, /RAW_ONLY_VALUE &lt;img src=x onerror=bad\(\)&gt;/);
+}
+
+function scopeGuardStructured(value) {
+  return splitStructuredRecord(ui.renderContextDiagnostics(value)).structured;
+}
+
+test('구조화 진단은 원본 JSON 경계가 정확히 하나일 때만 나누고 속성 순서와 open 유무에 영향받지 않는다', () => {
+  const value = manyGuardDiagnostics(), before = JSON.stringify(value);
+  const html = ui.renderContextDiagnostics(value), { structured, raw, open } = splitStructuredRecord(html);
+  assert.equal(open, false);
+  assertRawOnlyValuesStayInRaw(structured, raw);
+  assert.equal(JSON.stringify(value), before);
+  const tag = '<details class="raw-record">';
+  assert.equal(countOf(html, tag), 1);
+  for (const [variant, expectedOpen] of [['<details class="raw-record" open>', true], ['<details open class="raw-record mb-3">', true],
+    ['<details class="raw-record" open="false">', true], ['<details data-kind="open" class="mb-3 raw-record">', false]]) {
+    assert.deepEqual(splitStructuredRecord(html.replace(tag, variant)), { structured, raw, open: expectedOpen }, variant);
+  }
+  // 경계가 사라지거나 둘이 되면 전체를 요약으로 보지 않고 실패한다.
+  assert.throws(() => splitStructuredRecord(html.replace(tag, '<details class="other">')), /경계 0개/);
+  assert.throws(() => splitStructuredRecord(html + html), /경계 2개/);
+  // 저장값에 같은 태그가 들어 있어도 escape되어 경계가 늘지 않는다.
+  const forged = {...value, reason_codes: [tag + '<summary>구조화 진단 원본 · JSON</summary>']};
+  assertRawOnlyValuesStayInRaw(splitStructuredRecord(ui.renderContextDiagnostics(forged)).structured, raw);
+});
 
 test('상태 guard 세 단계와 적용·거절 근거를 원본 JSON 밖에서 읽을 수 있다', () => {
   const value = scopeGuardDisplayFixture(), before = JSON.stringify(value);

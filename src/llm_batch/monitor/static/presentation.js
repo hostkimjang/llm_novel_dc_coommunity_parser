@@ -39,6 +39,36 @@
     deliberation: '추가 검토', synthesizer: '분석 종합', arbiter: '최종 판정', result: '완료 결과',
   };
   const CATEGORIES = { stage: '진행', llm: 'LLM', search: '검색', json: 'JSON', warning: '주의·오류', result: '결과' };
+  const reasonDescriptions = {
+    llm_other_media_or_adaptation: '다른 매체나 각색 작품을 다룬 글로 판단했습니다.',
+    llm_multi_work_or_comparison: '여러 작품을 다루거나 비교하는 글로 판단했습니다.',
+    llm_author_new_or_other_work: '같은 작가의 신작이나 다른 작품을 다룬 글로 판단했습니다.',
+    webtoon_ocr_platform_guard: '이미지에서 웹툰을 가리키는 문구가 확인됐습니다.',
+    bait_troll_political_ocr_guard: '이미지의 정치 뉴스 문구와 댓글 반응을 근거로 낚시성 글로 판단했습니다.',
+    comment_only_non_title_request: '작품명을 묻는 글로 보기 어려워 댓글만으로 작품을 확정하지 않았습니다.',
+    recommendation_request_not_single_work: '추천을 요청한 글이라 한 작품으로 특정하기 어렵습니다.',
+    author_title_other_official_work: '게시글 제목이 댓글에서 언급한 후보와 다른 작품을 가리킵니다.',
+    question_conflicts_with_official_link: '질문에서 추린 후보와 댓글의 공식 작품 링크가 서로 다릅니다.',
+    conditional_comment_without_work_anchor: '댓글에서 추측한 작품을 뒷받침할 단서가 원문에 없습니다.',
+    comparison_simile_with_other_ocr: '글에 비교 표현이 있고 이미지에서 후보 작품명을 확인하지 못했습니다.',
+    author_new_work_surface_guard: '작가의 신작을 언급했지만 그 신작이 후보 작품인지 확인하기 어렵습니다.',
+    headline_episode_work_tag_mismatch: '게시글 제목의 회차 표기 앞에 적힌 작품명이 후보와 맞지 않습니다.',
+    fanfic_bracket_mismatch: '원작 이름만으로는 해당 팬픽을 다룬 글인지 확인하기 어렵습니다.',
+    meta_post_predates_product: '게시글 작성일이 해당 상품의 등록일이나 공개일보다 앞섭니다.',
+    no_candidates: '작품 후보를 찾지 못했습니다.',
+    ungrounded_candidate_surface: '원문에서 후보 작품을 특정할 단서를 찾지 못했습니다.',
+    character_lookup_without_independent_surface: '검색에 쓴 등장인물 이름 외에 작품을 확인할 단서가 없습니다.',
+    active_binding_conflict: '후보 작품과 상품을 연결하는 정보가 서로 충돌합니다.',
+    existence_unverified: '후보 작품의 공식 페이지를 확인하지 못했습니다.',
+    snapshot_page_unverified: '저장된 후보의 공식 작품 페이지를 검증하지 못했습니다.',
+    snapshot_title_mismatch: '저장된 후보의 제목이 공식 페이지의 작품명과 다릅니다.',
+    character_lookup_page_unverified: '등장인물로 찾은 후보의 공식 작품 페이지를 검증하지 못했습니다.',
+    character_lookup_title_mismatch: '등장인물로 찾은 후보의 제목이 공식 페이지의 작품명과 다릅니다.',
+  };
+
+  // 한 줄 전체가 알려진 코드일 때만 설명을 붙인다. 원문을 따로 표시하지 않는 로그에서도 코드를 남긴다.
+  const readableReasonCode = line => Object.hasOwn(reasonDescriptions, line)
+    ? reasonDescriptions[line] + ' (' + line + ')' : line;
 
   function parseReason(text) {
     // 알려진 제목만 인라인에서 분리한다. [이미지 OCR], [E001] 등 본문 인용은 유지한다.
@@ -69,15 +99,15 @@
     return `<div class="reason-field"><dt title="${esc(key)}">${esc(FIELDS[key] || key)}</dt><dd>${esc(match[2])}</dd></div>`;
   }
 
-  // 구역이 길어도 접지 않는다. 판정 사유 원문(raw)도 처음부터 펼쳐 둔다.
-  function renderReason(text, { raw = true } = {}) {
+  // 구역은 길어도 접지 않는다. 같은 내용을 되풀이하는 판정 사유 원문(raw)만 접어 둔다.
+  function renderReason(text, { raw = true, readable = readableReasonCode } = {}) {
     const sections = parseReason(text);
     if (!sections.length) return '<p class="presentation-empty">저장된 판정 사유가 없습니다.</p>';
     const cards = sections.map(section => {
       const important = ['판정 요약', '최종 종합', '미확정 사유'].includes(section.title);
-      return `<section class="reason-card${important ? ' reason-important' : ''}"><h4>${esc(section.title)}</h4><dl class="reason-fields">${section.lines.map(renderReasonLine).join('')}</dl></section>`;
+      return `<section class="reason-card${important ? ' reason-important' : ''}"><h4>${esc(section.title)}</h4><dl class="reason-fields">${section.lines.map(line => renderReasonLine(readable(line))).join('')}</dl></section>`;
     }).join('');
-    return `<div class="reason-cards">${cards}</div>${raw ? `<details class="raw-record" open><summary>판정 사유 원문</summary><pre>${esc(text)}</pre></details>` : ''}`;
+    return `<div class="reason-cards">${cards}</div>${raw ? rawText('판정 사유 원문', text) : ''}`;
   }
 
   function safeLink(url, label) {
@@ -85,6 +115,19 @@
     return /^https?:\/\//i.test(value)
       ? `<a href="${esc(value)}" target="_blank" rel="noopener noreferrer">${esc(label || value)}</a>`
       : esc(label || value);
+  }
+
+  // 글 번호는 양의 정수나 ASCII 숫자로만 적은 양의 정수다. 문자열로 바꾸면 숫자가 되는 [123] 같은 값도 받지 않는다.
+  const isPostNumber = value => typeof value === 'number' ? Number.isSafeInteger(value) && value > 0
+    : typeof value === 'string' && /^[0-9]+$/.test(value) && Number(value) > 0;
+
+  // 저장된 원글 URL을 먼저 쓰고, 없을 때만 갤러리 ID와 글 번호로 만든다. 만들 수 없으면 빈 문자열이다.
+  function resolveSourcePostUrl(item) {
+    const post = object(item);
+    const [url, gallery] = [post.url, post.gallery_id].map(value => String(value ?? '').trim());
+    if (/^https?:\/\/\S+$/i.test(url)) return url;
+    return gallery && isPostNumber(post.post_id) ? 'https://gall.dcinside.com/mgallery/board/view/?id='
+      + encodeURIComponent(gallery) + '&no=' + post.post_id : '';
   }
 
   function renderEvidence(identity, image) {
@@ -133,9 +176,9 @@
       ['출력 점검 기록', ['publish_contract_trace', 'publish_ledger', 'official_title_lint', 'identity_consistency_lint', 'output_consistency_lint']],
     ].map(([title, keys]) => {
       const values = Object.fromEntries(keys.filter(key => identity[key] != null).map(key => [key, identity[key]]));
-      return Object.keys(values).length ? `<details class="raw-record" open><summary>${title} · JSON</summary><pre>${esc(JSON.stringify(values, null, 2))}</pre></details>` : '';
+      return Object.keys(values).length ? rawRecord(title + ' · JSON', values) : '';
     }).join('');
-    if (diagnostics) html += `<details class="evidence-list detail-section" open><summary>상세 진단 기록</summary>${diagnostics}</details>`;
+    if (diagnostics) html += `<details class="evidence-list detail-section"><summary>상세 진단 기록</summary>${diagnostics}</details>`;
     return html;
   }
 
@@ -146,8 +189,10 @@
     + '</div><div class="value">' + esc(displayValue(value)) + '</div></div>';
   const section = (title, content) => '<section class="detail-section"><h3 class="detail-section-title">'
     + esc(title) + '</h3>' + content + '</section>';
-  const rawRecord = (title, value) => '<details class="raw-record" open><summary>' + esc(title)
-    + '</summary><pre>' + esc(JSON.stringify(value, null, 2)) + '</pre></details>';
+  // 원문·JSON은 접어 둔다. 화면에는 정리한 내용이 먼저 보이고, 대조할 때만 펼친다.
+  const rawText = (title, text) => '<details class="raw-record"><summary>' + esc(title)
+    + '</summary><pre>' + esc(text) + '</pre></details>';
+  const rawRecord = (title, value) => rawText(title, JSON.stringify(value, null, 2));
 
   const discourseLabels = {
     primary_story: '작품 내용·장면 논의', primary_work_meta: '연재·휴재·플랫폼 메타',
@@ -155,7 +200,16 @@
     community_or_author_meta: '커뮤니티·작가 이야기', other_medium_or_non_novel: '다른 매체·소설 외 화제',
   };
   const tierLabels = { tier1_auto: '자동 판정', tier2_review: '검토 대상', not_applicable: '해당 없음' };
+  const augmentationSourceLabels = {
+    llm_stage2: 'Stage 2 LLM 증강', uev_promoted_only: 'UEV 승격 요약', fallback: '대체 요약',
+  };
+  const publicationLabels = { candidate_held: '후보 보류', rejected: '제외' };
   const spoilerLabels = { none: '없음', minor: '경미', mild: '경미', major: '중대', unknown: '미확인' };
+  const profileValueLabels = {
+    Positive: '긍정', Neutral: '중립', Negative: '부정', Mixed: '긍정·부정 혼재',
+    Fast: '빠름', Normal: '보통', Slow: '느림', FastStart_SlowEnd: '초반은 빠르고 후반은 느림',
+    Low: '낮음', High: '높음', Critical: '매우 높음',
+  };
   const discussionLabels = {
     review: '감상·평가', spoiler: '내용·전개 토론', anticipation: '기대·연재 대기', meme: '작품 관련 밈',
     character_talk: '인물 이야기', general: '일반 토론', author_talk: '작가 이야기', recommendation: '추천',
@@ -169,17 +223,34 @@
   const translated = (labels, value) => typeof value === 'string' && Object.hasOwn(labels, value)
     ? labels[value] : value;
 
+  const recordedParts = value => (Array.isArray(value) ? value : [value]).filter(recorded).map(part => esc(displayValue(part)));
+  // 세 번째 값은 escape를 마친 조각들을 묶는 방법이다. 없으면 줄바꿈으로 잇는다.
   function detailRows(fields) {
-    const rows = fields.filter(([, value]) => recorded(value)).map(([label, value, chips]) => {
-      const parts = Array.isArray(value) ? value.filter(recorded) : [value];
-      const body = parts.map(part => {
-        const text = esc(displayValue(part));
-        return chips ? '<span class="tag-chip">' + text + '</span>' : text;
-      }).join(chips ? '' : '\n');
-      return '<div class="reason-field"><dt>' + esc(label) + '</dt><dd>' + body + '</dd></div>';
-    });
+    const rows = fields.filter(([, value]) => recorded(value)).map(([label, value, layout = parts => parts.join('\n')]) =>
+      '<div class="reason-field"><dt>' + esc(label) + '</dt><dd>' + layout(recordedParts(value)) + '</dd></div>');
     return rows.length ? '<dl class="reason-fields">' + rows.join('') + '</dl>' : '';
   }
+  const textBlock = (title, value, layout) => recorded(value)
+    ? '<h4>' + esc(title) + '</h4>' + layout(recordedParts(value)) : '';
+  const each = open => parts => parts.map(part => open + part + '</' + open.match(/\w+/)[0] + '>').join('');
+  const asProse = each('<p class="rationale-prose">');
+  const asTags = each('<span class="tag-chip">');
+  // recordedParts에서 직선 따옴표는 이미 HTML 문자 참조로 바뀌었다.
+  const asQuotes = parts => '<p class="rationale-prose">' + parts.map(part =>
+    /^(?:&quot;|&#39;|[“”‘’]).*(?:&quot;|&#39;|[“”‘’])$/s.test(part.trim()) ? part : '“' + part + '”'
+  ).join('<br>') + '</p>';
+  const asProfileValues = parts => parts.map(part => {
+    if (part === 'Unknown') return '미확인';
+    return Object.hasOwn(profileValueLabels, part)
+      ? `<span title="${part}">${profileValueLabels[part]}</span>` : part;
+  }).join('\n');
+  const asElements = parts => '<div>' + each('<span class="element-chip">')(parts) + '</div>';
+  const asQueries = parts => '<div class="query-chip-list">' + each('<span class="query-chip">')(parts) + '</div>';
+  // "인물명: 맥락"에서 이름만 굵게 표시한다. 형식이 다르면 저장된 문장을 그대로 둔다.
+  const asNotes = parts => '<ul class="character-note-list">' + each('<li>')(parts.map(part =>
+    part.replace(/^([^:]{1,60}:)(?=\s*\S)/, '<strong>$1</strong>'))) + '</ul>';
+  const reputationBox = (title, value) => recorded(value)
+    ? '<div class="reputation-box">' + textBlock(title, value, each('<p>')) + '</div>' : '';
 
   // 구형 hybrid-m3의 메모와 reason_lines에서 독립된 UEV 항목만 읽는다.
   function readUev(notes, lines) {
@@ -198,68 +269,154 @@
       '<span class="tag-chip">' + esc(label) + ' · ' + esc(displayValue(value)) + '</span>').join('');
   }
 
+  // 증강 결과가 없거나 일부만 있을 때 까닭을 알린다. 저장된 상태로 알 수 없으면 가능한 경우를 적는다.
+  function augmentationNotice(identity, aug, hasAnalysis) {
+    const status = identity.publication_status;
+    let message = '';
+    if (hasAnalysis) {
+      if (Object.keys(aug).length) return '';
+      message = 'Stage 2 증강 기록이 없어 판정 단계에 남은 항목만 표시합니다.';
+    } else if (aug.enrichment_status === 'failed_fallback') {
+      message = '증강 호출이 실패했고 대신 보여 줄 UEV 요약도 저장되지 않았습니다.';
+    } else if (aug.enrichment_status === 'disabled') {
+      message = '내용 증강을 끄고 실행한 기록입니다.';
+    } else if (recorded(status) && status !== 'published') {
+      message = '비공개 행(' + displayValue(translated(publicationLabels, status))
+        + ')입니다. 내용 증강은 공개가 확정된 행에만 실행합니다.';
+    } else {
+      message = (status === 'published' ? '공개된 행이지만 증강 결과가 저장되지 않았습니다. ' : '')
+        + '증강 단계가 추가되기 전의 구버전 실행이거나, ' + (status === 'published' ? '' : '비공개 행이거나, ')
+        + '증강을 실행하지 않은 경우입니다.';
+    }
+    return '<div class="legacy-notice">' + (hasAnalysis ? '' : '<strong>증강 내용 분석 미기록</strong> · ')
+      + esc(message) + '</div>';
+  }
+
+  // 공백과 문장부호만 다른 서술을 같은 값으로 만든다. 숫자 사이의 부호(1.5점, 3~4화)와 %는 뜻이 달라지므로 남긴다.
+  const proseKey = value => displayValue(value).normalize('NFC').replace(/(?:(?![%％])[\s\p{P}~～])+/gu, (marks, at, text) =>
+    /\d/.test(text[at - 1]) && /\d/.test(text[at + marks.length]) ? marks.replace(/\s+/g, '') || ' ' : '');
+  const nameKey = value => displayValue(value).normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+  // "인물명: 맥락"의 인물명. 쌍점이 없으면 누구의 메모인지 알 수 없으므로 빈 문자열이다.
+  const notedName = note => nameKey(displayValue(note).match(/^([^:：]+)[:：]/)?.[1] ?? '');
+  const documentKey = value => displayValue(value).replace(/\s+/g, ' ').trim();
+
   function renderAugmentation(identity, analysis, uev) {
     const aug = object(analysis.community_augmentation);
     const field = key => firstRecorded(aug[key], analysis[key]);
     const role = firstRecorded(field('discourse_role'), uev.discourse);
     const topic = firstRecorded(field('topic_summary'), uev.topic);
     const discussion = firstRecorded(aug.observed_discussion_type, field('discussion_type'));
-    const sentiment = field('sentiment_profile');
+    const reputation = field('community_reputation_summary'), reaction = field('reader_reaction_summary');
+    const extraReaction = recorded(reputation) && recorded(reaction) && proseKey(reputation) !== proseKey(reaction);
+    const list = value => (Array.isArray(value) ? value : [value]).filter(recorded);
+    const notes = list(field('character_notes'));
+    // 맥락 메모가 다루지 않은 인물은 이름만이라도 남긴다. 이름 전체가 같아야 하므로 "은달" 메모가 "은"을 가리지 않는다.
+    const notedNames = new Set(notes.map(notedName));
+    const unnoted = list(field('characters')).filter(name => !notedNames.has(nameKey(name)));
+    const sentiment = field('sentiment_profile'), sentimentFields = object(sentiment);
     const sentimentLabels = { sentiment: '감성', pacing: '전개 속도', drift_risk: '이탈 위험' };
-    const profile = Object.entries(object(sentiment)).map(([key, value]) =>
-      [translated(sentimentLabels, key), value]);
-    const rows = detailRows([
-      ['핵심 주제', topic], ['소재·키워드', field('story_elements'), true],
-      ['언급 인물', field('characters'), true], ['장면·대사 요약', field('scene_or_dialogue_summary')],
-      ['캡처 본문 핵심 발췌', field('captured_excerpt_highlights')],
-      ['독자 반응', field('reader_reaction_summary')], ['세부 태그', field('micro_tags'), true],
-      ...(profile.length ? profile : [['감성', sentiment]]),
-    ]);
+    const profile = [...new Set([...Object.keys(sentimentLabels), ...Object.keys(sentimentFields)])]
+      .map(key => [translated(sentimentLabels, key), sentimentFields[key], asProfileValues]);
+    const indicators = detailRows([['세부 태그', field('micro_tags'), asTags],
+      ...(Object.keys(sentimentFields).length ? profile : [['감성', sentiment, asProfileValues]])]);
+    const content = textBlock('핵심 주제 요약', topic, asProse)
+      + reputationBox('독자 평판 · 커뮤니티 여론', firstRecorded(reputation, reaction))
+      + (extraReaction ? reputationBox('독자 반응', reaction) : '')
+      + textBlock('소재 · 설정 · 키워드', field('story_elements'), asElements)
+      + textBlock('등장인물 · 맥락', notes, asNotes)
+      + textBlock(notes.length ? '그 밖의 인물' : '등장인물 · 맥락', unnoted, asElements)
+      + textBlock('장면 · 대화 요약', field('scene_or_dialogue_summary'), asProse)
+      + textBlock('예상 자연어 검색 질의', field('natural_search_queries'), asQueries)
+      + textBlock('캡처 본문 핵심 발췌', field('captured_excerpt_highlights'), asQuotes)
+      + (indicators && '<h4>태그 · 감성 지표</h4>' + indicators);
     const badges = detailChips([
       ['담화 역할', translated(discourseLabels, role)],
       ['토론 유형', translated(discussionLabels, firstRecorded(discussion, identity.discussion_type))],
       ['스포일러', translated(spoilerLabels, field('spoiler_level'))],
+      ['증강 출처', translated(augmentationSourceLabels, aug.augmentation_source)],
     ]);
     // identity.discussion_type은 일반 판정에도 저장되므로 단독으로 증강 여부를 판단하지 않는다.
-    const hasAnalysis = rows || recorded(role) || recorded(discussion)
+    const hasAnalysis = !!content || recorded(role) || recorded(discussion)
       || (recorded(field('spoiler_level')) && field('spoiler_level') !== 'unknown');
-    const fallback = aug.enrichment_status === 'failed_fallback'
-      ? '<p class="detail-block detail-warning">증강 분석 실패 · 저장된 대체 정보만 표시합니다.</p>' : '';
-    return '<section class="detail-section analysis-card"><h3>Pickvel 증강 분석 · 캡처 OCR</h3>'
-      + fallback
-      + (hasAnalysis ? badges + rows : '<p class="section-note">증강 내용 분석 미기록</p>')
-      + '</section>' + renderEvidence(identity, true);
+    const failure = aug.enrichment_status === 'failed_fallback'
+      ? '<p class="detail-block detail-warning">증강 분석 실패 · 저장된 대체 정보만 표시합니다.'
+        + (recorded(aug.enrichment_error) ? ' (오류: ' + esc(displayValue(aug.enrichment_error)) + ')' : '') + '</p>' : '';
+    // 두 문서가 같으면 한 번만 보여 준다.
+    const documents = [['벡터 검색 색인 문서 (search_index_text)', aug.search_index_text],
+      ['임베딩용 서술 문서 (vector_document)', aug.vector_document]].filter(([, text]) => recorded(text));
+    if (documents.length === 2 && documentKey(documents[0][1]) === documentKey(documents[1][1])) documents.pop();
+    return '<section class="detail-section analysis-card analysis-card-aug"><h3>Pickvel 벡터 증강 분석 · 캡처 OCR</h3>'
+      + failure + (hasAnalysis ? badges + content : '') + augmentationNotice(identity, aug, hasAnalysis)
+      + documents.map(([title, text]) => '<details class="vector-doc-details"><summary>' + esc(title)
+        + '</summary><pre class="vector-doc-body">' + esc(displayValue(text)) + '</pre></details>').join('')
+      + renderEvidence(identity, true) + '</section>';
   }
 
-  function renderExplanation(identity = {}, analysis = {}, fallbackNotes) {
+  // 두 상태 중 적어도 하나에 확정이 명시된 경우에만 후보를 작품명으로 표시한다.
+  function confirmedTitle(identity) {
+    const state = identity.identity_state;
+    if (state !== 'resolved_title' && identity.work_resolution !== 'resolved') return '';
+    const title = firstRecorded(object(identity.novel_identity).official_title, identity.official_title);
+    return typeof title === 'string' && title.trim() !== '-' ? title.trim() : '';
+  }
+
+  // 판정기가 후보에 붙인 내부 기호(c1, c2…)를 읽을 수 있는 말로 바꾼다. 원문 블록은 저장값 그대로 둔다.
+  // 한 사유에 기호가 둘 이상이면 어느 쪽이 확정작인지 알 수 없으므로 작품명을 붙이지 않는다.
+  function reasonReader(text, title) {
+    const token = /(^|[^A-Za-z0-9_])(후보\s*)?c([1-9]\d?)(?![A-Za-z0-9_])/g;
+    const single = new Set(Array.from(text.matchAll(token), match => match[3])).size === 1;
+    return line => readableReasonCode(line).replace(token, (_, before, prefix = '', number) => before + (title && single
+      ? prefix + '「' + title + '」(c' + number + ')' : number + '번 후보(c' + number + ')'));
+  }
+
+  function renderRationale(identity, analysis, reason) {
+    const saved = object(analysis.community_augmentation).identification_rationale;
+    const rationale = typeof saved === 'string' ? saved.trim() : '';
+    const readable = reasonReader(rationale || reason, confirmedTitle(identity));
+    const paragraphs = lines => asProse(lines.map(line => esc(readable(line))));
+    if (rationale) return paragraphs(rationale.split(/\s*\n\s*/));
+    const sections = parseReason(reason);
+    // 구역이나 항목이 없는 짧은 사유는 상자로 나누지 않고 문장으로 보여 준다.
+    return sections.length === 1 && sections[0].title === '판정 설명' && !sections[0].lines.some(line => /^-\s/.test(line))
+      ? paragraphs(sections[0].lines)
+      : renderReason(reason, { raw: false, readable });
+  }
+
+  function storedReasoning(identity, analysis, fallbackNotes) {
     const lines = Array.isArray(identity.reason_lines)
       ? identity.reason_lines.filter(line => typeof line === 'string') : [];
-    const reason = typeof identity.reason === 'string' && identity.reason.trim()
-      ? identity.reason : lines.join('\n');
     const notes = firstRecorded(analysis.notes, fallbackNotes);
-    const notesText = typeof notes === 'string' ? notes.trim() : '';
-    const uev = readUev(notesText, lines);
+    return {
+      lines, notes: typeof notes === 'string' ? notes.trim() : '',
+      reason: typeof identity.reason === 'string' && identity.reason.trim() ? identity.reason : lines.join('\n'),
+    };
+  }
+
+  // 저장된 판정 사유와 메모의 원문. 상세 화면의 기술 진단 영역에 따로 배치할 수 있다.
+  function renderDiagnostics(identity = {}, analysis = {}, fallbackNotes) {
+    const { reason, notes } = storedReasoning(identity, analysis, fallbackNotes);
+    return (reason.trim() ? rawText('판정 사유 원문', reason) : '') + (notes ? rawText('분석 메모', notes) : '');
+  }
+
+  // 원문 블록을 renderDiagnostics로 따로 배치할 때는 includeDiagnostics를 false로 준다.
+  function renderExplanation(identity = {}, analysis = {}, fallbackNotes, { includeDiagnostics = true } = {}) {
+    const { lines, notes, reason } = storedReasoning(identity, analysis, fallbackNotes);
+    const uev = readUev(notes, lines);
     const work = identity.work_attribution, product = identity.product_tier;
     const tier = value => translated(tierLabels, typeof value === 'object' ? value?.tier : value);
     const eligible = product?.first_episode_badge_eligible ?? identity.first_episode_badge_eligible;
+    // 담화 역할과 주제는 증강 카드에서만 보여 준다.
     const evidence = detailRows([
-      ['원문 인용', identity.evidence?.source_text],
-      ['담화 역할', translated(discourseLabels, uev.discourse)],
-      ['주제 요약', uev.topic], ['원문과 공식 정보 대조', uev.compare],
+      ['원문 인용', identity.evidence?.source_text], ['원문과 공식 정보 대조', uev.compare],
     ]);
     const tiers = detailChips([
       ['작품 귀속', tier(work)], ['상품 등급', tier(product)],
       ['첫 화 배지', eligible === true ? '대상' : eligible === false ? '비대상' : eligible],
     ]);
-    const notesBody = notesText
-      ? '<div class="detail-block">' + esc(notesText) + '</div>'
-      : '<p class="presentation-empty">저장된 분석 메모가 없습니다.</p>';
-    return '<section class="detail-section analysis-card"><h3>LLM 판정 이유 · 근거 설명</h3>'
-      + renderReason(reason, { raw: false }) + evidence + tiers + '</section>'
+    return '<section class="detail-section analysis-card"><h3>LLM 작품 식별 판정 · 근거</h3>'
+      + renderRationale(identity, analysis, reason) + evidence + tiers + '</section>'
       + renderAugmentation(identity, analysis, uev)
-      + (reason.trim() ? '<details class="raw-record" open><summary>판정 사유 원문</summary><pre>'
-        + esc(reason) + '</pre></details>' : '')
-      + section('분석 메모', notesBody);
+      + (includeDiagnostics ? renderDiagnostics(identity, analysis, fallbackNotes) : '');
   }
 
   function nsfwLabel(value, assessmentStatus) {
@@ -531,7 +688,7 @@
         && report.finalization_persistence_in_budget === false) {
       html += '<p class="section-note">시간 예산은 종결 후보를 저장하고 다시 읽어 확인하는 시간까지 측정합니다. 마지막 최종화 기록 저장 I/O는 예산에서 제외됩니다.</p>';
     }
-    html += '<details class="raw-record" open><summary>시도별 종결 후보·최종화</summary>'
+    html += '<details class="raw-record"><summary>시도별 종결 후보·최종화</summary>'
       + '<p class="section-note">종결 후보만 저장되고 최종화되지 않은 시도는 미완료입니다. 후보 출력과 최종 출력은 구분합니다.</p>';
     const attempts = Array.isArray(report.attempts) ? report.attempts : [];
     if (!attempts.length) html += '<p class="presentation-empty">저장된 시도 항목이 없습니다.</p>';
@@ -545,7 +702,7 @@
         + kv('예약 수', attempt.reserved_dispatches) + kv('마지막 측정 시간(ms)', attempt.last_elapsed_ms)
         + kv('후보 출력 참조', attempt.candidate_output) + kv('최종 출력 참조', attempt.output) + '</div>';
     }
-    html += '</details><details class="raw-record" open><summary>전체 입력의 명시 계획·상태</summary>'
+    html += '</details><details class="raw-record"><summary>전체 입력의 명시 계획·상태</summary>'
       + '<p class="section-note">NO_PLAN_PROVIDED는 계획이 제공되지 않은 입력입니다. 검토 결과나 실패 판정으로 계산하지 않습니다.</p>';
     for (const item of (Array.isArray(report.input_rows) ? report.input_rows : [])) {
       const row = object(item);
@@ -655,7 +812,7 @@
       + kv('중앙 DB 쓰기', report.central_db_write) + kv('정식 KPI', report.formal_kpi_status)
       + kv('전체 입력 수', report.input_count) + kv('예산 측정', report.budget) + '</div>'
       + '<p class="section-note">MCP HTTP 요청 1회와 원격 bridge 내부 검색 횟수는 다릅니다. null/UNKNOWN은 확인하지 못한 값이며 0회로 계산하지 않습니다.</p>'
-      + '<details class="raw-record" open><summary>요청별 저장 근거 참조</summary>';
+      + '<details class="raw-record"><summary>요청별 저장 근거 참조</summary>';
     for (const receipt of receipts) {
       html += '<div class="detail-grid">' + kv('요청 ID', receipt.request_id) + kv('요청 상태', receipt.status)
         + kv('최종화 저장', receipt.finalization_recorded) + kv('client HTTP 호출 수', receipt.client_http_invocations)
@@ -663,7 +820,7 @@
         + kv('요청 SHA-256', receipt.request_sha256) + kv('응답 파일 참조', receipt.response_ref)
         + kv('전송 기록 참조', receipt.transport_ref) + '</div>';
     }
-    html += '</details><details class="raw-record" open><summary>전체 입력의 명시 계획·상태</summary>';
+    html += '</details><details class="raw-record"><summary>전체 입력의 명시 계획·상태</summary>';
     for (const row of rows) {
       html += '<div class="detail-grid">' + kv('입력 순서', row.input_index) + kv('post ID', row.post_id)
         + kv('입력 상태', row.state) + '</div>';
@@ -905,13 +1062,13 @@
       + kv('대상 매체', projection.target_media) + kv('요구 조건', projection.request_conditions)
       + kv('작품 역할', projection.work_roles) + kv('관계 근거', projection.work_relation_evidence) + '</div>';
     for (const channel of (Array.isArray(d.channels) ? d.channels : []).map(object)) {
-      html += '<details class="raw-record" open><summary>저장 필드 · ' + esc(displayValue(channel.field)) + '</summary>'
+      html += '<details class="raw-record"><summary>저장 필드 · ' + esc(displayValue(channel.field)) + '</summary>'
         + '<div class="detail-block" style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(displayValue(channel.value))
         + '</div><div class="detail-grid">' + kv('값 종류', channel.value_kind)
         + kv('적용 규칙', channel.rule) + kv('원문 근거 위치', channel.locations) + '</div></details>';
     }
     for (const ledger of (Array.isArray(d.ledgers) ? d.ledgers : []).map(object)) {
-      html += '<details class="raw-record" open><summary>발화 구조 · ' + esc(displayValue(ledger.source_id))
+      html += '<details class="raw-record"><summary>발화 구조 · ' + esc(displayValue(ledger.source_id))
         + '</summary><div class="detail-grid">' + kv('출처 역할', ledger.source_role) + '</div>';
       for (const event of (Array.isArray(ledger.evaluations) ? ledger.evaluations : []).map(object)) {
         html += '<article class="evidence-card"><div class="detail-grid">'
@@ -932,7 +1089,7 @@
       html += '<div class="detail-grid">' + kv('설명 근거 확인', explanation.supported)
         + kv('미해결', explanation.unresolved) + '</div>';
       for (const proof of (Array.isArray(explanation.proofs) ? explanation.proofs : []).map(object)) {
-        html += '<details class="raw-record" open><summary>발화 근거 · ' + esc(displayValue(proof.claim_kind))
+        html += '<details class="raw-record"><summary>발화 근거 · ' + esc(displayValue(proof.claim_kind))
           + '</summary><div class="detail-grid">' + kv('발화자·주장 주체', proof.claimant)
           + kv('출처', proof.source_id) + kv('원문 위치', proof.raw_path)
           + kv('원문 범위', proof.raw_span) + kv('원문 인용', proof.sourcequote)
@@ -956,7 +1113,7 @@
     if (!candidates.length) html += '<p class="presentation-empty">저장된 양수 점수 후보가 없습니다. 작품 없음(NIL) 판정을 뜻하지 않습니다.</p>';
     for (const [index, value] of candidates.slice(0, 100).entries()) {
       const hit = object(value);
-      html += '<details class="raw-record" open><summary>' + esc(index + 1) + ' · '
+      html += '<details class="raw-record"><summary>' + esc(index + 1) + ' · '
         + esc(displayValue(hit.title)) + '</summary><div class="detail-grid">'
         + kv('고정 후보 ID', hit.corpus_candidate_id) + kv('회수 점수', hit.score)
         + kv('작품 ID', hit.work_id) + kv('판본 ID', hit.edition_id) + kv('매체', hit.media_type)
@@ -1010,7 +1167,7 @@
     for (const value of observed.slice(0, 20)) {
       const candidate = object(value);
       if (Array.isArray(candidate.role_observations) && candidate.role_observations.length) {
-        html += '<details class="raw-record" open><summary>원문 역할 기록 · ' + esc(displayValue(candidate.candidate_id))
+        html += '<details class="raw-record"><summary>원문 역할 기록 · ' + esc(displayValue(candidate.candidate_id))
           + '</summary><div class="detail-grid">' + kv('역할·원문 위치', candidate.role_observations) + '</div></details>';
       }
     }
@@ -1122,7 +1279,7 @@
         + kv('기록 receipt SHA-256', observation.receipt_sha256) + '</div>'
         + '<p class="section-note">별칭 근거가 null이면 검증된 별칭 사용을 뜻하지 않습니다. 합성 근거와 source-backed 근거를 구분하며, 갤·갤러리라는 표면만으로 현실 커뮤니티나 작품을 단정하지 않습니다.</p>';
       if (Object.keys(aliases).length) {
-        html += '<details class="raw-record" open><summary>별칭 검증 · 출처 권한과 자료 구분</summary>'
+        html += '<details class="raw-record"><summary>별칭 검증 · 출처 권한과 자료 구분</summary>'
           + '<p class="section-note">검토 권한은 원문 선언입니다. 관계의 진실·검토자 신원을 이 화면에서 인증하지 않습니다.</p>'
           + '<div class="detail-grid">' + kv('별칭 연결 상태', aliases.status) + kv('별칭 연결 사유', aliases.reason_codes)
           + kv('별칭 자료 구분', aliases.data_kind) + kv('별칭 기록 집계', aliases.counts)
@@ -1134,7 +1291,7 @@
       const rows = Array.isArray(observation.observations) ? observation.observations : [];
       for (const value of rows.slice(0, 32)) {
         const row = object(value);
-        html += '<details class="raw-record" open><summary>원문 역할 · ' + esc(displayValue(row.role)) + ' · '
+        html += '<details class="raw-record"><summary>원문 역할 · ' + esc(displayValue(row.role)) + ' · '
           + esc(displayValue(row.candidate_id)) + '</summary><div class="detail-grid">'
           + kv('고정 후보 ID', row.candidate_id) + kv('원문 역할', row.role) + kv('출현 종류', row.mention_kind)
           + kv('제목·별칭 원문 위치', row.mention) + kv('관계 단서 원문 위치', row.relation_cues)
@@ -1143,7 +1300,7 @@
           + kv('별칭 근거 ID', row.alias_evidence_ids) + '</div></details>';
       }
       if (rows.length > 32) html += '<p class="section-note">상세 카드 표시 상한 32개를 넘었습니다. 전체 기록은 아래 저장 원본에서 확인하세요.</p>';
-      html += '<details class="raw-record" open><summary>모호성·부정·전언 등 미결합 근거</summary><div class="detail-grid">'
+      html += '<details class="raw-record"><summary>모호성·부정·전언 등 미결합 근거</summary><div class="detail-grid">'
         + kv('미결합 목록', observation.unresolved) + '</div></details>';
     } else {
       html += '<p class="presentation-empty">구조화 역할 표시 대상이 아닙니다. 미실행·오류·상한 초과·미기록과 알 수 없는 스키마를 기록 성공이나 역할 0건으로 바꾸지 않습니다.</p>'
@@ -1342,7 +1499,7 @@
     if (!candidates.length) html += '<p class="presentation-empty">전달할 후보가 없습니다. 작품 없음(NIL)이나 용어에 의미가 없다는 판정은 아닙니다.</p>';
     for (const value of candidates.slice(0, 16)) {
       const candidate = object(value);
-      html += '<details class="raw-record" open><summary>' + esc(displayValue(candidate.surface_raw || candidate.surface))
+      html += '<details class="raw-record"><summary>' + esc(displayValue(candidate.surface_raw || candidate.surface))
         + ' · ' + esc(displayValue(candidate.sense_candidate_id || candidate.sense_id))
         + '</summary><div class="detail-grid">' + kv('후보 ID', candidate.candidate_id)
         + kv('구분', candidate.namespace) + kv('후보 정의', candidate.definition_text || candidate.definition)
@@ -1849,10 +2006,10 @@
     return base.concat(recent.slice(matched));
   }
 
-  const api = { parseReason, renderReason, renderIdentity, parseLogs, renderLogs, prettyJson, logExportPayload, safeLink,
+  const api = { parseReason, renderReason, renderIdentity, parseLogs, renderLogs, prettyJson, logExportPayload, safeLink, resolveSourcePostUrl,
     formatTps, nextLlmSession, sessionFromSnapshot, llmSessionView, workerActivityView, renderWorkerFlow, throughputView, renderWorkerLogTail,
     mergeWorkerLogTail,
-    renderExplanation, nsfwLabel, nsfwReasonLabel, executionSummary, runCompletionSummary, historyRunSummary, renderHistoryRun,
+    renderExplanation, renderDiagnostics, nsfwLabel, nsfwReasonLabel, executionSummary, runCompletionSummary, historyRunSummary, renderHistoryRun,
     renderExecutionConfig, renderPairedExecution, renderSemanticReview, renderRecoveryActivation, renderRecoveryExecution, renderRecoveryProvider,
     renderRecoveryNative, renderRunContext, renderContextDiagnostics, renderCandidateRetrieval, renderCandidateReranker,
     renderCandidateCalibrationPolicy, renderCandidateCalibration, renderCandidateCapture,

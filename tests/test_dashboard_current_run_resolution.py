@@ -63,10 +63,16 @@ class CurrentResultPathContract(unittest.IsolatedAsyncioTestCase):
             pending = current.with_name("result_pending_snapshot.json")
             historical = out_dir / "expert_result_20260922_210603_632991.json"
             current.parent.mkdir(parents=True)
-            current.write_text(json.dumps(_result(2, "현재 제목", "Medium")), encoding="utf-8")
+            rows = _result(2, "현재 제목", "Medium")
+            rows[0].update(gallery_id="current", url="javascript:alert(1)", image_urls=["cover.png"])
+            rows[0]["analysis_result"]["analysis"] = {"community_augmentation": None}
+            current.write_text(json.dumps(rows), encoding="utf-8")
             pending.write_text("[]", encoding="utf-8")
-            historical.write_text(json.dumps(_result(2, "과거 제목", "High")), encoding="utf-8")
-            state = _State(str(current.resolve()), summary={"post_id": 2, "title": "현재 요약"})
+            history = _result(2, "과거 제목", "High")
+            history[0].update(gallery_id="old", comments=["과거 댓글"])
+            historical.write_text(json.dumps(history), encoding="utf-8")
+            state = _State(str(current.resolve()), summary={"post_id": 2, "title": "현재 요약",
+                                                           "has_augmentation": True, "augmentation_source": "llm_stage2"})
 
             with (
                 patch.object(server_module, "monitor", state),
@@ -76,11 +82,19 @@ class CurrentResultPathContract(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(server_module._candidate_result_paths(), [current.resolve(), pending.resolve()])
                 transport = httpx.ASGITransport(app=server_module.app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    [summary] = (await client.get("/api/results")).json()["items"]
                     response = await client.get("/api/results/2")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["official_title"], "현재 제목")
         self.assertEqual(response.json()["confidence"], "Medium")
+        expected = {"url": "https://gall.dcinside.com/mgallery/board/view/?id=current&no=2",
+                    "gallery_id": "current", "comment_count": None, "image_count": 1,
+                    "has_augmentation": False, "augmentation_source": None}
+        for result in (summary, response.json()):
+            self.assertEqual({key: result[key] for key in expected}, expected)
+        self.assertIsNone(response.json()["comments"])
+        self.assertTrue(state.summary["has_augmentation"])
 
     async def test_missing_current_files_return_summary_instead_of_history(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,6 +313,42 @@ class LargeDashboardRunTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(server_module._history_index.cache_clear)
         transport = httpx.ASGITransport(app=server_module.app)
         return await self.enterAsyncContext(httpx.AsyncClient(transport=transport, base_url="http://test"))
+
+    async def test_large_checkpoint_restores_metadata_for_live_and_history_without_full_read(self):
+        row = json.loads(self.row(1))
+        item = row["result"]
+        item["run_meta"]["publication_scope_id"] = "scope"
+        comments = [f"댓글 {i}" for i in range(37)]
+        item.update(gallery_id="novel", comments=comments, image_urls=["first.png"],
+                    content_blocks=[{"type": "image", "url": "first.png"}, {"type": "image", "src": "second.png"}])
+        aug = {"augmentation_source": "uev_promoted_only", "vector_document": "체크포인트의 증강 전문"}
+        item["analysis_result"]["analysis"] = {"community_augmentation": aug}
+        self.checkpoint.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        self.manifest.write_text(json.dumps(dict(self.binding, completed_count=1,
+                                                 checkpoint_jsonl=str(self.checkpoint))), encoding="utf-8")
+        self.state.ingest_event("post_complete", {"post_id": 1, "comments": comments[:30]})
+        self.assertEqual(self.state.get_result_summary(1)["comment_count"], 30)
+        with patch.object(server_module, "_load_result_file", side_effect=AssertionError("full read")):
+            transport = httpx.ASGITransport(app=server_module.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                [live_row] = (await client.get("/api/results")).json()["items"]
+                live = (await client.get("/api/results/1")).json()
+            client = await self.history_client()
+            key = (await client.get("/api/runs")).json()[0]["run_key"]
+            [history_row] = (await client.get(f"/api/runs/{key}/results")).json()["items"]
+            history = (await client.get(f"/api/runs/{key}/posts/1")).json()
+        expected = {"url": "https://gall.dcinside.com/mgallery/board/view/?id=novel&no=1",
+                    "gallery_id": "novel", "comment_count": 37, "image_count": 2,
+                    "has_augmentation": True, "augmentation_source": "uev_promoted_only"}
+        for result in (live_row, live, history_row, history):
+            self.assertEqual({field: result[field] for field in expected}, expected)
+        for summary in (live_row, history_row):
+            for heavy in ("content", "comments", "image_urls", "content_blocks", "analysis", "analysis_result"):
+                self.assertNotIn(heavy, summary)
+        self.assertEqual(live["comments"], comments)
+        self.assertEqual(history["comments"], comments)
+        self.assertEqual(live["analysis"]["community_augmentation"], aug)
+        self.assertEqual(history["analysis_result"]["analysis"]["community_augmentation"], aug)
 
     async def test_large_history_pages_detail_and_bound_worker_log(self):
         client = await self.history_client()

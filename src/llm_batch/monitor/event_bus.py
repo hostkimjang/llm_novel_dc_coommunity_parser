@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from .run_index import COMMENT_PREVIEW_LIMIT, post_metadata
+
 
 # ─── LLM 처리 속도(TPS) 집계 ───
 _LLM_TPS_WINDOW_S = 60.0  # 전체 처리 속도를 계산하는 최근 구간(초)
@@ -246,9 +248,9 @@ class MonitorState:
     def emit(self, event_type: str, data: Optional[Dict[str, Any]] = None) -> None:
         """이벤트를 발행하고 SSE 구독자에게 브로드캐스트"""
         data = data or {}
-        if event_type == "llm_stream":
+        if event_type in {"llm_stream", "post_complete"}:
             data = dict(data)
-            if data.get("worker_id") is None:
+            if event_type == "llm_stream" and data.get("worker_id") is None:
                 data["worker_id"] = getattr(self._log_worker, "worker_id", -1)
         timestamp = datetime.now().isoformat()
         if event_type in {"post_start", "worker_activity", "storage_progress", "expert_start", "expert_done"}:
@@ -283,7 +285,7 @@ class MonitorState:
         원래 시각을 유지하고 이벤트를 되돌려 보내지 않도록 emit()을 거치지 않는다.
         """
         data = data or {}
-        if event_type == "llm_stream":
+        if event_type in {"llm_stream", "post_complete"}:
             data = dict(data)
         timestamp = ts or datetime.now().isoformat()
         if event_type in {"post_start", "worker_activity", "storage_progress", "expert_start", "expert_done"}:
@@ -296,6 +298,16 @@ class MonitorState:
             "ts": timestamp,
         })
         return True
+
+    @staticmethod
+    def _restore_comment_count(existing, incoming):
+        """구형 요약 뒤에 전체 건수가 도착해도 완료 이벤트를 다시 집계하지 않는다."""
+        if existing is None or existing.get("comment_count") not in (None, COMMENT_PREVIEW_LIMIT):
+            return
+        if type(incoming.get("comment_count")) is int:
+            count = post_metadata(existing, incoming)["comment_count"]
+            if count is not None:
+                existing["comment_count"] = count
 
     def load_status_snapshot(self, snapshot: Dict[str, Any]) -> None:
         """expert_main의 스냅샷으로 누계와 요약을 다시 맞춘다.
@@ -398,6 +410,9 @@ class MonitorState:
                         pid = item["post_id"]
                         if pid not in merged_by_id:
                             copy_item = dict(item)
+                            # 식별자만 온 행은 체크포인트에서 복구할 때까지 작게 유지한다.
+                            if len(item) > 1 or pid in self._summary_by_id:
+                                copy_item.update(post_metadata(item, self._summary_by_id.get(pid)))
                             merged_by_id[pid] = copy_item
                             merged.append(copy_item)
                 for existing in self.post_summaries:
@@ -407,6 +422,11 @@ class MonitorState:
                         merged.append(existing)
                 self.post_summaries = merged
                 self._summary_by_id = merged_by_id
+            elif isinstance(summaries, list):
+                # 완료 건수가 그대로여도 30개 미리보기의 전체 건수가 뒤늦게 올 수 있다.
+                for item in summaries:
+                    if isinstance(item, dict) and type(item.get("post_id")) is int:
+                        self._restore_comment_count(self._summary_by_id.get(item["post_id"]), item)
             # 이미 받은 이벤트보다 누계가 줄지 않도록 더 큰 값을 택한다.
             # 요약 리스트가 500건 캡으로 잘려도 진행률은 이 값으로 유지된다.
             self.done_count = max(self.done_count, int(snapshot.get("done_count", 0) or 0))
@@ -617,24 +637,33 @@ class MonitorState:
         }
 
     def get_result_by_post_id(self, post_id: int) -> Optional[Dict[str, Any]]:
+        if type(post_id) not in (int, str):
+            return None
         with self._lock:
             item = self._summary_by_id.get(post_id)
             return dict(item) if item is not None else None
 
-    get_result_summary = get_result_by_post_id
+    def get_result_summary(self, post_id: int) -> Optional[Dict[str, Any]]:
+        item = self.get_result_by_post_id(post_id)
+        if item is not None and "gallery_id" not in item:
+            item.update(post_metadata(item))
+        return item
 
     def restore_completed(self, binding, summaries):
-        """스냅샷 누락분만 앞에 붙인다. 복구 중 들어온 이벤트와 누계는 유지한다."""
+        """체크포인트로 원글 정보를 보완하고 누락분만 앞에 붙인다. 이벤트와 누계는 유지한다."""
         with self._lock:
             if binding != (self.output_file, self.run_id, self.publication_scope_id):
                 return
             remaining = self.done_count - len(self.post_summaries)
             missing = []
             for item in summaries:
-                if len(missing) >= remaining:
-                    break
                 pid = item["post_id"]
-                if pid not in self._summary_by_id and pid not in self.active_posts:
+                existing = self._summary_by_id.get(pid)
+                if existing is not None:
+                    # 복구 중 도착한 완료 이벤트의 흐름·토큰·워커 정보는 건드리지 않는다.
+                    if existing is not item:
+                        existing.update(post_metadata(item, existing))
+                elif len(missing) < remaining and pid not in self.active_posts:
                     self._summary_by_id[pid] = item
                     missing.append(item)
             self.post_summaries[:0] = missing
@@ -1152,6 +1181,14 @@ class MonitorState:
 
             elif event_type == "post_complete":
                 post_id = data.get("post_id")
+                # True와 1을 같은 게시글로 색인하거나 객체를 사전 키로 쓰지 않는다.
+                if type(post_id) not in (int, str):
+                    post_id = None
+                # 발행·수신 모두 원본과 분리한 전달용 사본에서 미리보기를 자른다.
+                existing = self._summary_by_id.get(post_id)
+                data.update(post_metadata(data, existing))
+                if isinstance(data.get("comments"), list):
+                    data["comments"] = data["comments"][:COMMENT_PREVIEW_LIMIT]
                 self.current_expert = ""
                 self.current_expert_status = ""
 
@@ -1182,7 +1219,8 @@ class MonitorState:
                 # 중복으로 같은 post_complete가 두 번 들어와도 카운터/토큰이
                 # 이중 가산되지 않는다. (내장 모드에서는 post_id가 중복 emit되지
                 # 않으므로 동작 변화 없음)
-                if post_id is not None and post_id in self._summary_by_id:
+                if existing is not None:
+                    self._restore_comment_count(existing, data)
                     return
                 if post_id is not None:
                     self._summary_by_id[post_id] = summary
@@ -1409,7 +1447,7 @@ class MonitorState:
             "title": data.get("title", ""),
             "author": data.get("author"),
             "created_at": data.get("created_at"),
-            "url": data.get("url"),
+            **post_metadata(data),
             "is_relevant": data.get("is_relevant"),
             "identity_state": data.get("identity_state"),
             "is_novel_related": data.get("is_novel_related"),

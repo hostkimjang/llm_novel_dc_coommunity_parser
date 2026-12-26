@@ -21,13 +21,13 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .event_bus import monitor
 from .run_index import (
-    RESULT_LIMIT, RunIndex, _row_bindings, bound_manifest, bound_manifest_rows,
-    direct_path, history_checkpoint_path, inside, official_result, row_meta,
+    COMMENT_PREVIEW_LIMIT, RESULT_LIMIT, RunIndex, _row_bindings, bound_manifest, bound_manifest_rows,
+    direct_path, history_checkpoint_path, inside, official_result, post_metadata, row_meta,
 )
 from .recovery_view import bind_recovery_view_row, read_recovery_view
 from .recovery_provider_view import bind_recovery_provider_view_row, read_recovery_provider_view
@@ -93,6 +93,11 @@ async def index():
     if html_file.exists():
         return HTMLResponse(html_file.read_text(encoding="utf-8"))
     return HTMLResponse("<h1>Dashboard index.html not found</h1>", status_code=404)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.get("/api/health")
@@ -386,7 +391,7 @@ def _find_post_in_result_file(filepath: Path, post_id: int, record=None) -> Opti
 
     for raw_item in data:
         item = _unwrap_result_item(raw_item)
-        if item.get("post_id") == post_id:
+        if type(item.get("post_id")) is int and item["post_id"] == post_id:
             return item
     return None
 
@@ -558,9 +563,11 @@ class _CheckpointIndex(_AppendIndex):
         finally:
             self.lock.release()
 
-    def lookup(self, post_id=None):
+    def lookup(self, post_id=None, *, post_ids=None):
         with self.lock, self.path.open("rb") as stream:
             self.update(stream)
+            if post_ids is not None:
+                return {pid: self.entries[pid][2] for pid in post_ids if pid in self.entries}
             if post_id is None:
                 return [entry[2] for entry in self.entries.values()]
             entry = self.entries.get(post_id)
@@ -747,6 +754,17 @@ def _summary_needs_identity_enrichment(item: Dict[str, Any]) -> bool:
     return missing_structure or missing_scope or missing_reason
 
 
+def _checkpoint_page(output, status, post_ids):
+    """완료 이벤트에서 생략된 원글 정보를 현재 실행의 색인으로만 보완한다."""
+    try:
+        index = _current_checkpoint(output, status)
+        if index:
+            return index.lookup(post_ids=post_ids)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
 def _build_live_results_payload(
     offset: int = 0,
     limit: int = 200,
@@ -754,38 +772,77 @@ def _build_live_results_payload(
     q: str = "",
     relevance: str = "all",
 ) -> Dict[str, Any]:
+    status = monitor.get_status()
     payload = monitor.get_results(offset=offset, limit=limit, order=order, q=q, relevance=relevance)
     items = payload.get("items") or []
 
-    if not items or not any(_summary_needs_identity_enrichment(item) for item in items):
+    if not items:
         return payload
 
-    for path in _candidate_result_paths():
-        if not path.exists():
-            continue
+    output, _ = _current_output_binding(status)
+    if not output and not any(_summary_needs_identity_enrichment(item) for item in items):
+        return payload
+
+    # 상세 조회와 같은 순서로 결과·저장 대기 목록·체크포인트에서 누락분을 찾는다.
+    # bool은 정수와 같은 키로 조회될 수 있고 객체형 식별자는 해시할 수 없다.
+    # 구형 이벤트의 댓글 수가 미리보기 한도와 같으면 전체 건수를 확인해야 한다.
+    remaining = {
+        item["post_id"] for item in items
+        if type(item.get("post_id")) in (int, str)
+        and (
+            _summary_needs_identity_enrichment(item)
+            or "gallery_id" not in item
+            or item.get("comment_count") in (None, COMMENT_PREVIEW_LIMIT)
+        )
+    }
+    saved = {}
+    by_post_id = {}
+    checkpoint_tried = False
+    for path in _candidate_result_paths(status):
+        if not remaining:
+            break
         try:
+            if not path.exists():
+                continue
+            if path == output and not official_result(path) and path.stat().st_size > RESULT_LIMIT:
+                checkpoint_tried = True
+                saved = _checkpoint_page(output, status, remaining)
+                remaining.difference_update(saved)
+                continue
             raw_items = _load_result_file(path)
-        except Exception:
+        except (OSError, ValueError, RecursionError):
             continue
-        by_post_id = {}
         for raw_item in raw_items:
             item = _unwrap_result_item(raw_item)
             post_id = item.get("post_id")
-            if post_id is not None:
-                by_post_id[post_id] = raw_item
-        enriched_items = []
-        changed = False
-        for summary in items:
-            raw_item = by_post_id.get(summary.get("post_id"))
-            if raw_item is not None and _summary_needs_identity_enrichment(summary):
-                enriched_items.append(_enrich_summary_from_result(summary, raw_item))
-                changed = True
-            else:
-                enriched_items.append(summary)
-        if changed:
-            payload["items"] = enriched_items
+            if type(post_id) in (int, str) and post_id in remaining:
+                by_post_id[post_id] = item
+                remaining.remove(post_id)
+                if not remaining:
+                    break
+        # 현재 경로가 지정되지 않은 구형 실행도 여러 과거 결과를 섞지 않는다.
+        if not output and by_post_id:
             break
+    if remaining and output and not official_result(output) and not checkpoint_tried:
+        saved = _checkpoint_page(output, status, remaining)
 
+    if _binding_key(status) != _binding_key(monitor.get_status()):
+        return payload
+    enriched_items = []
+    for summary in items:
+        pid = summary.get("post_id")
+        if type(pid) not in (int, str):
+            pid = None
+        raw_item = by_post_id.get(pid)
+        if raw_item is not None and _summary_needs_identity_enrichment(summary):
+            summary = _enrich_summary_from_result(summary, raw_item)
+        elif pid in saved or (raw_item is not None and output):
+            source = saved[pid] if pid in saved else raw_item
+            summary = {**summary, **post_metadata(source, summary)}
+        elif "gallery_id" not in summary:
+            summary = {**summary, **post_metadata(summary)}
+        enriched_items.append(summary)
+    payload["items"] = enriched_items
     return payload
 
 
@@ -795,6 +852,7 @@ def _enrich_summary_from_result(summary: Dict[str, Any], item: Dict[str, Any]) -
     novel = identity.get("novel_identity") or {}
     enriched = dict(summary)
     enriched.update({
+        **post_metadata(item, summary),
         "is_relevant": identity.get("is_relevant", summary.get("is_relevant")),
         "identity_state": identity.get("identity_state", summary.get("identity_state")),
         "is_novel_related": identity.get("is_novel_related", summary.get("is_novel_related")),
@@ -834,6 +892,7 @@ def _to_history_summary(item: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "post_id": item.get("post_id"),
         "title": item.get("title", ""),
+        **post_metadata(item),
         "is_relevant": identity.get("is_relevant"),
         "official_title": novel.get("official_title"),
         "confidence": novel.get("confidence"),
@@ -860,9 +919,9 @@ def _to_live_detail(item: Dict[str, Any], summary: Optional[Dict[str, Any]] = No
         "title": item.get("title", ""),
         "author": item.get("author"),
         "created_at": item.get("created_at"),
-        "url": item.get("url"),
+        **post_metadata(item, summary),
         "content": item.get("content") or [],
-        "comments": item.get("comments") or [],
+        "comments": item.get("comments"),
         "is_relevant": identity.get("is_relevant"),
         "official_title": novel.get("official_title"),
         "confidence": novel.get("confidence"),
@@ -942,7 +1001,9 @@ def _history_item(item, record, recovery_view=None, provider_view=None, native_v
     if official_result(record.path):
         result["run_meta"] = row_meta(result)
         result["run_manifest"] = record.row_binding(result)
+        result.update(post_metadata(result))
         return result
+    # 복구 보고서는 저장된 원본 행과 대조한 뒤에만 화면용 필드를 추가한다.
     recovery = (read_recovery_view(record.path, _OUT_DIR, item=result) if recovery_view is None
                 else bind_recovery_view_row(recovery_view, result))
     provider = (read_recovery_provider_view(record.path, _OUT_DIR, item=result) if provider_view is None
@@ -955,6 +1016,7 @@ def _history_item(item, record, recovery_view=None, provider_view=None, native_v
     result["recovery_provider_execution"] = provider
     result["recovery_native_execution"] = native
     result["recovery_native_export_manifest"] = bound_manifest(record.path, _OUT_DIR, manifest_path=record.manifest)
+    result.update(post_metadata(result))
     return result
 
 
@@ -1417,7 +1479,7 @@ async def sse_stream():
             # 현재까지의 결과도 전송 (재연결 시 누락 복구)
             # limit 200이면 초기 페이로드가 ~240KB에 달해 접속/재연결마다 부담 —
             # 50건이면 첫 화면 채우기에 충분하고 나머지는 /api/results 페이지로.
-            results = _build_live_results_payload(offset=0, limit=50, order="desc")
+            results = await asyncio.to_thread(_build_live_results_payload, offset=0, limit=50, order="desc")
             if results["items"]:
                 yield f"event: restore\ndata: {json.dumps(results['items'], ensure_ascii=False, default=str)}\n\n"
 

@@ -8,13 +8,14 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from llm_batch.monitor import server
-from llm_batch.monitor.run_index import RunIndex, bound_manifest, row_meta, summary
+from llm_batch.monitor.run_index import RunIndex, bound_manifest, post_metadata, row_meta, summary
 
 
 RID = "20261007_204136_138377"
@@ -47,6 +48,66 @@ class State:
 
     def get_result_summary(self, post_id):
         return {"post_id": post_id, "title": "실행 중 요약"}
+
+
+class PostMetadataTest(unittest.TestCase):
+    def test_saved_post_url_precedes_synthetic_link_and_keeps_query_and_fragment(self):
+        url = "https://gall.dcinside.com/board/view/?id=original&no=12&page=3#comment"
+        meta = post_metadata({"post_id": 12, "gallery_id": "other", "url": url})
+        self.assertEqual((meta["url"], meta["gallery_id"]), (url, "other"))
+        self.assertEqual(post_metadata({"url": url})["gallery_id"], "original")
+        self.assertEqual(post_metadata({"post_id": 12}, {"post_id": 12, "url": url})["url"], url)
+        self.assertIsNone(post_metadata({"post_id": 13}, {"post_id": 12, "url": url})["url"])
+        other = post_metadata({"post_id": 12, "gallery_id": "other"}, {"post_id": 12, "url": url, "comment_count": 9})
+        self.assertEqual(other["url"], "https://gall.dcinside.com/mgallery/board/view/?id=other&no=12")
+        self.assertIsNone(other["comment_count"])
+
+    def test_link_fallback_encodes_gallery_and_preserves_leading_zeroes(self):
+        gallery = "aa &한글"
+        for pid in (12, "0012"):
+            with self.subTest(pid=pid):
+                meta = post_metadata({"post_id": pid, "gallery_id": gallery, "url": " "})
+                parts = urlsplit(meta["url"])
+                self.assertEqual((parts.scheme, parts.netloc, parts.path),
+                                 ("https", "gall.dcinside.com", "/mgallery/board/view/"))
+                self.assertEqual(parse_qs(parts.query), {"id": [gallery], "no": [str(pid)]})
+                self.assertEqual(meta["gallery_id"], gallery)
+        self.assertIsNone(post_metadata({"post_id": 12})["url"])
+        self.assertIsNone(post_metadata({"gallery_id": gallery})["url"])
+
+    def test_invalid_post_id_cannot_create_a_link(self):
+        for pid in (-1, 0, True, "obj", {}, "", "000", "-1", "１２", 1.5):
+            with self.subTest(pid=pid):
+                self.assertIsNone(post_metadata({"post_id": pid, "gallery_id": "g"})["url"])
+
+    def test_unsafe_url_can_only_fall_back_to_valid_post_coordinates(self):
+        for url in ("javascript:alert(1)", "data:text/html,test", "//example.org/post",
+                    "https://user@example.org/", "https://example.org:bad/", 'https://example.org/"x',
+                    "https://example.org/\npost"):
+            with self.subTest(url=url):
+                self.assertIsNone(post_metadata({"url": url})["url"])
+                meta = post_metadata({"url": url, "post_id": 7, "gallery_id": "g"})
+                self.assertEqual(meta["url"], "https://gall.dcinside.com/mgallery/board/view/?id=g&no=7")
+
+    def test_comment_count_distinguishes_absent_empty_and_preview(self):
+        for row_data, count in (
+            ({}, None), ({"comments": None}, None), ({"comments": []}, 0),
+            ({"comments": ["글", {"content": "답글"}]}, 2), ({"comment_count": 37}, 37),
+            ({"comments": ["댓글"] * 30, "comment_count": 37}, 37),
+        ):
+            with self.subTest(row_data=row_data):
+                actual = post_metadata({"post_id": 7, **row_data})["comment_count"]
+                self.assertIs(type(actual), type(count))
+                self.assertEqual(actual, count)
+
+    def test_explicit_null_augmentation_clears_stale_success(self):
+        stale = {"post_id": 7, "has_augmentation": True, "augmentation_source": "llm_stage2"}
+        for detail in ({"analysis": {"community_augmentation": None}},
+                       {"analysis_result": {"analysis": {"community_augmentation": None}}}):
+            with self.subTest(detail=detail):
+                meta = post_metadata({"post_id": 7, **detail}, stale)
+                self.assertIs(meta["has_augmentation"], False)
+                self.assertIsNone(meta["augmentation_source"])
 
 
 class RunIndexContract(unittest.IsolatedAsyncioTestCase):
@@ -125,6 +186,29 @@ class RunIndexContract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live["analysis_notes"], "독립 메모")
         self.assertFalse(live["analysis"]["is_nsfw"])
         self.assertEqual(before, (path.read_bytes(), manifest.read_bytes()))
+
+    async def test_regular_history_and_live_detail_keep_post_metadata_outside_heavy_fields(self):
+        item = row()
+        url = "https://gall.dcinside.com/board/view/?id=novel&no=7&page=2#reply"
+        item.update(url=url, comments=[], image_urls=["a.png", "b.png"],
+                    content_blocks=[{"type": "image", "url": "a.png"}])
+        aug = {"augmentation_source": "llm_stage2", "vector_document": "상세 전용 문서"}
+        item["analysis_result"]["analysis"]["community_augmentation"] = aug
+        path, _, _ = self.result(rows=[item])
+        self.stack.enter_context(patch.object(server, "monitor", State(path)))
+        key = (await self.runs())[0]["run_key"]
+        [summary_row] = (await self.client.get(f"/api/runs/{key}/results")).json()["items"]
+        history = (await self.client.get(f"/api/runs/{key}/posts/7")).json()
+        live = (await self.client.get("/api/results/7")).json()
+        expected = {"url": url, "gallery_id": "novel", "comment_count": 0, "image_count": 2,
+                    "has_augmentation": True, "augmentation_source": "llm_stage2"}
+        for result in (summary_row, history, live):
+            self.assertEqual({field: result[field] for field in expected}, expected)
+        for field in ("comments", "content_blocks", "image_urls", "analysis_result", "analysis", "community_augmentation"):
+            self.assertNotIn(field, summary_row)
+        self.assertEqual(history["analysis_result"]["analysis"]["community_augmentation"], aug)
+        self.assertEqual(live["analysis"]["community_augmentation"], aug)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [item])
 
     async def test_completion_counters_preserve_types_in_live_history_and_index(self):
         cases = {

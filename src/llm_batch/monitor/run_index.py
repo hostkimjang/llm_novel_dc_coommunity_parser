@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 FINAL_RESULT = re.compile(r"^expert_result_(\d{8}_\d{6}_\d+)\.json$")
 RUN_ID = re.compile(r"^\d{8}_\d{6}_\d+$")
@@ -20,6 +21,7 @@ OFFICIAL_PATH = re.compile(r"m3_wave[0-9]+_[0-9]{8}(/s[0-9]+_official_shadow[0-9
 PRUNED = {"image_cache", "frames", "web_cache", "docker_logs", "launcher_logs", "__pycache__", ".pytest_cache"}
 MANIFEST_LIMIT = 2 * 1024 * 1024
 RESULT_LIMIT = 128 * 1024 * 1024
+COMMENT_PREVIEW_LIMIT = 30
 RECENT_CURRENT_LIMIT = 24
 MANIFEST_KEYS = (
     "run_id", "publication_scope_id", "terminal_artifacts_finalized", "completed_count",
@@ -230,6 +232,124 @@ def summary(payload: dict[str, Any]) -> dict[str, Any]:
 def row_meta(item: dict[str, Any]) -> dict[str, Any]:
     meta = item.get("run_meta")
     return {key: meta[key] for key in ROW_META_KEYS if key in meta} if isinstance(meta, dict) else {}
+
+
+def _text(value: Any) -> str | None:
+    if isinstance(value, str):
+        value = value.strip()
+        if value and value.isprintable():
+            return value
+    return None
+
+
+def _source_link(item: dict[str, Any]) -> tuple[str | None, str | None]:
+    gallery = _text(item.get("gallery_id"))
+    url = _text(item.get("url"))
+    if not url or re.search(r'[\s\\<>"\x00-\x1f]', url):
+        return None, gallery
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+            return None, gallery
+        # 포트가 숫자가 아니거나 허용 범위를 벗어나면 ValueError가 발생한다.
+        _ = parts.port
+    except ValueError:
+        return None, gallery
+    if not gallery:
+        gallery = _text(parse_qs(parts.query).get("id", [None])[0])
+    return url, gallery
+
+
+def _valid_source_id(value: Any) -> bool:
+    # 문자열은 앞자리 0을 보존하되, 전부 0이거나 ASCII 숫자가 아니면 거절한다.
+    if type(value) is int:
+        return value > 0
+    return isinstance(value, str) and re.fullmatch(r"0*[1-9][0-9]*", value) is not None
+
+
+def _saved_count(row: dict[str, Any], key: str) -> int | None:
+    count = row.get(key)
+    return count if type(count) is int and count >= 0 else None
+
+
+def _comment_count(item: dict[str, Any], fallback: dict[str, Any]) -> int | None:
+    comments = item.get("comments")
+    count = _saved_count(item, "comment_count")
+    if isinstance(comments, list):
+        count = max(len(comments), count or 0)
+    if count is None:
+        return _saved_count(fallback, "comment_count")
+    # 구형 이벤트·스냅샷은 미리보기 길이만 보낸다. 이미 아는 전체 건수를 줄이지 않는다.
+    if count == COMMENT_PREVIEW_LIMIT:
+        return max(count, _saved_count(fallback, "comment_count") or 0)
+    return count
+
+
+def _image_count(item: dict[str, Any], fallback: dict[str, Any]) -> int:
+    images = item.get("image_urls")
+    blocks = item.get("content_blocks")
+    if not isinstance(images, list) and not isinstance(blocks, list):
+        count = _saved_count(item, "image_count")
+        return count if count is not None else _saved_count(fallback, "image_count") or 0
+
+    urls = set()
+    anonymous = 0
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "image":
+                continue
+            url = _text(block.get("url") or block.get("image_url") or block.get("src"))
+            if url:
+                urls.add(url)
+            else:
+                anonymous += 1
+    # URL 없는 블록은 별도 URL 목록과 같은 이미지일 수 있으므로 최소 확인 수만 보장한다.
+    block_count = len(urls) + anonymous
+    if isinstance(images, list):
+        urls.update(url for image in images if (url := _text(image)))
+    return max(block_count, len(urls))
+
+
+def post_metadata(item: dict[str, Any], fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    """원글과 이벤트·스냅샷 요약에서 목록과 상세에 공통으로 쓰는 값만 추린다."""
+    fallback = fallback or {}
+    pid = item.get("post_id")
+    valid_pid = _valid_source_id(pid)
+    saved_pid = fallback.get("post_id", pid)
+    if type(saved_pid) is not type(pid) or saved_pid != pid:
+        fallback = {}
+    url, gallery = _source_link(item)
+    if valid_pid and fallback:
+        saved_url, saved_gallery = _source_link(fallback)
+        if gallery and saved_gallery and gallery != saved_gallery:
+            fallback = {}
+        elif not gallery or gallery == saved_gallery:
+            url = url or saved_url
+            gallery = gallery or saved_gallery
+    if not url and gallery and valid_pid:
+        query = urlencode({"id": gallery, "no": pid})
+        url = f"https://gall.dcinside.com/mgallery/board/view/?{query}"
+
+    result = item.get("analysis_result")
+    analysis = result.get("analysis") if isinstance(result, dict) else item.get("analysis")
+    analysis = analysis if isinstance(analysis, dict) else {}
+    if "community_augmentation" in analysis or "community_augmentation" in item:
+        aug = analysis.get("community_augmentation", item.get("community_augmentation"))
+        has_aug = isinstance(aug, dict) and bool(aug)
+        source = _text(aug.get("augmentation_source")) if has_aug else None
+    else:
+        # 이벤트가 이미 요약된 경우 증강 본문 없이 출처와 유무만 전달된다.
+        saved = item if "has_augmentation" in item or "augmentation_source" in item else fallback
+        source = _text(saved.get("augmentation_source"))
+        has_aug = saved.get("has_augmentation", bool(source)) is True
+    return {
+        "url": url,
+        "gallery_id": gallery,
+        "comment_count": _comment_count(item, fallback),
+        "image_count": _image_count(item, fallback),
+        "has_augmentation": has_aug,
+        "augmentation_source": source if has_aug else None,
+    }
 
 
 def _row_bindings(meta: dict[str, Any], key: str) -> set[str]:
