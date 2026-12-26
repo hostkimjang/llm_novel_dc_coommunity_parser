@@ -2,6 +2,122 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-26 KST · Pickvel 벡터 검색 증강 v2와 대시보드 검증
+
+**실행·회귀 검증 통과, 증강 품질 NO-GO.** [R2 독립 감사](../../out/canary_pickvel_aug_20261226/CANARY24_R2_QUALITY_AUDIT_OPUS56_KO.md)에서 G1·G2·G4·G5는 통과했으나 5개 글에 A급 오류 6개가 남아 G3을 통과하지 못했다. 총점 72.7점도 조건부 기준 75점에 못 미쳤다. [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다.
+
+### 증강 v2 호환성과 판정 재생
+
+- [`CommunityAugmentation` v2](../../src/llm_batch/domain/models.py#L376-L403)는 식별 근거 `identification_rationale`, 독자 평판 `community_reputation_summary`, 인물 메모 `character_notes`, 자연어 질의 `natural_search_queries`, 임베딩용 서술 `vector_document`를 추가했다. v1 필드 14개와 버전은 유지하고 새 값이 없으면 문자열은 `null`, 목록은 `[]`로 읽는다.
+- [1만 건 체크포인트](../../out/test_run_10000_20261224/results_10000_checkpoint.jsonl)는 Stage 2 도입 전 기록이다. 공개 1,535건의 저장 메모에 `1910d505c`의 `promote_uev_to_augmentation`을 적용했다. 색인 문구가 없는 173건을 제외한 v1 재구성본 1,362/1,362건에서 기존 필드와 버전이 유지됐다(**하위 호환 100%**). R1·R2의 실제 v2 증강 32/32건도 JSON 왕복 후 같았다. [호환성 시험](../../tests/test_hybrid_m3_vlm_and_augmentation.py#L393-L435)에서 미기록과 목록 상한도 다룬다.
+- [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py#L2055-L2097)는 출력 직전에 `_public_reason`으로 `c1` 등 후보 기호를 작품명으로 바꾼다. 제목을 확인할 수 없으면 ‘후보 작품’으로 표시한다. 판정 데이터는 유지한다. 공개 사유의 후보 기호 노출은 1만 건 시험 209/1,535건(13.6%)에서 카나리 각 0/16건(0%)으로 줄었다. `_identification_hint`는 대조 메모에서 글 쪽만 취해 공식 소개·태그를 제외한다.
+- P6-2 검증에서는 공식 W44–W50과 M4 **8회**의 저장본을 `output_tiers.classify_row`로 재계산했다. 작품·상품·검토 큐의 차이는 **0/7,900행, 0/345,100필드**였다. W44는 당시 저장하지 않은 검토 큐 키 5개를 제외했다. 모델·검색을 새로 호출하지 않았다. OCR 단독 근거는 [`tier2_review` 격리 시험](../../tests/test_hybrid_m3_vlm_and_augmentation.py#L319-L332)으로 확인했다.
+- P6-2 지정 회귀 시험에서 Python 3.12.6(11개 파일) **2,120건과 하위 검사 85건**, Node 24.19.0(5개 파일) **155/155건**이 통과했다. 첫 실행에서 건너뛴 Python 1건과 Node 3건은 각각 Playwright와 저장된 화면 자료를 연결해 다시 검사했다. 최종 실패·건너뜀은 0건이다. `py_compile`은 17/17건 통과했다. [대시보드 점검 명령](EXPERT_DASHBOARD_DESIGN_KO.md#점검)과 아래 명령으로 관련 영역을 다시 확인할 수 있다.
+
+```powershell
+.venv312/Scripts/python.exe -B -m pytest -p no:cacheprovider -q tests/test_hybrid_m3_vlm_and_augmentation.py tests/test_expert_main_input_loader.py tests/test_decision_tracing_llm.py
+```
+
+### 댓글 누락 정정과 입력 경고
+
+**1만 건 안정성 시험 `20261224_180524_454217`은 연결된 댓글이 0건이었다.** [표본](../../out/test_run_10000_20261224/input_10000_unseen.jsonl)은 `post_id`별 첫 행만 남겨 원글 9,991행과 원글이 표본에 없는 댓글 9행으로 구성됐다. [원본](../../tests/inputs/test01.jsonl)과 다시 대조한 결과, 원글 **7,518건의 댓글 35,019건**(내용이 빈 4,837건 포함)이 빠졌다. W04는 같은 ID의 댓글 행을 복원해 실제 로더로 같은 수를 확인했다. 9,991건 완료는 이 입력의 처리 안정성만 입증한다.
+
+[`expert_main.py`](../../expert_main.py#L11607-L11616)는 입력 제한 적용 후 댓글이 있는 글 수 `input_posts_with_comments_count`와 총 댓글 수 `input_total_comments_count`를 집계해 로그와 manifest에 남긴다. [게시글 10건 이상에서 총 댓글 0건](../../expert_main.py#L12498-L12509)이면 `[WARN]`을 출력한다. [경계 시험](../../tests/test_expert_main_input_loader.py#L712-L731)에서 무댓글 9건은 경고 없이, 10·11건은 경고와 함께 처리했다. 표본을 만들 때는 원글 ID를 먼저 뽑고 같은 ID의 `comment_id` 행도 함께 수집한다.
+
+### 24건 카나리와 대시보드 연결
+
+두 실행은 [같은 입력](../../out/canary_pickvel_aug_20261226/canary_24_with_comments.jsonl)을 사용했다. [입력 명세](../../out/canary_pickvel_aug_20261226/CANARY_24_MANIFEST.json)와 원본을 대조하면 원글 24건 모두에 댓글이 있고, 댓글 200건 중 텍스트가 있는 댓글은 192건이다. 이미지가 있는 글 11건의 이미지 블록은 26개다. `hybrid-m3`의 VLM·OCR은 모두 ON, `--parallel 12`의 요청·실제 병렬도는 각각 12/12, LLM 동시 요청 상한은 2였다.
+
+| 항목 | R1 | R2 |
+|---|---|---|
+| 실행 ID와 manifest | [`20261226_164237_290633`](../../out/canary_pickvel_aug_20261226/results_canary24_manifest.json) | [`20261226_174933_529064`](../../out/canary_pickvel_aug_20261226/results_canary24_r2_manifest.json) |
+| 완료 / 실패 / 대기 | 24 / 0 / 0 · 실행 GO | 24 / 0 / 0 · 실행 GO |
+| 공개 / 보류 | 16 / 8 | 16 / 8 |
+| 공개 증강 `ok` / `disabled` / `failed_fallback` | 16 / 0 / 0 | 16 / 0 / 0 |
+| 대시보드와 실행 기록 | [18899 · PID 122528](../../out/canary_pickvel_aug_20261226/PROCESS_canary24.json) | [18899 · PID 136604](../../out/canary_pickvel_aug_20261226/PROCESS_canary24_r2.json) |
+| `PROCESS`의 `expert_pid` / 실행 설정의 `resources.pid` | 138208 / [1640](../../out/canary_pickvel_aug_20261226/canary24_stderr.log#L37) | 138760 / [101152](../../out/canary_pickvel_aug_20261226/canary24_r2_stderr.log#L37) |
+| VLM 성공 / 호출 | 10/16 · 출력 절단 6회 | 13/13 (100%) · 절단 0회 |
+| 실행 시간(감사 보고서의 지시서 수치) | 6분 41초 | 3분 57초 |
+| `PROCESS` 시작부터 종료까지 | 6분 33초 | 3분 50초 |
+| `expert_main`의 `Total Time` | [380.7초](../../out/canary_pickvel_aug_20261226/canary24_stderr.log#L135) | [216.9초](../../out/canary_pickvel_aug_20261226/canary24_r2_stderr.log#L135) |
+
+두 `PROCESS`의 `connection_log_evidence`와 [R1 로그 10행](../../out/canary_pickvel_aug_20261226/canary24_stderr.log#L10)·[R2 로그 10행](../../out/canary_pickvel_aug_20261226/canary24_r2_stderr.log#L10)에 `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899 (내장 대시보드 생략)`이 남았다. 두 manifest는 `dashboard_mode=standalone_forward`다. 시간 집계 간 차이의 원인은 미확인이다.
+
+[인라인 VLM 호출부](../../src/llm_batch/hybrid_m3/vlm_ocr_assist.py#L388-L435)는 `INLINE_VLM_MAX_TOKENS=4096`과 선택 인자 `enable_thinking=False`를 쓴다. [호출 추적기](../../src/llm_batch/ledger/decision_tracing_llm.py#L555-L579)가 전달하고 [클라이언트](../../src/llm_batch/llm/client.py#L3312-L3315)가 `chat_template_kwargs`에 담아 VLM의 thinking을 끈다. DC 로딩 아이콘을 `placeholder_image_url`로 미리 걸러 아이콘에 대한 호출이 3회에서 0회로 줄었다. R1에서 잘린 4개 글의 캡처 6장을 R2에서 모두 회수했다.
+
+### 독립 감사와 미해결 항목
+
+Claude Opus 5.6이 W09 기준으로 [R1](../../out/canary_pickvel_aug_20261226/CANARY24_QUALITY_AUDIT_OPUS56_KO.md)과 [R2](../../out/canary_pickvel_aug_20261226/CANARY24_R2_QUALITY_AUDIT_OPUS56_KO.md)를 채점했다. 두 차례 모두 공개 16건을 평가했고 공통 공개 글은 15건이다.
+
+| 항목 | R1 | R2 |
+|---|---|---|
+| 총점과 판정 | 70.2점 · NO-GO | 72.7점 · NO-GO |
+| 주장 오류 A / B / C | 8 / 20 / 30 | 6 / 14 / 22 |
+| 원문이 뒷받침하는 주장 비율 | 87.5% | 90.9% · 기준 95% 미달 |
+| 공식 태그 유입(B급) | 7건 | 0건 |
+| 작품명 단독 질의 | 13개 글 · 질의 19개 | 해당 글 0건 · 질의 0개 |
+| 평균 벡터 문서 길이 | 701.9자 | 691.6자 |
+| BM25 Hit@10 | 1.000 | 1.000 |
+
+- **G1·G2 통과.** 각 실행의 Stage 2 `DISCOURSE` 호출 16회는 모두 공개 행에 해당했다. 보류 8건은 호출 0회, 증강 `null`이다. 저장 판정 재계산 차이는 각 0/24행(1,056필드)이다. 증강을 끈 같은 표본의 라이브 대조 실행은 하지 않았다.
+- **G4·G5 통과.** 내부 기호 노출 0건, 한 이미지의 `ocr_text`와 일치한 발췌는 7/7개에서 14/14개로 늘었다. R2에서 발췌 2개는 OCR 자체가 틀렸다.
+- **G3 실패.** A급 허용치는 0개다. 다른 작품의 인물을 붙인 `#10458085`, OCR의 ‘이건’을 인물 ‘이근’으로 색인한 `#9916348` 등 5건에 6개가 남았다. Stage 2 생성 후 근거를 대조하는 검증 단계를 추가하거나 모델·thinking 설정을 조정한 뒤 새 표본으로 재평가해야 한다.
+- **검색 지표의 범위.** 평균 문서 길이는 v1 재구성본 34.8자에서 R2 691.6자로 늘었다. 댓글·OCR과 표본이 달라 설계 변경의 단독 효과는 분리할 수 없다. BM25는 글자 2-gram 대용 지표다. 실제 임베딩 검색은 측정하지 않았다. 한 명의 감사자가 같은 24건을 다시 채점했다.
+- **공개가 바뀐 두 글.** `#10315546`은 OCR로 ‘일각잉어’를 찾아 댓글 ‘죽깨수’와 함께 「죽었다 깨어도 수선」을 새로 회수했다(`tier2_review`). `#9526467`은 [`metadata_gate.py:72`](../../src/llm_batch/hybrid_m3/metadata_gate.py#L72)가 캡처 작성일 `| 2021.01.19`의 `| 2021`을 `2021화`로 읽어 `meta_ocr_episode_impossibility`로 잘못 보류했다. 날짜를 제외하면 차단이 풀렸다. 대규모 재시험 전에 회차 규칙을 수정해야 한다.
+- **W03 P3 보류.** `#9145666`은 두 번 모두 `llm_other_media_or_adaptation`으로 보류됐다. `[히로아카]` 같은 괄호 접두어를 생략한 글쓴이의 댓글 단독 답변을 회수하는 변경은 W45 `#9819354`와 W46 `#8547314`의 후보·판정을 재평가한 뒤 별도로 검토한다.
+
+### 대시보드 화면과 목록 성능
+
+- [상세 화면](EXPERT_DASHBOARD_DESIGN_KO.md#게시글-상세와-원글-주소) 상단에 `작품 URL`과 `원글 URL`을 2열로 배치했다. P4-2가 두 테마에서 확인한 20건 모두 표시 주소와 새 탭 목적지, 한 번에 복사한 값이 일치했다. 원글 주소 생성 시 글 번호를 양의 정수로 제한한다. P4-3에서 13종 입력으로 실시간·이력 화면 468개를 검사한 결과 XSS로 이어지는 태그와 이벤트 속성 주입은 0건이었다.
+- `LLM 작품 식별 판정 · 근거`와 `Pickvel 벡터 증강 분석 · 캡처 OCR`의 중복을 줄였다. 원글과 댓글은 펼치고 기술 진단·판정 사유 원문·벡터 문서는 접는다. [실시간·128 MiB 초과 이력 시험](../../tests/test_dashboard_current_run_resolution.py#L317-L353)은 `url`·`gallery_id`·`comment_count`·`image_count`를 확인한다. 댓글 총수는 미리보기 30건으로 자르기 전 값이다. 0건과 미확인을 구별한다.
+- **W1 목록 회귀 수정.** [`server.py`](../../src/llm_batch/monitor/server.py#L786-L810)가 누락 정보나 댓글 미리보기 상한을 확인해야 할 행만 다시 읽는다. 1,200행·72.5 MiB 합성 결과의 `/api/results` 목록 조회 시간은 W1 측정에서 939.06ms → 2.82ms로 줄었다. 128 MiB 초과 이력은 별도 체크포인트 경로다.
+- **P6-2 실브라우저 검증에서 지적 7/7건 해소.** `18899`, PID `136604`에서 Chrome 159로 라이트·다크를 점검했다. 이력 클릭 후 상세로 자동 이동했고, 표 키보드 탐색과 모달 20개의 초점 순환·복귀를 확인했다. 검색 안내문 대비는 라이트 8.48:1, 다크 12.44:1이었다. 320px에서 로그 파일명 넘침 0px, URL 복사 중 4.5:1 미만 0/142프레임이었다. 사유·미확인·인용 표시를 확인했고 콘솔 오류와 파비콘 404는 각각 0건이었다. 인라인 SVG를 사용해 브라우저의 파비콘 요청은 없었다. [`/favicon.ico` 응답](../../src/llm_batch/monitor/server.py#L98-L100)은 HTTP 204다.
+
+### 보호 파일과 실행 지문
+
+보호 DB 5종은 [M4 기준](../../out/m4_frozen200_final_20261224/m4_run/DB_VERIFICATION.json), W12, R1·R2 실행 전후, P6-2의 SHA-256이 일치했다. `-wal`·`-shm`·`-journal`은 0개였다. 로컬 감사 자료는 `%APPDATA%/orca/chat-scratch/3289d85be148eedba3cf0232463d5d9d/pickvel_v2_reports/`에 있다. 댓글·후보 검토는 `W04_canary_builder_report.md`와 `W03_pipeline_rationale_audit.md`, 채점은 `W09_pickvel_vector_search_rubric.md`, 회귀·화면은 `P4_2_live_browser_ui_audit.md`, `P4_3_code_diff_security_review.md`, `P6_2_final_browser_and_tests.md`, 기준선은 `W12_docs_and_baseline_audit.md`를 참조한다.
+
+<details>
+<summary>입력·결과, README와 보호 DB의 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| [1만 행 표본](../../out/test_run_10000_20261224/input_10000_unseen.jsonl) | `33fcdec3234a0c077477dff4d2f1fe0f0361c38b392fe2898699d59cd19df2cd` |
+| [카나리 공통 입력](../../out/canary_pickvel_aug_20261226/canary_24_with_comments.jsonl) | `1cb2ccc59a6affd3bfa46c7c366fe6d647ae91063beba4c4d913175cf808e674` |
+| [R1 결과](../../out/canary_pickvel_aug_20261226/results_canary24.json) | `840664dd5c84199008cdd7c8fd11a367264d80834baa900a31f8a817f8d6ef8c` |
+| [R2 결과](../../out/canary_pickvel_aug_20261226/results_canary24_r2.json) | `76242f6a421a366b52a3089c50dcc7bab7af586113ac6ae23f6ef8c02d588c38` |
+| `README.md` | `bffe1a230812cdb9954700dd2037a4c5b9f84e2bf3bcca0752f664974ec86192` |
+| `out/m3_wave31_v15_20261209/catalog_v25_clean_w31.sqlite` | `e77734950a90ba3094ab48ccbccf4b4c803ecc99610abb4cba08676b0272b878` |
+| `out/m3_wave31_v15_20261209/official_platform_catalog_v2.sqlite` | `3e45191643d197449e8aae977a6ad1d913be06b77840c0a9514973f542ea3a3e` |
+| `out/m3_wave36_20261210/official_platform_catalog_v3.sqlite` | `74c1576ba1b811f0331a1c26d0dd20defda1efd9b94b452652386dd745cb3a02` |
+| `out/m3_wave33_v21_u6_20261210/work_entity_graph_w33.sqlite` | `26e089b7a4275a063aff6eabc4da1e74b4b66cf9d41a45229065c1a83862a06b` |
+| `out/single_exposure_claims.sqlite` | `2b40ac26bc11bb7e1cb554c4d985827073af3310e73bdbd8fb2f8308f8b6e553` |
+
+</details>
+
+<details>
+<summary>문서 검증 시점의 변경 소스 13개와 SHA-256</summary>
+
+실행 명세의 `runtime_source_files`에는 `hybrid_m3` 변경 파일이 빠져 있어 `1910d505c` 이후 작업본의 파일 바이트를 별도로 확인했다. 아래 값은 문서 검증 시점에 계산했다.
+
+| 작업본 경로 | SHA-256 |
+|---|---|
+| `expert_main.py` | `c01b755d3b56a98bf060cb61cc7f236760763b911a38213c719c467ede05a385` |
+| `src/llm_batch/domain/models.py` | `7c5fd15a59a80a98f7edd43178038ad6889104db503b6212820e588d36f702e7` |
+| `src/llm_batch/hybrid_m3/content_enrichment.py` | `97d53f766d37f55a3eac861701fcce5d70c277c3ea6f062193078a00d9980cca` |
+| `src/llm_batch/hybrid_m3/pipeline.py` | `96daea197de9c06d4fd1ef3a6932033e2a88b4a6a32017d8fa397a4494c75248` |
+| `src/llm_batch/hybrid_m3/vlm_ocr_assist.py` | `c55952580a5023170740a645f312dea8b15fecdd31849ca5513bcac854c867ae` |
+| `src/llm_batch/ledger/decision_tracing_llm.py` | `09fa0800055b0f9ae81ce8ef71082695837fde7e60faa07f4dcd773cfdb73c2d` |
+| `src/llm_batch/llm/client.py` | `a373e72a295d62a7cad51369dfaaf4b73b16f437dad11dcbb84d8ae722af0468` |
+| `src/llm_batch/monitor/event_bus.py` | `6968b65c480bec34b04117161a0c74f76aa18c690da7e5fe0496645633d86cff` |
+| `src/llm_batch/monitor/run_index.py` | `1b3fdcf884054f2c621195ad5bcf7041d83b39bec53aa64bfbb901e99058464c` |
+| `src/llm_batch/monitor/server.py` | `eb5c635d2d5a8a161fd27480de2e057488f9882742ea9654e245a7844d9b024d` |
+| `src/llm_batch/monitor/static/dashboard.css` | `c30a6cfff03416d82f33cb3ac221482c1bcf04582891438781a3e55e04284f18` |
+| `src/llm_batch/monitor/static/index.html` | `34b711f62fee5906903d91e4b9153f92dde446545d4760b2b0a9c03d2e9382ce` |
+| `src/llm_batch/monitor/static/presentation.js` | `9aad6eab69b9ed0d5edee291a8052f31485de6be01398f36c82efc26a3e2a375` |
+
+</details>
+
 ## 2026-12-25 KST · Gate 5 최종 승인과 대규모 실행 검증
 
 **[Gate 5 APPROVED](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)** · 22:28 KST에 사용자가 [M4 단독 재현율](#m4-단독-결과와-판정-근거) 7/29(24.14%)와 사전 수치 합격선 부재를 수용하고 텍스트 전용 `hybrid-m3` Wave 50 기준선의 졸업을 승인했다. W47–W50과 M4 합산 5,000건에서 Work S는 584/605(96.53%), Product 의미 판정은 527/547(96.34%), 1화 배지 의미 판정은 326/337(96.74%)이었다. 아래 12월 24일의 조건부 판정은 승인 전 감사 결과다.
@@ -9,6 +125,8 @@
 ### 1만 건 실전 안정성 시험
 
 [12월 24일 표본](../../out/test_run_10000_20261224/SAMPLE_META.json) 10,000건 중 [실행 명세](../../out/test_run_10000_20261224/results_10000_manifest.json)의 실제 입력은 9,991건이다. `run_id=20261224_180524_454217`의 요청·실효 병렬도는 12/12였다.
+
+> **2026-12-26 입력 정정** · 10,000행 중 9행은 원글이 없는 댓글이었다. [댓글 누락 정정과 입력 경고](#댓글-누락-정정과-입력-경고)에 표본 구성과 원본 대조 결과를 기록했다.
 
 | 검증 항목 | 결과 |
 |---|---|
@@ -18,6 +136,8 @@
 | [대시보드 연결·교체 기록](../../out/test_run_10000_20261224/PROCESS_test10000.json) | `connection_log_evidence`에 `standalone_forward`와 `http://127.0.0.1:18899` 포워딩 기록. 실행 중 PID 115920 → 49900 교체 후 `dashboard_hotswap`에서 완료·결과 3,995/3,995건 복구 확인 |
 
 이 시험에서 정답 일치 여부는 평가하지 않았다(`semantic_approval.status=NOT_EVALUATED`). 발행·등급별 건수는 서로 겹치며 Gate 5 누적 정밀도 계산에서 제외했다.
+
+> **2026-12-26 해석 범위** · 원글 7,518건의 댓글 35,019건이 빠져 연결된 댓글은 0건이었다. 이 시험으로 댓글을 포함한 대규모 처리나 증강 품질을 평가할 수 없다.
 
 ### 코드 정리와 대시보드 수정
 

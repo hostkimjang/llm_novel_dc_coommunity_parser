@@ -1,5 +1,15 @@
 # 현재 상태와 남은 작업
 
+## 2026-12-26 KST · Pickvel 벡터 검색 증강 v2와 대시보드
+
+**증강 품질은 NO-GO다.** [Opus 5.6 독립 감사](../../out/canary_pickvel_aug_20261226/CANARY24_R2_QUALITY_AUDIT_OPUS56_KO.md)에서 R2는 72.7점(R1 70.2점)을 받았다. G1·G2·G4·G5는 통과했지만 공개 16건 중 5건에 A급 오류 6개가 남아 G3에 실패했다. [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50(`b4deb320…`)에 한정된다. 검증 당시 v2 변경분은 `main` 작업 트리에만 있었고 커밋·푸시하지 않았다.
+
+- [증강 v2와 인라인 VLM/OCR](VERIFICATION_RESULTS.md#24건-카나리와-대시보드-연결)을 같은 24건으로 두 번 검증했다. VLM thinking을 끄고 출력 상한을 4,096토큰으로 늘린 뒤 R2에서 13/13회 성공했다. OCR로 `#10315546` 「죽었다 깨어도 수선」을 회수했다(`tier2_review`). [공식 8회 재생](VERIFICATION_RESULTS.md#증강-v2-호환성과-판정-재생)의 저장 판정 차이는 0/7,900행이었다.
+- [대시보드 상세](EXPERT_DASHBOARD_DESIGN_KO.md#게시글-상세와-원글-주소) 상단에 작품·원글 URL과 복사 버튼, LLM 식별 근거와 Pickvel 증강·OCR을 배치했다. [R2 실행 기록](../../out/canary_pickvel_aug_20261226/PROCESS_canary24_r2.json)의 대시보드는 `127.0.0.1:18899`, PID `136604`다. [실브라우저 재검증](VERIFICATION_RESULTS.md#대시보드-화면과-목록-성능)에서 지적 7건을 모두 해소했다.
+- **[1만 건 안정성 시험 정정](VERIFICATION_RESULTS.md#댓글-누락-정정과-입력-경고)** · `20261224_180524_454217` 입력에서 7,518개 글의 원본 댓글 35,019건이 빠졌다. 연결된 댓글이 0건인 상태에서 원글 9,991건을 처리했다.
+
+[남은 과제](CHECKLIST.md#남은-품질-검증)로 Stage 2의 근거 검증을 보강하거나 모델·thinking을 조정한 뒤 새 표본에서 품질을 다시 평가한다. `#9526467`처럼 작성 연도를 회차로 읽는 오류도 수정해야 한다. 괄호 접두어가 생략된 댓글 단독 답변 회수(W03 P3)는 별도 검토한다.
+
 ## 2026-12-25 KST · Gate 5 최종 졸업
 
 **[Gate 5 APPROVED](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)** · 사용자가 22:28 KST에 텍스트 전용 `hybrid-m3` Wave 50 기준선의 졸업을 승인했다. M4 Frozen 200에서 자동 확정 7/7, 발행 11/11, 음성 오발행 0/171이었다. 양성 29건 중 7건을 자동 확정한 재현율(24.14%)과 사전 수치 합격선 부재를 수용하고 W47–W50과 M4 누적 5,000건의 정밀도를 함께 고려했다.
