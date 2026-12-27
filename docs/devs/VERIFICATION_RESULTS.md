@@ -2,6 +2,59 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-28 KST · 댓글 포함 1만 건 v2 실전 재실행
+
+**대규모 실행·안정성·대시보드 이력 조회 GO, 정답·증강 품질 감사는 별도(`semantic_approval.status=NOT_EVALUATED`).** 12월 26일 카나리 R2에서 발견한 캡처 작성 연도 회차 오탐과 Stage 2 잔여 표현을 커밋 `35429ec19`로 수정하고, 기존 12월 24일 1만 건 표본에서 빠졌던 원본 댓글 35,050건을 복원한 [10,000건 입력](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl)으로 `hybrid-m3`(인라인 VLM/OCR 기본 ON + Pickvel Stage 2 v2) 전체 재실행을 완료했다.
+
+### 사전 패치(`35429ec19`)와 회귀 검증
+
+- [`metadata_gate.py`](../../src/llm_batch/hybrid_m3/metadata_gate.py#L72)의 `OCR_EPISODE_BAR_RE` 및 `_extract_ocr_max_episode`에서 DCInside 캡처 상단 날짜(`| 2021.01.19`)·IP·조회수·추천 줄을 회차로 오인하지 않도록 수정했다. 실제 `| 450` 및 `120화` 검출은 유지한다.
+- [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)에 `"입력된/제공된/주어진 작품명"` 내부 말투 치환, 한글 단어 내 키릴/그리스 문자 깨짐(`_CORRUPTED_SCRIPT_IN_KO`) 시드 증가 1회 재시도, OCR 단독 1글자 작가 오타 필터, 위치 귀속 및 서술형 질의 3개 이상 유도 지시를 추가했다.
+- [증강·VLM 회귀 시험](../../tests/test_hybrid_m3_vlm_and_augmentation.py) **85/85건**, Wave 48–50 회귀 **1,826/1,826건**(실패 0건)을 실행 전에 확인했다.
+
+### 1만 건 v2 실행 결과와 v1 비교
+
+[입력 명세](../../out/test_run_10000_v2_20261227/SAMPLE_META.json) 기준 기존 12월 24일 1만 건 표본의 원글 9,991건에 동일 후보 풀에서 9건을 보태 10,000건을 구성하고, `tests/inputs/test01.jsonl`에서 일치하는 댓글 35,050건(7,525개 글)을 전부 복원했다. 공식 단회 노출 원장(7,900건) 및 `stress_ids`(200건)와 중복은 각각 0건이다.
+
+| 항목 | 12/24 1만 건 v1 (`20261224_180524_454217`) | 12/27 1만 건 v2 (`20261227_180733_765605`) |
+|---|---|---|
+| 실행 manifest | [`results_10000_manifest.json`](../../out/test_run_10000_20261224/results_10000_manifest.json) | [`results_10000_v2_manifest.json`](../../out/test_run_10000_v2_20261227/results_10000_v2_manifest.json) |
+| 입력 원글 / 댓글 글 / 총 댓글 | 9,991 / 0 / 0 | **10,000 / 7,525 / 35,050** |
+| VLM·OCR / Stage 2 v2 | OFF / 미도입 | **ON (이미지 글 5,277) / ON (`pickvel_community_aug_v2`)** |
+| 완료 / 실패 / 대기 (`parallel`) | 9,991 / 0 / 0 (`12/12`) | **10,000 / 0 / 0 (`12/12`, `runtime_completion_gate=GO`)** |
+| `expert_main` Total Time | 18,529.2초 (5시간 8분 49초) | **35,254.3초 (9시간 47분 34초, 평균 3.5초/글)** |
+| 결과 JSON 크기 | 666,028.1 KB (~650.4 MiB) | **755,806,883바이트 (~720.79 MiB)** |
+| 발행 (`published`) | 1,535건 | **1,714건 (+179건)** |
+| Work `tier1_auto` / `tier2_review` | 1,295 / 240 | **1,287 / 427** |
+| Product `tier1_auto` / `tier2_review` | 1,138 / 397 | **1,135 / 579** |
+| 1화 배지 대상 (`lastVolumeUpdateDate`) | 1,027건 (0건) | **1,024건 (0건, 전부 `owned_first_episode_row`)** |
+| 공개 사유 `c1`–`c5` 누출 | 209건 (13.6%) | **0건 (0.0%)** |
+| Pickvel 평균 벡터 문서 길이 | v1 재구성본 34.8자 | **469.8자 (중앙값 455.0자)** |
+
+- **동일 9,991건 짝대조** · 미발행 → 발행 **260건**(VLM 사용 200건, 댓글 보유 206건), 발행 → 미발행 **83건**, 양쪽 발행 **1,452건**(이 중 제목 교정 7건: 예컨대 `#9497122`는 v1에서 본문 비교 언급 `아카얼천` 때문에 「아카데미 얼굴천재가 되었다」로 오식별됐으나 v2에서 캡처 3장 OCR로 실제 대상 「게임 속 얼굴천재 아빠가 되었다」로 교정됨), 추가 9건 중 2건 발행.
+- **인라인 VLM/OCR 집계** · 3,520개 글에서 이미지 **4,186장** VLM 성공(OCR 텍스트 추출 2,428장), `vlm_failed` 16건(**99.62%** 성공). 로딩 아이콘 선제 필터(`placeholder_image_url`) 242건, 죽은 이미지(`dead_dcinside_image`) 578건, fetch 실패 1,373건. OCR 단독 근거(`single_channel_ocr_only_grounding` / `ocr_only_grounding=tier2_review`) **145/145건(100%)**이 양쪽 `tier2_review`에 격리됐고 `tier1_auto` 누출은 0건이었다.
+- **Pickvel Stage 2 v2 집계** · 공개 1,714건 중 `llm_stage2:ok` **1,702건(99.30%)**, `uev_promoted_only:failed_fallback` 12건(0.70%). 비공개 8,286건의 Stage 2 호출은 **0건**이다. `ok` 1,702건 기준 평균 자연어 검색 질의 2.76개, 독자 반응 요약 1,438건(84.5%), 인물 메모 761건(44.7%), 커뮤니티 평판 462건(27.1%), 캡처 발췌 403건(23.7%), 장면/대화 요약 281건(16.5%)이며 내부 말투와 키릴/그리스 문자 깨짐 잔여는 각 0건이었다.
+- **대표 검증 사례** · `#9526467`(「갓 오브 블랙필드」)은 날짜 오탐 수정 후 정상 발행(`tier1_auto`)과 742자 평판·캡처 증강이 생성됐고, `#9981256`(「괴이관리국의 사무직으로 살아남기」)은 복원된 댓글 `"메뉴얼 원탑"`이 `character_notes`와 `reader_reaction_summary`에 반영됐다. `#10315546`(「죽었다 깨어도 수선」), `#11665124`(「화산귀환 [독점]」), `#8445267`(「글러먹은 빙의」)은 v1 미발행에서 v2 OCR+댓글로 `tier2_review` 회수됐다. `#9145666`은 W03 P3 미적용 계획에 따라 보류(`llm_other_media_or_adaptation`)가 유지됐다.
+- **호출 원장(SHADOW)** · `row_attempt=10,000 / sealed=10,000 / aborted=0 / open_call=0`, 관측 호출 18,707회, 총 49,337,875토큰(`prompt 46,141,588`, `completion 3,196,287`).
+
+### 대시보드 18899 연결·720.8 MiB 이력 검증과 보호 파일 무결성
+
+- **포트·PID·연결 로그 근거** · 상시 대시보드는 `127.0.0.1:18899`, PID `136604`로 유지됐으며, [실행 기록](../../out/test_run_10000_v2_20261227/PROCESS_test10000_v2.json)(`wrapper_pid=25428`, `expert_pid=45836`, manifest `resources.pid=73508`)와 [실행 로그 9행](../../out/test_run_10000_v2_20261227/expert_stderr.log#L9)에 `[expert_main] 외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899 (내장 대시보드 생략)`이 기록됐다. [로그 14행](../../out/test_run_10000_v2_20261227/expert_stderr.log#L14)에 `input_post_count=10000 input_posts_with_comments_count=7525 input_total_comments_count=35050`이 확인된다.
+- **720.8 MiB 초대형 이력 API 실측 (`18899`, PID `136604`)** · `/api/health` HTTP 200, `/api/status` HTTP 200(`run_id=20261227_180733_765605`, `progress_pct=100.0`), `/api/runs` 377건 중 1순위(`run_939461913c52c220781c6d27aff0da67`, `post_count=10000`, `completion_status=FINAL`). 체크포인트 첫 색인 조회(`results?limit=20&offset=0`) **6,571.8ms**, 이후 페이지 조회 **53.8ms**, 한글 검색(`q=괴이관리국`) **112.2ms**(35건), 단건 상세 `#9981256` **64.5ms**(`url`, `comment_count=1`, `llm_stage2/ok`)·`#8323735` **78.5ms**(`comment_count=2`, `image_count=1`, `llm_stage2/ok`), 원문 로그 `#9981256` **172.1ms**(84줄, `W6.log`, `partial=false`) 모두 HTTP 200으로 응답했다.
+- **보호 DB 5종과 산출물 지문** · 실행 전후 및 완료 검산에서 보호 DB 5종의 SHA-256이 기존 M4 기준과 모두 일치했고 SQLite 사이드카(`-wal`·`-shm`·`-journal`)는 0개였다. `README.md` SHA-256(`bffe1a23…`)도 변하지 않았다.
+
+<details>
+<summary>1만 건 v2 산출물과 사전 패치 소스 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| [1만 건 v2 입력](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl) | `4332bbf5b8cff2b03b8a25e1c9c15a43c96a162e4c25c244c7687d975e0824e0` |
+| [1만 건 v2 manifest](../../out/test_run_10000_v2_20261227/results_10000_v2_manifest.json) | `112543eaae1952db46d47510892e19ae0ad83f444410209a43042821b9e034b9` |
+| `src/llm_batch/hybrid_m3/metadata_gate.py` (`35429ec19`) | `8b3c28280bece6388dbcd802ce249aeb95408327f57b6772ecdda4884f683302` |
+| `src/llm_batch/hybrid_m3/content_enrichment.py` (`35429ec19`) | `a9b58eb4e40481795ff990d37b866fff6d58632e6f797903d524605acf4f3b6d` |
+
+</details>
+
 ## 2026-12-26 KST · Pickvel 벡터 검색 증강 v2와 대시보드 검증
 
 **실행·회귀 검증 통과, 증강 품질 NO-GO.** [R2 독립 감사](../../out/canary_pickvel_aug_20261226/CANARY24_R2_QUALITY_AUDIT_OPUS56_KO.md)에서 G1·G2·G4·G5는 통과했으나 5개 글에 A급 오류 6개가 남아 G3을 통과하지 못했다. 총점 72.7점도 조건부 기준 75점에 못 미쳤다. [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다.

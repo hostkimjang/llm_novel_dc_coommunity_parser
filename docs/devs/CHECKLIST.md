@@ -2,6 +2,15 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-28 KST · 댓글 포함 1만 건 v2 실전 재실행
+
+- [x] [`metadata_gate.py:72`](../../src/llm_batch/hybrid_m3/metadata_gate.py#L72) 캡처 날짜 회차 오탐과 [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py) 잔여 내부 말투·키릴 깨짐·OCR 작가 오타를 수정(`35429ec19`)하고 회귀 시험(85/85, Wave 48–50 1,826/1,826)을 통과했다. 실전 1만 건에서 `#9526467`의 정상 발행 회복을 확인했다.
+- [x] 원본 댓글 35,050건(7,525개 글)을 복원한 [10,000건 입력](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl)으로 [1만 건 v2 재실행](VERIFICATION_RESULTS.md#2026-12-28-kst--댓글-포함-1만-건-v2-실전-재실행)을 요청·실효 병렬도 12/12, 인라인 VLM/OCR ON, Pickvel Stage 2 v2로 완주했다(10,000/10,000 완료, 실패 0건, 35,254.3초, 발행 1,714건, `llm_stage2:ok` 1,702건, OCR 단독 `tier2_review` 격리 145/145건, `c1`–`c5` 누출 0건).
+- [x] 상시 대시보드 `127.0.0.1:18899`(PID `136604`) 포워딩 근거([`PROCESS_test10000_v2.json`](../../out/test_run_10000_v2_20261227/PROCESS_test10000_v2.json), [로그 9행](../../out/test_run_10000_v2_20261227/expert_stderr.log#L9))와 720.8 MiB 이력 API(첫 색인 6.57초, 목록 53.8ms, 한글 검색 112.2ms, 상세 64.5–78.5ms, 로그 172.1ms), 보호 DB 5종 SHA-256 불변·사이드카 0개를 확인했다.
+- [ ] **Pickvel 증강 G3 독립 품질 감사** · 1만 건 v2 표본 또는 신규 독립 표본에서 Stage 2 v2의 A급 환각 0건 달성 여부와 필요 시 사후 검증 단계 도입을 평가한다.
+- [ ] **W03 P3 별도 검토** · `#9819354`·`#8547314` 재평가 후 괄호 접두어가 생략된 댓글 단독 답변(`#9145666` 유형) 회수 여부를 결정한다.
+- [ ] **원격 푸시 결정** · 로컬 `main` 커밋 묶음의 `origin/main` 푸시 여부를 사용자 확인 후 진행한다.
+
 ## 2026-12-26 KST · Pickvel 증강 v2와 대시보드
 
 12월 25일의 후속 항목 중 구현과 회귀 검증은 아래에 반영했다. **증강 품질은 [R2 감사](../../out/canary_pickvel_aug_20261226/CANARY24_R2_QUALITY_AUDIT_OPUS56_KO.md) 기준 NO-GO**다.
