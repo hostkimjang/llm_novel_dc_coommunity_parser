@@ -69,7 +69,10 @@ TRAILING_EDITION_RE = re.compile(
     re.I,
 )
 EPISODE_CITE_RE = re.compile(r"(?<![0-9.])(\d{1,4})\s*화(?![가-힣0-9])")
-OCR_EPISODE_BAR_RE = re.compile(r"\|\s*(\d{2,4})\b")
+OCR_EPISODE_BAR_RE = re.compile(r"\|\s*(\d{2,4})(?![0-9.:/-]|년|월|일|시|분|초|%|원|명|점)")
+_OCR_COMMUNITY_HEADER_RE = re.compile(
+    r"(?:\(\d{1,3}\.\d{1,3}\)|\b조회\s*\d+|\b추천\s*\d+|\b댓글\s*\d+|(?:19|20)\d{2}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})"
+)
 MULTI_EP_CUE_RE = re.compile(
     r"(?:(?:\d{2,4})\s*(?:화|회)|초중반|중반|후반|최신화|연참|완독|정주행|장편)"
 )
@@ -2150,10 +2153,13 @@ def _extract_ocr_max_episode(ocr_text: str) -> Optional[int]:
         n = int(m.group(1))
         if 1 <= n <= 5000:
             nums.append(n)
-    for m in OCR_EPISODE_BAR_RE.finditer(ocr_text):
-        n = int(m.group(1))
-        if 20 <= n <= 5000:
-            nums.append(n)
+    for line in str(ocr_text or "").splitlines():
+        if _OCR_COMMUNITY_HEADER_RE.search(line):
+            continue
+        for m in OCR_EPISODE_BAR_RE.finditer(line):
+            n = int(m.group(1))
+            if 20 <= n <= 5000:
+                nums.append(n)
     return max(nums) if nums else None
 
 

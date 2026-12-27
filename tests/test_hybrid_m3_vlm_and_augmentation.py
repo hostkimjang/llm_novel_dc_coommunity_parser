@@ -784,3 +784,54 @@ def test_stage2_outer_exception_records_failed_fallback_without_mutating_identit
     assert aug.enrichment_status == "failed_fallback"
     assert "RuntimeError" in (aug.enrichment_error or "")
     assert aug.topic_summary == "드래곤 등장"
+
+
+def test_metadata_gate_ocr_episode_bar_ignores_dc_header_date():
+    """R2 회귀: 디시 캡처 작성일 '| 2021.01.19'는 회차로 오탐하지 않고 실제 '| 450'만 추출한다."""
+    from llm_batch.hybrid_m3.metadata_gate import _extract_ocr_max_episode
+
+    dc_header = "갓오브 블랙필드 말투 이상함\nㅇㅇ(110.70) | 2021.01.19 10:33:12\n조회 1842 | 추천 25 | 댓글 14"
+    assert _extract_ocr_max_episode(dc_header) is None
+    assert _extract_ocr_max_episode("작품 목록 | 450\n본문 내용") == 450
+    assert _extract_ocr_max_episode("120화 봤는데 재밌다\nㅇㅇ(110.70) | 2024.08.17") == 120
+
+
+def test_stage2_filters_internal_input_title_phrase_ocr_author_typo_and_cyrillic_retry():
+    """R2 회귀: '입력된 작품명' 정화, OCR 1글자 오타 작가명 제외, 키릴 문자 깨짐 시 1회 재시도."""
+    bad = {
+        **STAGE2_V2,
+        "identification_rationale": "제목이 입력된 작품명과 일치하며 글쓴이가 감상을 남겼다.",
+        "reader_reaction_summary": "전개가 긍\u043d\u043e적인 반응을 얻는다.",
+    }
+    good = {
+        **STAGE2_V2,
+        "identification_rationale": "제목이 입력된 작품명과 일치하며 글쓴이가 감상을 남겼다.",
+        "reader_reaction_summary": "전개가 긍정적인 반응을 얻는다.",
+        "entity_mentions": [
+            {"text": "이미금", "entity_type": "author"},
+            {"text": "붉은 용", "entity_type": "other"},
+        ],
+    }
+
+    class _RetryLLM:
+        def __init__(self):
+            self.seeds = []
+            self.last_usage = {"prompt_tokens": 100, "completion_tokens": 50}
+
+        def _stream_chat_http(self, messages, **kwargs):
+            self.seeds.append(kwargs.get("seed"))
+            return json.dumps(bad if len(self.seeds) == 1 else good, ensure_ascii=False)
+
+    llm = _RetryLLM()
+    enricher = CE.CommunityContentEnricher(llm)
+    res, usage = enricher.enrich(
+        {"title": "붉은 용 감상", "body": "재밌다", "comments": "", "ocr": ""},
+        work_title="붉은 용과 계약한 약사",
+        authors=["이미글"],
+        image_catalog=[{"image_kind": "novel_excerpt_capture", "ocr_text": "작가 이미금\n붉은 용이 불을 뿜었다", "visual_summary": ""}],
+    )
+    assert usage["calls"] == 2
+    assert len(llm.seeds) == 2 and llm.seeds[0] != llm.seeds[1]
+    assert "입력된 작품명" not in (res.augmentation.identification_rationale or "")
+    assert "긍정적인" in (res.augmentation.reader_reaction_summary or "")
+    assert all(m.text != "이미금" for m in res.entity_mentions)

@@ -142,7 +142,7 @@ COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(�
 - 같은 사실을 세 필드 이상에서 되풀이하지 않는다. 가장 알맞은 필드에 한 번 자세히 쓰고, 다른 필드에는 새로 더할 내용이 있을 때만 쓴다. 배열은 검색 가치가 높은 것부터 담는다. 전체 결과는 1,800자를 넘기지 않는다.
 
 필드
-- identification_rationale: 제목·본문·댓글·캡쳐의 어떤 단서(약칭, 제목, 등장인물, 장면, URL)가 이 작품과 어떻게 이어지는지 2~3문장으로 설명한다. post의 title에 적힌 말은 '제목에서', body에 적힌 말은 '본문에서'라고 단서가 적힌 곳을 정확히 밝힌다. 글에 적힌 표기를 따옴표로 들고 작품명을 직접 쓴다. "별칭과 일치한다"처럼 대조 결과만 적지 않는다. 글자를 줄인 표기만 '줄여 부르는 말'이라고 하고, 띄어쓰기나 부호만 다른 표기는 약칭이 아니라 같은 제목으로 다룬다. 글에서 단서를 찾을 수 없으면 null이다.
+- identification_rationale: 제목·본문·댓글·캡쳐의 어떤 단서(약칭, 제목, 등장인물, 장면, URL)가 이 작품과 어떻게 이어지는지 2~3문장으로 설명한다. 단서가 제목에 있으면 '제목의', 본문에 있으면 '본문의', 댓글에 있으면 '댓글의'처럼 구분하되 확실하지 않으면 '글에서'라고 쓴다. 제목의 문구를 '본문에서'라고 잘못 쓰지 않는다. 글에 적힌 표기를 따옴표로 들고 작품명을 직접 쓴다. "별칭과 일치한다"처럼 대조 결과만 적지 않는다. 글자를 줄인 표기만 '줄여 부르는 말'이라고 하고, 띄어쓰기나 부호만 다른 표기는 약칭이 아니라 같은 제목으로 다룬다. 글에서 단서를 찾을 수 없으면 null이다.
   좋은 예: "제목의 '종유공'은 「종탑 아래 유리 공방」을 줄여 부르는 말이다. 글쓴이는 이 작품에서 유리 장인이 의뢰인을 숨겨 주는 대목을 이야기한다."
 - topic_summary: 글쓴이와 댓글 참여자가 작품의 어떤 전개·설정·인물·상황을 이야기하거나 묻는지 2~3문장으로 쓴다.
 - community_reputation_summary: 본문과 댓글에 드러난 작품의 평판을 2~3문장으로 쓴다. 호평과 혹평의 이유, 의견이 모인 지점, 연재 상태에 대한 반응, 필력이나 인물의 인기를 다룬다. 작품 평가가 없으면 null이다.
@@ -152,8 +152,8 @@ COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(�
 - character_notes: "인물명: 내용" 형식으로 그 인물의 역할·관계·평판을 한 문장으로 쓴다. 인물명은 characters에 쓴 표기와 같아야 하며, 한 항목에는 한 인물만 쓴다. 이름만 나오고 설명할 내용이 없는 인물은 뺀다.
 - scene_or_dialogue_summary: 작품 속 장면이나 대화가 언급되거나 캡쳐되었으면 누가 무엇을 하고 어떤 말을 주고받는지 2~3문장으로 쓴다. 없으면 null이다.
 - captured_excerpt_highlights: captures의 ocr_text에서 검색에 쓸 만한 구절을 글자 그대로 옮긴다. 고치거나 잇지 않는다. 화면 메뉴나 광고 문구는 뺀다. 보통 1~4개면 충분하다.
-- natural_search_queries: 이 글을 찾을 이용자가 입력할 만한 검색 문장을 3~6개 쓴다. 위 필드에 정리한 내용만 쓴다.
-  작품명을 모르는 이용자가 소재, 장면, 인물 관계, 평판을 설명하는 문장을 먼저 3개쯤 쓴다(예: "의뢰인의 정체를 모른 채 돕는 유리 장인 이야기", "조난자와 종지기가 가까워지는 소설"). 작품명이나 약칭을 넣은 질의는 그 뒤에 2개까지만 쓴다. 작품명이나 약칭만 단독으로 적은 질의는 쓰지 않는다.
+- natural_search_queries: 이 글을 찾을 이용자가 입력할 만한 검색 문장을 반드시 3~6개 쓴다. 위 필드에 정리한 내용만 쓴다.
+  작품명을 모르는 이용자가 소재, 장면, 인물 관계, 평판을 설명하는 문장을 최소 3개 먼저 쓴다(예: "의뢰인의 정체를 모른 채 돕는 유리 장인 이야기", "조난자와 종지기가 가까워지는 소설"). 작품명이나 약칭을 넣은 질의는 그 뒤에 2개까지만 쓴다. 작품명이나 약칭만 단독으로 적은 질의는 절대 쓰지 않는다.
 - spoiler_level: 결말·반전·주요 사건을 밝히면 major, 초반이나 사소한 내용이면 mild, 내용 노출이 없으면 none, 알 수 없으면 unknown이다.
 - discussion_type: review(평가), spoiler(내용·전개 토론), anticipation(기대·연재 대기), meme(작품 관련 밈), character_talk(인물 이야기),
   general(그 밖의 작품 이야기)을 먼저 검토한다. 작품 이야기가 아닐 때만 나머지 값을 쓴다.
@@ -216,8 +216,10 @@ _AFTER_FINAL_CONSONANT = {"와": "과", "는": "은", "가": "이", "를": "을"
 _SPEAKER_TAG = re.compile(r"댓글러(?:[A-Z](?![A-Za-z])|\d{1,3}(?![\d명])|\(유동\))|(글쓴이)\((?:확인|동일닉)\)")
 # 판정 과정에서만 쓰는 호칭. 바로 뒤에 작품명이 따옴표로 나오면 호칭 없이 작품명만 남긴다.
 _INTERNAL_WORK = re.compile(
-    r"(?<![가-힣])(?:(?:이|이미|해당|최종)\s+)?(?:확정(?:된|한)?|후보)\s*작품(?!들)"
+    r"(?<![가-힣])(?:(?:이|이미|해당|최종)\s+)?(?:확정(?:된|한)?|후보|입력(?:된|한)?|제공(?:된|한)?|주어진)\s*작품(?!들)"
     r"(?:(?P<name>명)|(?P<title>(?:인\s*|\s+)(?=[「『《〈<'\"‘“])|(?=[「『《〈])))?")
+# 한글 단어 내부에 키릴·그리스 문자 등 이질 문자가 섞여 깨진 경우(예: "긍но적인")를 감지한다.
+_CORRUPTED_SCRIPT_IN_KO = re.compile(r"(?<=[가-힣])[\u0400-\u04FF\u0370-\u03FF]+(?=[가-힣])")
 # `애니화가 확정된 작품`, `수상 후보 작품`은 작품의 소식을 전하는 보통 말이다.
 _WORK_NEWS = re.compile(
     r"(?:[가-힣]{2}화|제작|방영|상영|개봉|편성|출간|출판|발매|출시|정발|번역|연재|완결|계약|입점|수상|대상|공모전|추천|투표)"
@@ -519,13 +521,32 @@ def parse_enrichment_response(
     if not (topic or elements or characters or scene):
         raise EnrichmentError("empty_content")
 
+    # 원문에 없는 이질 문자(키릴/그리스)가 한글 단어 내부에 깨져 들어가면 거부한다.
+    if not _CORRUPTED_SCRIPT_IN_KO.search(original):
+        checked_texts = [topic, scene or "", rationale or "", reputation or "", reaction or "", *notes, *queries]
+        if any(_CORRUPTED_SCRIPT_IN_KO.search(t) for t in checked_texts if t):
+            raise EnrichmentError("corrupted_script")
+
+    written_units = [norm_compact(text) for text in (fields.get("title"), fields.get("body"), *comments)]
+    known_author_keys = [norm_compact(a) for a in _names(authors, 8) if len(norm_compact(a)) >= 2]
+
+    def _is_ocr_author_typo(candidate_key: str, text_raw: str) -> bool:
+        if not known_author_keys or grounded(text_raw, written_units):
+            return False
+        for ak in known_author_keys:
+            if len(candidate_key) == len(ak) and sum(c1 != c2 for c1, c2 in zip(candidate_key, ak)) == 1:
+                return True
+        return False
+
     mentions: List[EntityMention] = []
     seen = set()
     title_key = norm_compact(work_title)
     for item in obj["entity_mentions"]:
         text, kind = _clean(item["text"], 60), item["entity_type"]
         key = (norm_compact(text), kind)
-        if key in seen or len(key[0]) < 2 or not grounded(text, units) or (kind == "character" and text in GENERIC_ENTITY_NAMES):
+        if (key in seen or len(key[0]) < 2 or not grounded(text, units)
+                or (kind == "character" and text in GENERIC_ENTITY_NAMES)
+                or (kind == "author" and _is_ocr_author_typo(key[0], text))):
             continue
         seen.add(key)
         # 정식 명칭은 이미 확정한 작품에만 붙인다. 모델이 추정한 다른 작품명은 표기만 남긴다.
@@ -586,10 +607,10 @@ class CommunityContentEnricher:
         self.llm = llm
         self.max_tokens = int(max_tokens)
 
-    def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any]) -> Any:
+    def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any], *, seed: int = ENRICHMENT_SEED) -> Any:
         return self.llm._stream_chat_http(
             messages, tag=ENRICHMENT_TAG, use_grammar=True, quiet=True, temperature=0.0,
-            max_tokens=self.max_tokens, seed=ENRICHMENT_SEED, enable_thinking=False,
+            max_tokens=self.max_tokens, seed=seed, enable_thinking=False,
             response_format={"type": "json_schema", "json_schema": {
                 "name": SCHEMA_NAME, "strict": True, "schema": schema}},
         )
@@ -634,20 +655,33 @@ class CommunityContentEnricher:
             }
             messages = [{"role": "system", "content": COMMUNITY_AUGMENTATION_SYSTEM_PROMPT},
                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+            active_schema = deepcopy(COMMUNITY_AUGMENTATION_SCHEMA)
             usage["calls"] = 1
             try:
-                raw = self._call(messages, deepcopy(COMMUNITY_AUGMENTATION_SCHEMA))
+                raw = self._call(messages, active_schema)
             except Exception as exc:
                 accumulate(getattr(exc, "rejection_usage", None))
                 if not schema_keyword_rejected(exc):
                     raise
                 # 길이 제한 키워드를 받지 않는 서버에는 제한만 빼고 한 번 더 묻는다.
+                active_schema = _without_limits(COMMUNITY_AUGMENTATION_SCHEMA)
                 usage["calls"] = 2
-                raw = self._call(messages, _without_limits(COMMUNITY_AUGMENTATION_SCHEMA))
+                raw = self._call(messages, active_schema)
             accumulate(getattr(self.llm, "last_usage", None))
-            return parse_enrichment_response(
-                raw, work_title=work_title, fields=fields, captures=captures, stage_notes=stage_notes,
-                authors=authors, aliases=aliases), usage
+            try:
+                return parse_enrichment_response(
+                    raw, work_title=work_title, fields=fields, captures=captures, stage_notes=stage_notes,
+                    authors=authors, aliases=aliases), usage
+            except EnrichmentError as exc:
+                if str(exc) != "corrupted_script":
+                    raise
+                # 한글 단어 내부에 이질 문자가 깨져 들어간 경우만 시드를 바꿔 1회 재시도한다.
+                usage["calls"] += 1
+                raw_retry = self._call(messages, active_schema, seed=ENRICHMENT_SEED + 1)
+                accumulate(getattr(self.llm, "last_usage", None))
+                return parse_enrichment_response(
+                    raw_retry, work_title=work_title, fields=fields, captures=captures, stage_notes=stage_notes,
+                    authors=authors, aliases=aliases), usage
         except Exception as exc:
             reason = str(exc) if isinstance(exc, EnrichmentError) else type(exc).__name__
             logger.warning("content enrichment skipped: %s", reason)
