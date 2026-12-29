@@ -1031,3 +1031,34 @@ def test_stage2_corrupted_katakana_in_korean_word_triggers_retry():
     assert usage["calls"] == 4
     assert "반ロ환지폐" not in res.augmentation.topic_summary
     assert "반로환지폐" in res.augmentation.topic_summary
+
+
+def test_fresh24_v2_generic_illustration_visual_summary_and_ui_author_excerpts_filtered():
+    """Fresh24 v2 회귀: generic_illustration의 visual_summary 유입(#11069507)과 작가명/연재배지 UI 발췌를 차단한다."""
+    # 1. generic_illustration / meme_or_reaction은 ocr_text가 비고 visual_summary만 있어도 _captures에서 제외된다.
+    cat = [
+        {"url": "https://dcimg1.dcinside.com/viewimage.php?no=1", "image_kind": "generic_illustration",
+         "ocr_text": "", "visual_summary": "금발의 캐릭터가 식탁에 앉아 음식을 먹고 있다."},
+        {"url": "https://dcimg1.dcinside.com/viewimage.php?no=2", "image_kind": "meme_or_reaction",
+         "ocr_text": "짤방", "visual_summary": "웃는 밈 이미지"},
+    ]
+    assert CE._captures(cat, "") == []
+
+    # 2. '작가명 석유꽃', '작가명 Sickrat', '웹소설 · 판타지 · 매일 연재'는 captured_excerpt_highlights에서 걸러진다.
+    ocr_text = "작가명 석유꽃\n웹소설 · 판타지 · 매일 연재\n두 사람은 그냥 문제아였다."
+    raw = json.dumps({
+        **STAGE2_V2,
+        "captured_excerpt_highlights": [
+            "작가명 석유꽃",
+            "웹소설 · 판타지 · 매일 연재",
+            "두 사람은 그냥 문제아였다.",
+        ],
+    }, ensure_ascii=False)
+    res = CE.parse_enrichment_response(
+        raw,
+        work_title="인형탑의 인형사님!",
+        fields={"title": "인형탑", "body": "읽어봄", "comments": "", "ocr": ocr_text},
+        captures=[{"image_kind": "platform_reader_or_listing", "ocr_text": ocr_text, "visual_summary": ""}],
+        authors=["석유꽃"],
+    )
+    assert res.augmentation.captured_excerpt_highlights == ["두 사람은 그냥 문제아였다."]
