@@ -2,6 +2,16 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-29 KST (야간) · Fresh24 v2 공식 G3 이중 재감사와 후속 보강
+
+- [x] 비인물 은어·신체 부위 배제 규칙 보강(`fc2ef1493`)과 기존 후속 커밋(`a79e38507`, `5d678c707`)을 `origin/main`에 푸시 완료했다(`69bfe3fdd..fc2ef1493`).
+- [x] 기존 원장 7,900건·카나리 24건·Fresh24 v1 24건·Verify15 15건과 0건 중복인 [Fresh24 v2 미노출 24건 표본](../../out/fresh24_v2_20261229/FRESH24_V2_SAMPLE_META.json)(댓글 88건, 음성 대조군 4건 포함)을 `run_id=20261229_202356_499151`로 완주했다(471.53초, 병렬 12/12, 대시보드 `127.0.0.1:18899` PID `136604` [`PROCESS_fresh24_v2.json`](../../out/fresh24_v2_20261229/PROCESS_fresh24_v2.json), `G1·G2·G4·G5` 전부 통과, `dccon.php` 5/5 차단, `queries<3` 0/18, 보호 DB 5종 불변·사이드카 0개).
+- [x] 이종 두 모델([Gemini](../../out/fresh24_v2_20261229/audit/FRESH24_V2_G3_AUDIT_GEMINI_KO.md), [GPT-6.3-Astra](../../out/fresh24_v2_20261229/audit/FRESH24_V2_G3_AUDIT_ASTRA_KO.md))로 독립 G3 재감사를 마쳤다. Fresh24 v1 대비 A급 -73.7%/-76.9%, Gemini 공식 68.4→77.3점·비례 80.3→90.6점·지지율 79.4%→89.2%로 크게 개선됐으나 잔여 A급 3~4글로 G3은 **NO-GO**다.
+- [x] 감사 직후 [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)에서 `_captures()`의 `_NON_TEXT_IMAGE_KINDS`(`generic_illustration` 등) `visual_summary` 유입 차단(`#11069507`), `"작가명 ..."`·장르/연재 UI 메타 발췌 차단(3/16건), 타작품 약칭 임의 확장 금지(`#9682957`)를 반영하고 Python **2,103 passed**, Node **152 passed**, 공식 8회 저장 재생 **0/7,900행**을 확인했다.
+- [ ] **복합 대화 주체/극성 반전 고도화** · `#8731665`·`#11616838`·`#9585872`처럼 생략 주어·다화자 OCR 대화에서 발생하는 반전을 줄이기 위한 Stage 2.5 프롬프트·모델 검토.
+- [ ] **상류 Stage 1 오판 자기모순 검토 큐 신호(`#9316857`)** · G2 판정 비간섭을 유지하면서 Stage 2가 `"명확한 근거는 없다"`고 판독한 `tier2_review` 행을 검토 큐 경고 메타로 노출할지 검토.
+- [ ] **감사 번들 직렬화 보정 및 Fresh24 v3 재검증** · 번들 생성 시 `u1_verified_receipt`의 `verified_display_title`/`author`를 `identity.work_title`/`authors`에 채우고, 필요 시 신규 미노출 표본으로 G3(A급 0건, 지지율 95% 이상) 재채점.
+
 ## 2026-12-29 KST · Fresh24 이중 감사, Stage 2.5 개선 및 W03 P3 안전 적용
 
 - [x] 기존 로컬 `main` 8커밋(`6c30f377c..69bfe3fdd`)을 `origin/main`에 푸시 완료했다.

@@ -2,6 +2,53 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-29 KST (야간) · Fresh24 v2 미노출 24건 공식 G3 이중 재감사
+
+**실행·안전 관문(`G1·G2·G4·G5`) GO, 의미 품질 `G3`는 Fresh24 v1 대비 A급 -74%~-77% 감축에도 잔여 A급 3~4글로 NO-GO.** 비인물 은어 배제 보강(`fc2ef1493`)을 `origin/main`에 푸시(`69bfe3fdd..fc2ef1493`)한 뒤, 완전히 새로운 미노출 24건 층화 표본으로 `expert_main.py` 실전 실행과 이종 두 모델 독립 재감사를 완료했다.
+
+### 1. Fresh24 v2 표본·실전 실행 및 대시보드 18899 연결 근거
+
+- **표본 구성** · [`FRESH24_V2_SAMPLE_META.json`](../../out/fresh24_v2_20261229/FRESH24_V2_SAMPLE_META.json)(시드 `202612292`, [입력 JSONL](../../out/fresh24_v2_20261229/input_fresh24_v2_with_comments.jsonl) 원글 24건·댓글 88건·댓글 보유 13건): A 평판 4 / B OCR 발췌 4 / C 인물 메모 4 / D `tier2_review` 회수 4 / E 일반·디시콘 4 / N 음성 대조군 4. 공식 8회 원장(7,900건)·카나리 24건·Fresh24 v1(24건)·Verify15(15건)·`stress_ids`와 중복 각 **0건**.
+- **실행·포트·PID·로그 근거** · `run_id=20261229_202356_499151`([`PROCESS_fresh24_v2.json`](../../out/fresh24_v2_20261229/PROCESS_fresh24_v2.json), [`results_fresh24_v2_manifest.json`](../../out/fresh24_v2_20261229/results_fresh24_v2_manifest.json), [`expert_stderr.log:9`](../../out/fresh24_v2_20261229/expert_stderr.log#L9) `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`, [`expert_stderr.log:14`](../../out/fresh24_v2_20261229/expert_stderr.log#L14) `input_post_count=24 input_posts_with_comments_count=13 input_total_comments_count=88`).
+  - 상시 대시보드 `127.0.0.1:18899`, PID `136604` (`wrapper_pid=120024`, `expert_pid=137488`, manifest `resources.pid=76504`). `/api/health`·`/api/status`(`20261229_202356_499151`, `100.0%`)·`/api/runs` 1순위(`run_412e0821206114c851d81cb01d6817e7`, `24건 FINAL`) HTTP 200.
+  - 완료 24/24건·실패 0건·소요 471.53초·요청/실효 병렬 12/12. SHADOW 원장 110회 호출(`DISCOURSE 43`, `VERIFIER 48`, `VLM_OCR 19`, `finish_reason=length` **0건**), Stage 2.5 검증기 17회(`ok` 10회 / `needs_fix` 7회 → 7회 보정).
+  - 보호 DB 5종 SHA-256 불변(`db_hashes_unchanged=true`, `db_sidecars=[]`), `README.md` 불변(`bffe1a23…`).
+
+### 2. 필수 5관문 및 Fresh24 v1 → v2 이중 모델 비교
+
+| 지표 | Fresh24 v1 (Gemini / Astra) | Fresh24 v2 (Gemini) | Fresh24 v2 (GPT-6.3-Astra) | 판정 / 변화 |
+|---|---|---|---|---|
+| 감사 보고서 | v1 보고서 2종 | [`FRESH24_V2_G3_AUDIT_GEMINI_KO.md`](../../out/fresh24_v2_20261229/audit/FRESH24_V2_G3_AUDIT_GEMINI_KO.md) | [`FRESH24_V2_G3_AUDIT_ASTRA_KO.md`](../../out/fresh24_v2_20261229/audit/FRESH24_V2_G3_AUDIT_ASTRA_KO.md) | 독립 교차 계열 |
+| 최종 판정 | NO-GO / NO-GO | **NO-GO** (G3 실패) | **NO-GO** (G3 실패) | G1·G2·G4·G5 전원 통과 |
+| 공개 / 비공개 (음성 오발행) | 24 / 0 (—) | **18 / 6 (0/4)** | **18 / 6 (0/4)** | `llm_stage2:ok` 18/18 |
+| **A급 주장 (포함 글 비율)** | 19(33.3%) / 13(41.7%) | **5 (4/18 = 22.2%)** | **3 (3/18 = 16.7%)** | **-73.7% / -76.9%** |
+| **B급 주장** | 42 / 36 | **13 (44.4%)** | **60 (서지 누락 22 제외 시 38)**¹ | Gemini **-69.0%** |
+| **주장 지지율** | 79.4% / 80.22% | **89.2%** (+9.8%p) | **73.27%** (서지 22 제외 시 **80.49%**¹) | 95% 기준 미달 |
+| 공식 / 비례 총점 | 68.4·80.3 / 57.76·73.18 | **77.3 / 90.6** (+8.9/+10.3) | **60.55 / 73.33** (환산) | 4a BM25 MRR v2 0.9512 > 원문 0.9358 |
+| `queries < 3` / `dccon.php` 차단 | 29.2% / 미차단(35% 발췌) | **0/18 (0%) / 5/5 (100%)** | **0/18 (0%) / 5/5 (100%)** | **완전 해소** |
+| G5 단일 이미지 문자 일치 | 100%·95% (잡음 50%) | **16/16 (100%, 유효 13/16)** | **16/16 (100%, 유효 13/16)** | UI/작가명 메타 3건 잔존 |
+
+¹ 감사 번들 직렬화 스크립트가 `primary_work.canonical_title`만 읽어 `identity.work_title=null`, `identity.authors=[]`로 내보낸 탓에(실제 결과에는 `u1_verified_receipt`에 저장됨), 엄격 원문 기준을 적용한 Astra 보고서는 서지 근거 누락 B 22건을 별도 분리했다(22건 제외 시 S 177·A 3·B 38·C 5, 지지율 80.49%; 22건 지지 가정 시 82.24%).
+
+- **잔여 A급 수렴 분석**: (1) `#11069507`(양쪽 A): `generic_illustration`(`ocr_text=""`)의 `visual_summary`가 Stage 2 프롬프트에 들어가 짤 묘사를 작중 장면·질의로 날조, (2) `#8731665`(양쪽 A): 제목 `"불륜 아니라고ㅅㅂㅋㅋㅋㅋㅋ"` + OCR 398화에서 불륜 의심 주체 전도, (3) `#11616838`(Gemini A / Astra B): `'아이아와 달리'` 극성 반전, (4) `#9682957`(Gemini A / Astra B): 댓글 약칭 `'검머대'`를 `'검은머리 대장군'`으로 임의 확장, (5) `#9585872`(Astra A / Gemini S): 질의 1번에서 서기장직 계승의 주어/목적어 전도.
+- **부가 상류 발견**: `#9316857`(「히어로인 너와 괴수인 나」)은 상류 Stage 1이 접속 표현 `'히어로나'`를 오판 발행했고 Stage 2가 `"명확한 근거는 없다"`고 정확히 간파했으나 비토 연계가 없어 자기모순 색인이 생성됐다.
+
+### 3. 감사 직후 결정적 보강 패치 및 최종 회귀 검증
+
+- [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py) (`21de11d3…`): (1) `_captures()`에서 `_NON_TEXT_IMAGE_KINDS`(`generic_illustration`·`meme_or_reaction`·`unreadable`)를 `visual_summary` 포함 전면 제외(`#11069507` 원인 제거), (2) `_AUTHOR_LABEL_EXCERPT_RE` 및 `_UI_ONLY_EXCERPT_RE` 확장으로 `"작가명 석유꽃"`·`"작가명 Sickrat"`·`"웹소설 · 판타지 · 매일 연재"` UI 메타 발췌 3/16건 제거, (3) Stage 2·2.5 프롬프트에 타작품 약칭(`검머대` 등) 임의 풀네임 확장 금지 규칙 추가.
+- **최종 회귀·재생**: [`test_hybrid_m3_vlm_and_augmentation.py`](../../tests/test_hybrid_m3_vlm_and_augmentation.py) 91건 포함 Python **2,103 passed, 1 skipped, 85 subtests passed, 0 failed**, Node **152 passed, 0 failed, 3 skipped**, 공식 8회 저장 재생 **0 / 7,900행(0 / 345,100필드)**, `git diff --check` 종료 0, 보호 DB 5종 SHA-256 불변.
+
+<details>
+<summary>Fresh24 v2 산출물 및 보강 소스 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| [`input_fresh24_v2_with_comments.jsonl`](../../out/fresh24_v2_20261229/input_fresh24_v2_with_comments.jsonl) | `aa34a0a1c6b1bd7cae585dfea09c9ac796b5ce8498084c18a4afc6769e6fcc2a` |
+| [`results_fresh24_v2_manifest.json`](../../out/fresh24_v2_20261229/results_fresh24_v2_manifest.json) | `e0f3e474dec11d2d35a762221d0abcfb972230d7ba05966d8a8c7c6d2cd7bcc5` |
+| `src/llm_batch/hybrid_m3/content_enrichment.py` (감사 직후 보강) | `21de11d30fdc652d9cba6b17ce15f2107812c63429ce07f0a68242fd20662c55` |
+
+</details>
+
 ## 2026-12-29 KST · Fresh24 이중 감사, Stage 2.5 개선 및 W03 P3 검증
 
 **Fresh24 기준선 G3는 NO-GO였으며, 후속 근본 패치 적용 후 15건 실전 엔드투엔드 검증·회귀·공식 8회 재생은 GO(신규 미노출 24건 공식 G3 재채점은 별도 대기).** 기존 로컬 8커밋(`6c30f377c..69bfe3fdd`)은 `origin/main`에 푸시 완료했다.
