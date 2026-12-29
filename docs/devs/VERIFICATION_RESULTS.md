@@ -2,6 +2,49 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-30 KST · Fresh24 v3 미노출 24건 공식 G3 이중 재검증
+
+**실행·안전(`G1·G2·G4`)·`9df7b7d98` 표적 보강 3종 GO, 의미 품질 `G3`(및 Astra 기준 목록 카드 UI `G5`) NO-GO — 두 독립 감사자 모두 1만 건 재실행 보류 권고.** 최신 커밋(`47f9fc6eb`)으로 서지 메타데이터(`work_title`·`authors`·`official_url`·`first_episode_badge_eligible`)를 20/20건 누락 없이 포함한 신규 미노출 24건 번들을 생성해 이종 두 모델로 독립 재채점했다.
+
+### 1. Fresh24 v3 표본·실행 및 대시보드 18899 연결 근거
+
+- **표본 구성** · [`FRESH24_V3_SAMPLE_META.json`](../../out/fresh24_v3_20261230/FRESH24_V3_SAMPLE_META.json)(시드 `202612303`, [입력 JSONL](../../out/fresh24_v3_20261230/input_fresh24_v3_with_comments.jsonl) 원글 24건·댓글 91건·댓글 보유 16건): A 평판 4 / B OCR 발췌 4 / C 인물 메모 4 / D `tier2_review` 회수 4 / E 일반·디시콘 4 / N 음성 대조군 4. 기존 8회 원장(7,900건)·카나리 24건·Fresh24 v1/v2(각 24건)·Verify15(15건)·`stress_ids`와 중복 각 **0건**.
+- **실행·포트·PID·로그 근거** · `run_id=20261230_035416_221842`([`PROCESS_fresh24_v3.json`](../../out/fresh24_v3_20261230/PROCESS_fresh24_v3.json), [`results_fresh24_v3_manifest.json`](../../out/fresh24_v3_20261230/results_fresh24_v3_manifest.json), [`expert_stderr.log:9`](../../out/fresh24_v3_20261230/expert_stderr.log#L9) `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`, [`expert_stderr.log:14`](../../out/fresh24_v3_20261230/expert_stderr.log#L14) `input_post_count=24 input_posts_with_comments_count=16 input_total_comments_count=91`).
+  - 상시 대시보드 `127.0.0.1:18899`, PID `136604` (`wrapper_pid=69668`, `expert_pid=131692`, manifest `resources.pid=93888`). `/api/health`·`/api/status`(`20261230_035416_221842`, `100.0%`)·`/api/runs` 1순위(`run_cda85012a5199006a6d4c4d7b2f74b72`, `24건 FINAL`) HTTP 200.
+  - 완료 24/24건·실패 0건·소요 506.85초·요청/실효 병렬 12/12. SHADOW 원장 116회 호출(`DISCOURSE 46`, `VERIFIER 48`, `VLM_OCR 22`, `finish_reason=length` **0건**), Stage 2.5 검증기 18회(`ok` 11회 / `needs_fix` 7회 → 7회 보정).
+  - 보호 DB 5종 SHA-256 불변(`db_hashes_unchanged=true`, `db_sidecars=[]`), `README.md` 불변(`bffe1a23…`).
+
+### 2. Fresh24 v1 → v2 → v3 이중 모델 비교 및 `9df7b7d98` 보강 확인
+
+| 지표 | v1 (Gemini / Astra) | v2 (Gemini / Astra) | v3 (Gemini) | v3 (GPT-6.3-Astra) | 비고 |
+|---|---|---|---|---|---|
+| 감사 보고서 | v1 2종 | v2 2종 | [`FRESH24_V3_G3_AUDIT_GEMINI_KO.md`](../../out/fresh24_v3_20261230/audit/FRESH24_V3_G3_AUDIT_GEMINI_KO.md) | [`FRESH24_V3_G3_AUDIT_ASTRA_KO.md`](../../out/fresh24_v3_20261230/audit/FRESH24_V3_G3_AUDIT_ASTRA_KO.md) | 서지 누락 0/20 |
+| 공개 / 비공개 (음성 오발행) | 24 / 0 (—) | 18 / 6 (0/4) | **20 / 4 (0/4)** | **20 / 4 (0/4)** | `llm_stage2:ok` 20/20 |
+| 필수 관문 `G1·G2·G4` | 범위 한정 | 전원 통과 | **전원 통과** | **전원 통과** | 비공개 `DISCOURSE` 0/46 |
+| 필수 관문 `G5` (발췌) | 잡음 50% | 16/16 (UI 3) | **통과 (20/20, UI 3)** | **실패 (UI 3건 잡음)** | 목록 카드 UI 3건 우회 |
+| **A급 주장 (포함 글 비율)** | 19(33.3%) / 13(41.7%) | 5(22.2%) / 3(16.7%) | **10 (4/20 = 20.0%)** | **7 (6/20 = 30.0%)** | G3 실패 (NO-GO) |
+| B급 주장 | 42 / 36 | 13 / 60(서지22포함) | **20 (65.0%)** | **36** | 서지 누락 B 0건 |
+| 주장 지지율 | 79.4% / 80.22% | 89.2% / 73.27% | **84.3%** | **78.90%** | 95% 기준 미달 |
+| 공식 / 비례 총점 | 68.4·80.3 / 57.76·73.18 | 77.3·90.6 / 60.55·73.33 | **77.7 / 90.3** | **63.38 / 77.14** | BM25 Hit@10 **1.0000** / MRR **0.9900** |
+| `queries < 3` / `dccon.php` | 29.2% / 미차단 | 0.0% / 5/5 차단 | **2/20 (10%) / 4/4 (100%)** | **2/20 (10%) / 4/4 (100%)** | 2건 회귀 |
+
+- **`9df7b7d98` 표적 3종 검증 결과**: `generic_illustration` `visual_summary` 장면 날조 **0/8장**, `"작가명 ..."` / 장르·연재 배지 UI 발췌 **0건**, 타작품 약칭 임의 확장 **0건**(`회귀13`, `잠룡전설` 안전 유지).
+- **양 감사자 수렴 잔여 A급·신규 구조 결함**:
+  1. **상류 `uev_topic` Stage 2 연쇄 오염(7/20건, 35%)** — `#10386806`(양쪽 A: 독자 재독 희망 농담을 `무한 회귀` 소재·질의 3개로 날조), `#11174155`(Astra A / Gemini B: 칼라일 취향을 외형으로 오귀속), `#11665124`(시스템 요약문 `'화산귀환 하차'` 직접 유출), `#11201921`·`#9863580`·`#11636140`·`#9693076`.
+  2. **`dialogue_capture` `visual_summary` 우회** — `#11496276`(Astra A / Gemini B: OCR에 없는 침대·얼굴 접촉 동작을 `scene_or_dialogue_summary`로 유출).
+  3. **목록 카드 UI 배지 우회** — `#9273462`(`"UP 그런 악질 방송 안 | 에요"`, `"PLUS 독점 ashbeck"`), `#11665124`(`"[NOVEL] 화산귀환 [독점] 1246화 그건 그거고. (1)"`) 3건.
+  4. **발화자·속성·대상 혼동 및 미검증 OP 귀속** — `#11697258`(양쪽 A: `'담청'` 이름에 '용' 포함 날조), `#11174155`(양쪽 A: 칼라일 발화자·침묵 주체 전도), `#8467473`(Gemini A / Astra B: 칼리오스 전달 대상 역전), `#9904545`·`#8366050`(Astra A / Gemini B), 및 `role=author_match_unverified` OP 단정(`#9863580`, `#11201921`).
+
+<details>
+<summary>Fresh24 v3 산출물 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| [`input_fresh24_v3_with_comments.jsonl`](../../out/fresh24_v3_20261230/input_fresh24_v3_with_comments.jsonl) | `308e6b73b0c47a94c726b930813aaa797bb107bf8ea0d53694acfd3557e993de` |
+| [`results_fresh24_v3_manifest.json`](../../out/fresh24_v3_20261230/results_fresh24_v3_manifest.json) | `bcee1b0aabfe73c3643dbd2deae240b3edb90298e54e87e6c18ea18e9188e272` |
+
+</details>
+
 ## 2026-12-29 KST (야간) · Fresh24 v2 미노출 24건 공식 G3 이중 재감사
 
 **실행·안전 관문(`G1·G2·G4·G5`) GO, 의미 품질 `G3`는 Fresh24 v1 대비 A급 -74%~-77% 감축에도 잔여 A급 3~4글로 NO-GO.** 비인물 은어 배제 보강(`fc2ef1493`)을 `origin/main`에 푸시(`69bfe3fdd..fc2ef1493`)한 뒤, 완전히 새로운 미노출 24건 층화 표본으로 `expert_main.py` 실전 실행과 이종 두 모델 독립 재감사를 완료했다.

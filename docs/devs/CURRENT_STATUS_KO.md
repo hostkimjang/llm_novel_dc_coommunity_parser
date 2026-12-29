@@ -1,5 +1,18 @@
 # 현재 상태와 남은 작업
 
+## 2026-12-30 KST · Fresh24 v3 미노출 24건 이중 G3 재검증 및 1만 건 투입 보류
+
+**`9df7b7d98` 표적 보강 3종은 100% 통과했으나, 이종 두 모델 모두 `G3` NO-GO로 1만 건 즉시 재실행 보류(HOLD)를 권고한다.** [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다.
+
+- **[Fresh24 v3 미노출 24건 실전 실행](VERIFICATION_RESULTS.md#2026-12-30-kst--fresh24-v3-미노출-24건-공식-g3-이중-재검증)** · 기존 8회 원장·카나리·Fresh24 v1/v2·Verify15와 **0건 중복**인 [신규 24건 표본](../../out/fresh24_v3_20261230/FRESH24_V3_SAMPLE_META.json)(원글 24건·댓글 91건, 음성 대조군 4건 포함)을 최신 코드(`47f9fc6eb`)로 완주했다(`run_id=20261230_035416_221842`, 506.85초, 병렬 12/12, 실패 0건, 116회 LLM 호출 잘림 0건, Stage 2.5 18회: `ok` 11 / `needs_fix` 7). 상시 대시보드 `127.0.0.1:18899`(PID `136604`) 포워딩 근거([`PROCESS_fresh24_v3.json`](../../out/fresh24_v3_20261230/PROCESS_fresh24_v3.json), [로그 9행](../../out/fresh24_v3_20261230/expert_stderr.log#L9), `/api/runs` 1순위 `run_cda85012a5199006a6d4c4d7b2f74b72`)와 보호 DB 5종 SHA-256 불변·사이드카 0개를 확인했다.
+- **표적 보강(`9df7b7d98`)·안전성 검증 완료** · 양성 **20/20건 공개**(`work_title`·`authors` 20/20 완비, `llm_stage2:ok` 20/20), 음성 대조군 오발행 **0/4건**, `G1` 비공개 Stage 2 호출 **0/46회**, `G2` `classify_row` 차이 **0/24건**, `G4` 내부 기호 누출 **0건**, `dccon.php` **4/4장 100% 차단**, `generic_illustration` 장면 날조 **0/8장**, `"작가명 ..."`·장르/연재 UI 발췌 **0건**, 타작품 약칭 확장 **0건**.
+- **이종 두 모델 독립 G3 재채점 (NO-GO — 1만 건 보류 권고)** ·
+  - **감사자 A (Gemini)** ([보고서](../../out/fresh24_v3_20261230/audit/FRESH24_V3_G3_AUDIT_GEMINI_KO.md)): 공식 **77.7점** / 비례 **90.3점**, 지지율 **84.3%**, A급 **10개/4글**(고유 4건), B급 20개, BM25 Hit@10 **1.0000**(MRR **0.9900** vs 원문 0.9342).
+  - **감사자 B (GPT-6.3-Astra)** ([보고서](../../out/fresh24_v3_20261230/audit/FRESH24_V3_G3_AUDIT_ASTRA_KO.md)): 공식 환산 **63.38점**(v1 57.76→v2 60.55→v3 **63.38**) / 비례 환산 **77.14점**, 지지율 **78.90%**, A급 **7개/6글**, B급 36개, UI 배지 발췌 3건으로 G5 실패 판정.
+- **새로 특정된 핵심 구조 원인 4건** · ① 상류 `uev_topic` 요약문이 `_identification_hint`를 거쳐 Stage 2 **7/20건(35%)을 연쇄 오염**(`#10386806` A급 4개, `#11665124` 시스템 요약문 직접 인용, `#11174155` 외형 오귀속 등), ② `dialogue_capture`의 `visual_summary` 유입(`#11496276` Astra A / Gemini B), ③ `"UP ..."`, `"PLUS 독점 ashbeck"`, `"[NOVEL] ... [독점] ..."` 목록 카드 UI 발췌 3건 우회(`#9273462`, `#11665124`), ④ `role=author_match_unverified`(`글쓴이(동일닉)`)을 확정 OP로 취급하도록 한 Stage 2 프롬프트 충돌(`#9863580`, `#11201921`) 및 `queries < 3` 2/20건 회귀.
+
+[남은 과제](CHECKLIST.md#2026-12-30-kst--fresh24-v3-이중-재검증과-1만-건-전-필수-보강)로 위 4건의 결정적 원인(`uev_topic`·`visual_summary` 전면 격리, 목록 카드 UI 배지 필터, `author_match_unverified` OP 단정 해제, 질의 3건 미만 복구)을 수정한 뒤 Fresh24 v4 또는 1만 건 재실행 여부를 결정한다.
+
 ## 2026-12-29 KST (야간) · Fresh24 v2 미노출 24건 공식 G3 이중 재감사 및 즉시 보강
 
 **`origin/main` 푸시 완료(`fc2ef1493` + 후속 보강 커밋 예정). Fresh24 v2 실전 실행·안전 관문(`G1·G2·G4·G5`) GO, 의미 품질 `G3`는 큰 폭 개선됐으나 NO-GO(잔여 A급 3~4글).** [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다.
