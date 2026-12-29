@@ -2,6 +2,65 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-29 KST · Fresh24 이중 감사, Stage 2.5 개선 및 W03 P3 검증
+
+**Fresh24 기준선 G3는 NO-GO였으며, 후속 근본 패치 적용 후 15건 실전 엔드투엔드 검증·회귀·공식 8회 재생은 GO(신규 미노출 24건 공식 G3 재채점은 별도 대기).** 기존 로컬 8커밋(`6c30f377c..69bfe3fdd`)은 `origin/main`에 푸시 완료했다.
+
+### 1. Fresh24 신규 독립 표본 이중 모델 G3 감사 (기준선 진단)
+
+1만 건 v2 결과(`run_id=20261227_180733_765605`, 발행 1,714건, `llm_stage2:ok` 1,702건)에서 기존 카나리 24건과 중복이 0건인 5계층 층화 [신규 24건 표본](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/fresh24_audit_bundle.json)(시드 `20261229`: A 평판 6 / B OCR 발췌 6 / C 인물 메모 6 / D tier2 회수 3 / E 일반 tier1 3)을 생성 모델(Gemma-4-26B)과 다른 이종 두 모델로 독립 감사했다(Claude Opus 5.6은 사용량 한도 도달로 중단 후 GPT-6.3-Astra로 대체).
+
+| 감사자 | 보고서 | 판정 | 점수 / 지지율 | A / B / C 오류 | 핵심 수렴 원인 |
+|---|---|---|---|---|---|
+| Auditor A (Gemini) | [`FRESH24_G3_AUDIT_GEMINI_KO.md`](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_GEMINI_KO.md) | **NO-GO** | 공식 68.4점(비례 80.3) / 79.4%(268/352) | **19(8글)** / 42 / 23 | 극성·행위자 반전, `dccon.php` 4/6 오염, `림조`·`바르바로이` 별칭 인물 오인, `queries<3` 7/24 |
+| Auditor B (GPT-6.3-Astra) | [`FRESH24_G3_AUDIT_ASTRA_KO.md`](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_ASTRA_KO.md) | **NO-GO** | 45.05/78점(57.76/100) / 80.22%(219/273) | **13(10글)** / 36 / 10 | `#8519086` 평가 반전, `#9397010` 수도자 잔혹사 창작, `#8346784` 행위자 전도, `queries<3` 7/24 |
+
+- **1만 건 전체 전수 진단** · `g5_fail_excerpt_count=0`, `queries_lt3_count=676/1,702(39.7%)`, `ocr_only_char_mentions=148`. VLM 호출 4,186장 중 **`dccon.php` 이모티콘이 701장(16.7%, 676개 글)**을 소모하며(`meme_or_reaction` 352, `generic_illustration` 228, `unreadable` 114) Stratum B 발췌 오염의 주원인이었다.
+
+### 2. W03 P3 전수 평가(104,502건)와 안전 경계 구현
+
+- **공식 합의 골드 재확인** · W45 `#9819354`(「[TS] 대공녀에게 팔려 갔다」, `novelpia/320716`)와 W46 `#8547314`(「[TS] 백합이 붉게 물들기 전에」, `novelpia/10708`) 모두 `agreed / specific_work` 양성으로 확인됐다.
+- **전체 코퍼스(`tests/inputs/test01.jsonl`, 104,502건) 전수 검사** · `author_title_answer` 보유 596건 중 W03 P3 규칙 적중은 **13건**(12건 양성: `#9145666`, `#10332336`, `#9819354`, `#8547314` 등 / **1건 교차 IP 적대적 오탐**: `#10752228` `죠죠 패러디 맛있ㄴㅔ`의 답변 `댕댕이가 되었다`가 `[소녀전선] 댕댕이가 되었다.`와 충돌).
+- **구현과 격리** · [`official_catalog.py`](../../src/llm_batch/hybrid_m3/official_catalog.py)(`_answered_subtitles`), [`catalog.py`](../../src/llm_batch/hybrid_m3/catalog.py)(`parody_full_subtitle_in_post`), [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py)(`derivative_bracket_over_original` 우회 + `answered_bracket_subtitle_no_tag` 필수 UEV 트리거)를 추가했다. 해당 트리거는 `output_tiers._S_COMPANIONS`에서 제외되므로 회수 결과는 반드시 **`tier2_review`에 격리**된다.
+
+### 3. 결정적 가드 + 선택적 Stage 2.5 Claim Verifier 구현
+
+- [`vlm_ocr_assist.py`](../../src/llm_batch/hybrid_m3/vlm_ocr_assist.py) · `is_emoticon_url`(`dccon.php`, `/dccon/`, `dccon.dcinside.com`)을 추가해 HTTP fetch·VLM 호출 전 선제 차단(`emoticon_image_url`).
+- [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py) · `_identification_hint`를 `_verified_channel_facts` 기반으로 재작성해 Stage 1 자유 서술(`identity.reason`)의 Stage 2 유입을 차단했다.
+- [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py) · (1) `_NON_TEXT_IMAGE_KINDS`·다중 열 `_UI_ONLY_EXCERPT_RE`·제목/작가 단독 발췌 차단 및 `_captures` 디시콘 전용 fallback 누수 차단, (2) `_extract_verbatim_from_ocr` 문장부호 포함 원문 발췌 복원, (3) `is_work_alias_not_character`로 작품 약칭·제목 부분 문자열의 인물 오인 차단 및 공식 제목 단독 미언급 단어 소재 제외, (4) `_fix_rationale_channels` 채널 오기 자동 교정·다중 댓글 화자 분리(`한/다른/또 다른 댓글 작성자`)·`_bigram_jaccard >= 0.72` 평판/반응 중복 제거, (5) `_CORRUPTED_SCRIPT_IN_KO`에 일본어 가나(`\u3040-\u30FF`) 포함 및 보정 호출 시 `corrupted_script` 1회 재시도, (6) 고위험 공개 글에만 동작하는 선택적 **Stage 2.5 thinking Claim Verifier(`discourse_content_enrichment_verify`, `max_tokens=3072`) + 1회 수술적 보정**(`M3_STAGE2_CLAIM_VERIFIER=1` 기본 ON, 오류 시 1차 초안 무손실 보존).
+
+### 4. 15건 실전 엔드투엔드 검증(`20261229_175403_929252`)과 대시보드 18899
+
+Fresh24 A급 10건과 W03 P3 5건(`#9145666`, `#10332336`, `#9819354`, `#8547314`, `#10752228`, 총 원글 15건·댓글 69건·이미지 글 12건)을 [`expert_main.py`](../../expert_main.py) `--pipeline-engine hybrid-m3 --parallel 12`(VLM/OCR ON, Stage 2.5 ON, W03 P3 ON)로 실전 검증했다.
+
+- **실행·연결·무결성 근거** · [`PROCESS_verify15.json`](../../out/verify_followup_15_20261229/PROCESS_verify15.json)(`wrapper_pid=96528`, `expert_pid=118992`, manifest `resources.pid=107092`, 소요 295.55초, `returncode=0`, `15/15` 완료·실패 0건, 요청/실효 병렬 12/12) 및 [`expert_stderr.log:9`](../../out/verify_followup_15_20261229/expert_stderr.log#L9)(`외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`, 상시 대시보드 `127.0.0.1:18899`, PID `136604`). 대시보드 `/api/health` HTTP 200, `/api/status` HTTP 200(`COMPLETED 15/15 100.0%`), `/api/runs?limit=3` 1순위(`run_2db8f389ca918e1ed761c9aa0d11a8e3`, `FINAL`). SHADOW 원장 69회 호출(`DISCOURSE 26`, `VERIFIER 33`, `VLM_OCR 10`, 총 201,941토큰, `finish_reason=length` **0건**). 보호 DB 5종 SHA-256 불변(`db_hashes_unchanged=true`, `db_sidecars=[]`), `README.md` 불변(`bffe1a23…`).
+- **W03 P3 5건 결과** ·
+  - `#9145666`(「[히로아카] 핏빛 연가와 패배자의 커튼콜」, 작가 4평): **`tier2_review` 정상 회수**(`answered_bracket_subtitle_no_tag` + `uev_confirmed`) 및 600자 Pickvel v2 증강(평판·반응·`토가` 인물 메모·질의 3건) 생성.
+  - `#10752228`(적대적 교차 IP `죠죠 패러디`): **안전 보류 유지**(`unresolved_title`, 오발행 0건).
+  - `#10332336`(`weak_l2_ultra_short_no_anchor`), `#9819354`(`quote_ungrounded:ambiguous`), `#8547314`(`comment_only_non_title_request`): 기존 상류 안전 게이트에 의해 보수적 보류 유지.
+- **Fresh24 A급 10건 전후 비교** · 발행 9건(`#11205215`는 T2 변동으로 `quote_ungrounded:not_found` 보류) 중 **8/9건 A급 오류 완전 해소**: `#8519086`(극성 반전 해소 + DCCon 제거), `#9397010`(`수도자 잔혹사` 창작 제거 + 채널 교정 + DCCon 제거), `#8522462`(원문 발췌 복원), `#11485001`(`자기를 좋아하던 여성` 반전 해소 + 질의 3건 + DCCon 제거), `#9959898`(UI 발췌·`키스는 안 된다` 환각 제거 + `순결을 가져온 인물` 교정), `#9939614`(제목 말장난 정확 해석 + 질의 3건 + 평판/반응 중복 제거; 관측된 가나 깨짐 `반ロ환지폐`는 직후 `_CORRUPTED_SCRIPT_IN_KO` 확장 패치로 차단), `#10810117`(`림조` 인물 제거 `chars=[]` + 질의 4건), `#8346784`(행위자 `'나'`·`'북향화'` 교정 + 원문 발췌 복원). **잔여 1/9건**: `#9529961`은 기존 오류(`정원사: 사냥꾼과 사귀는 내용`)와 질의 수(2→3)는 해결됐으나 댓글 은어 `'찌쮸'`를 인물명으로 오인한 A급 오류가 남았다.
+- **공통 지표(공개 10건)** · `dccon.php` 4장 전부 VLM 선제 차단(0 VLM 호출, DCCon 발췌 0건), Stage 2.5 검증기 9회 호출(`ok` 2회 / `needs_fix` 7회 → 7회 보정, 잘림 0건), `natural_search_queries >= 3` **10/10건(100%)**, `c1`–`c5` 누출 0건, 비공개 5건 Stage 2 호출 0건.
+
+### 5. 최종 회귀 시험과 공식 8회 저장 재생
+
+- `py_compile` 6/6 통과, `git diff --check` 종료 0.
+- Python 지정 회귀([`test_hybrid_m3_vlm_and_augmentation.py`](../../tests/test_hybrid_m3_vlm_and_augmentation.py) 90건 포함 + 대시보드·로더·원장·Wave 48–50): **2,102 passed, 1 skipped, 85 subtests passed, 0 failed**.
+- Node 대시보드 회귀 5개 파일: **152 passed, 0 failed, 3 skipped**.
+- 공식 W44–W50 + M4 **8회 저장 재생**: **0 / 7,900행(0 / 345,100필드) 차이**.
+
+<details>
+<summary>2026-12-29 후속 패치 수정 파일 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| `src/llm_batch/hybrid_m3/vlm_ocr_assist.py` | `863e9f084990e90347e0c294dbd42fca818ff18092c42de155ccc03abaa95320` |
+| `src/llm_batch/hybrid_m3/catalog.py` | `041c84d827ee512a9c8b7308acd273c8af46190021288082ade5d8fdebcd6fad` |
+| `src/llm_batch/hybrid_m3/official_catalog.py` | `391218ad482c05109676e2c6e003b5a0172eb0578c63def494a52492061616ca` |
+| `src/llm_batch/hybrid_m3/pipeline.py` | `2a5390536898c7f4333c02da946c3548778b2d3c73f430bf180afc289773c968` |
+| `src/llm_batch/hybrid_m3/content_enrichment.py` | `b40a2c81502c394f821114fb5f84ce77aaec26dc93c7fab70fac71242961f46b` |
+
+</details>
+
 ## 2026-12-28 KST · 댓글 포함 1만 건 v2 실전 재실행
 
 **대규모 실행·안정성·대시보드 이력 조회 GO, 정답·증강 품질 감사는 별도(`semantic_approval.status=NOT_EVALUATED`).** 12월 26일 카나리 R2에서 발견한 캡처 작성 연도 회차 오탐과 Stage 2 잔여 표현을 커밋 `35429ec19`로 수정하고, 기존 12월 24일 1만 건 표본에서 빠졌던 원본 댓글 35,050건을 복원한 [10,000건 입력](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl)으로 `hybrid-m3`(인라인 VLM/OCR 기본 ON + Pickvel Stage 2 v2) 전체 재실행을 완료했다.

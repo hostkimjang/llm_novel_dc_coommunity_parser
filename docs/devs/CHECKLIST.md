@@ -2,6 +2,17 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-29 KST · Fresh24 이중 감사, Stage 2.5 개선 및 W03 P3 안전 적용
+
+- [x] 기존 로컬 `main` 8커밋(`6c30f377c..69bfe3fdd`)을 `origin/main`에 푸시 완료했다.
+- [x] 1만 건 v2 결과에서 기존 카나리와 중복 0건인 [신규 24건 층화 표본](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/fresh24_audit_bundle.json)을 이종 두 모델([Gemini](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_GEMINI_KO.md), [GPT-6.3-Astra](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_ASTRA_KO.md))로 독립 감사해 G3 NO-GO 및 근본 원인(극성·행위자 반전, `dccon.php` 701/4,186 VLM 낭비, 별칭 인물 오인, `queries<3` 39.7%)을 확정했다.
+- [x] `tests/inputs/test01.jsonl` 104,502건 전수 평가(13건 적중: 12 양성, 1 교차 IP 오탐 `#10752228`)와 W45 `#9819354`·W46 `#8547314` 합의 골드 확인 후, [`catalog.py`](../../src/llm_batch/hybrid_m3/catalog.py)·[`official_catalog.py`](../../src/llm_batch/hybrid_m3/official_catalog.py)·[`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py)에 `answered_bracket_subtitle_no_tag` 필수 UEV 트리거 기반 W03 P3(`tier2_review` 격리)를 구현했다.
+- [x] [`vlm_ocr_assist.py`](../../src/llm_batch/hybrid_m3/vlm_ocr_assist.py)(`dccon.php` 선제 차단), [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py)(`_identification_hint` 정화), [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)(비텍스트/UI 발췌 차단·원문 복원·약칭/공식 제목 단어 격리·채널/화자/가나 깨짐 가드·선택적 Stage 2.5 thinking Claim Verifier)를 구현하고 회귀 시험(Python 2,102건, Node 152건)과 공식 8회 저장 재생(0/7,900행)을 통과했다.
+- [x] [15건 실전 엔드투엔드 검증](VERIFICATION_RESULTS.md#2026-12-29-kst--fresh24-이중-감사-stage-25-개선-및-w03-p3-검증)(`run_id=20261229_175403_929252`, 병렬 12/12, 상시 대시보드 `127.0.0.1:18899` PID `136604` 포워딩 [`PROCESS_verify15.json`](../../out/verify_followup_15_20261229/PROCESS_verify15.json), 보호 DB 5종 SHA-256 불변·사이드카 0개)에서 `#9145666` 회수(`tier2_review`, 600자 증강), `#10752228` 안전 보류, Fresh24 A급 발행 9건 중 8건 해소(`#9529961` 은어 `'찌쮸'` 1건 잔여), `dccon.php` 4장 0 VLM 호출, `queries>=3` 10/10건을 확인했다.
+- [ ] **신규 미노출 24건(Fresh24 v2) 공식 G3 재채점** · 이번 패치가 적용된 코드로 미노출 표본을 새로 실행해 독립 모델로 G3(A·B급 0건, 총점 85점 이상) 통과 여부를 공식 재평가한다.
+- [ ] **비인물 은어(`#9529961` `'찌쮸'` 유형) 인물 오인 방지 보강** · Stage 2/Stage 2.5 프롬프트에 신체 부위·비속어·일반 명사의 `characters` 배제 규칙 추가 여부를 검토한다.
+- [ ] **신규 로컬 커밋 원격 푸시 결정** · 2026-12-29 후속 패치·문서 로컬 커밋의 `origin/main` 푸시 여부를 사용자 확인 후 진행한다.
+
 ## 2026-12-28 KST · 댓글 포함 1만 건 v2 실전 재실행
 
 - [x] [`metadata_gate.py:72`](../../src/llm_batch/hybrid_m3/metadata_gate.py#L72) 캡처 날짜 회차 오탐과 [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py) 잔여 내부 말투·키릴 깨짐·OCR 작가 오타를 수정(`35429ec19`)하고 회귀 시험(85/85, Wave 48–50 1,826/1,826)을 통과했다. 실전 1만 건에서 `#9526467`의 정상 발행 회복을 확인했다.

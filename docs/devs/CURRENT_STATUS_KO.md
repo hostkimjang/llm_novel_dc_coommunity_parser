@@ -1,5 +1,16 @@
 # 현재 상태와 남은 작업
 
+## 2026-12-29 KST · 원격 푸시, Fresh24 이중 감사·근본 개선(Stage 2.5) 및 W03 P3 안전 적용
+
+**기존 8커밋(`6c30f377c..69bfe3fdd`)을 `origin/main`에 푸시 완료했고, 후속 개선 코드·테스트·문서는 로컬 `main`에 반영(신규 푸시 대기).** [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다. 신규 독립 표본(Fresh24)에서 G3가 **NO-GO**로 확인돼 결정적 가드 + 선택적 Stage 2.5 검증기 + W03 P3 안전 경계를 구현했고, 15건 실전 재검증에서 A급 오류 8/9건 해소와 `#9145666` 회수(`tier2_review`)를 확인했다(신규 미노출 24건 공식 G3 재채점은 남은 과제).
+
+- **[Fresh24 이중 독립 G3 감사](VERIFICATION_RESULTS.md#2026-12-29-kst--fresh24-이중-감사-stage-25-개선-및-w03-p3-검증)** · 1만 건 v2 결과에서 기존 카나리와 중복 0건인 [신규 24건 표본](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/fresh24_audit_bundle.json)을 이종 두 모델([Gemini 감사](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_GEMINI_KO.md) 68.4점·지지율 79.4%·A급 19개/8글, [GPT-6.3-Astra 감사](../../out/test_run_10000_v2_20261227/audit_fresh24_20261229/FRESH24_G3_AUDIT_ASTRA_KO.md) 45.05/78점·지지율 80.22%·A급 13개/10글)로 독립 감사해 모두 **G3 NO-GO**를 확인했다. 1만 건 전체에서 `dccon.php` 이모티콘이 VLM 4,186장 중 701장(16.7%)을 소모하고, `queries < 3`이 676/1,702건(39.7%)인 구조 결함도 특정했다.
+- **결정적 가드·Stage 2.5 검증기·W03 P3 안전 경계 구현** · [`vlm_ocr_assist.py`](../../src/llm_batch/hybrid_m3/vlm_ocr_assist.py) `dccon.php` 선제 차단(`emoticon_image_url`), [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py) 비텍스트/UI 발췌 제거·`_captures` 디시콘 fallback 차단·작품 약칭/공식 제목 단어 격리·채널 오기 자동 교정·한글 내 일본어 가나 깨짐(`반ロ환지폐`) 재시도·선택적 **Stage 2.5 thinking Claim Verifier & 1회 보정**(`M3_STAGE2_CLAIM_VERIFIER=1`), [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py) `_identification_hint` 공식 태그·자유 서술 오염 차단, 그리고 104,502건 전수 조사(13건 적중: 12 양성, 1 교차 IP 오탐 `#10752228`)를 거쳐 [`catalog.py`](../../src/llm_batch/hybrid_m3/catalog.py)·[`official_catalog.py`](../../src/llm_batch/hybrid_m3/official_catalog.py)·[`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py)에 `answered_bracket_subtitle_no_tag` 필수 UEV 트리거 기반 **W03 P3(`tier2_review` 격리)**를 반영했다.
+- **15건 실전 엔드투엔드 검증·대시보드 18899 연결** · `run_id=20261229_175403_929252`([`PROCESS_verify15.json`](../../out/verify_followup_15_20261229/PROCESS_verify15.json), [`expert_stderr.log`](../../out/verify_followup_15_20261229/expert_stderr.log#L9), `127.0.0.1:18899`, PID `136604`, 병렬 12/12, 295.55초, 실패 0건, 69회 LLM 호출 잘림 0건)에서 **W03 P3**: `#9145666`(「[히로아카] 핏빛 연가와 패배자의 커튼콜」) `tier2_review` 정상 회수 및 600자 평판·인물 증강 생성, 적대적 교차 IP `#10752228` 보류 유지(오발행 0건). **Fresh24 A급 10건** 중 발행 9건에서 **8/9건 A급 완전 해소**(`#9529961` 은어 `'찌쮸'` 인물 오인 1건 잔여), `dccon.php` 4장 전부 0 VLM 호출, `queries >= 3` 10/10건(100%), `c1`–`c5` 누출 0건, 비공개 Stage 2 호출 0건.
+- **회귀·재생·무결성** · Python **2,102 passed / 1 skipped / 85 subtests passed / 0 failed**, Node **152 passed / 3 skipped / 0 failed**, 공식 8회 저장 재생 **0/7,900행(0/345,100필드)**, 보호 DB 5종 SHA-256 불변·사이드카 0개, `README.md` 불변.
+
+[남은 과제](CHECKLIST.md#2026-12-29-kst--fresh24-이중-감사-stage-25-개선-및-w03-p3-안전-적용)로 신규 미노출 24건(Fresh24 v2) 공식 G3 독립 재채점, `#9529961` 유형 비인물 은어 보강 검토, 및 신규 로컬 커밋의 `origin/main` 푸시 결정을 남긴다.
+
 ## 2026-12-28 KST · 댓글 포함 1만 건 v2 실전 재실행 완료
 
 **실행·안정성 GO, 의미·증강 품질은 별도 감사 대기(`semantic_approval=NOT_EVALUATED`).** [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 기존과 같이 텍스트 전용 Wave 50(`b4deb320…`) 기준선에 한정된다. 12월 26일 이후 v2·대시보드·사전 패치(`35429ec19`)는 모두 로컬 `main`에 커밋돼 있으며 `origin/main`에는 아직 푸시하지 않았다.
