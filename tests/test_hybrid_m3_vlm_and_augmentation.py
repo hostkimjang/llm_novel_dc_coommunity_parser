@@ -465,6 +465,7 @@ def test_t1_candidate_title_reaches_the_public_reason():
 def test_enrich_published_forwards_confirmed_work_and_written_aliases_only():
     llm = FakeLLM(HEADER, stage2=STAGE2_V2)
     pipe = HybridM3Pipeline(llm=llm, mcp=None, enable_content_enrichment=True)
+    pipe._content_enricher.enable_claim_verifier = False
     fields = dict(title=HEADER, body="유등조 장면", comments="조율사님", ocr="유리등대편",
                   comment_thread="[C1 · 댓글러A] 제목?\n[C2→C1 · 글쓴이(동일닉)] 조율사님",
                   author_title_answer="조율사님")
@@ -482,7 +483,9 @@ def test_enrich_published_forwards_confirmed_work_and_written_aliases_only():
     work = payload["confirmed_work"]
     assert (work["title"], work["official_url"], work["authors"]) == (TITLE, MUNPIA, [WRITER])
     assert work["aliases"] == ["유등조", "유리등대편", "조율사님"]
-    for part in (decision["role_reason"], "제목과 공식 정보가 일치한다", "댓글 인용: 조율사님"):
+    assert decision["role_reason"] not in work["identification_hint"]
+    for part in ("본문에 '유등조' 표기 확인", "제목에 '유리 등대의 조율사' 표기 확인", "댓글 글쓴이 답변: '조율사님'",
+                 "제목과 공식 정보가 일치한다", "댓글 인용: 조율사님"):
         assert part in work["identification_hint"]
     assert payload["post"]["comments"] == fields["comment_thread"]
     assert payload["post"]["author_title_answer"] == "조율사님"
@@ -823,7 +826,7 @@ def test_stage2_filters_internal_input_title_phrase_ocr_author_typo_and_cyrillic
             return json.dumps(bad if len(self.seeds) == 1 else good, ensure_ascii=False)
 
     llm = _RetryLLM()
-    enricher = CE.CommunityContentEnricher(llm)
+    enricher = CE.CommunityContentEnricher(llm, enable_claim_verifier=False)
     res, usage = enricher.enrich(
         {"title": "붉은 용 감상", "body": "재밌다", "comments": "", "ocr": ""},
         work_title="붉은 용과 계약한 약사",
@@ -835,3 +838,196 @@ def test_stage2_filters_internal_input_title_phrase_ocr_author_typo_and_cyrillic
     assert "입력된 작품명" not in (res.augmentation.identification_rationale or "")
     assert "긍정적인" in (res.augmentation.reader_reaction_summary or "")
     assert all(m.text != "이미금" for m in res.entity_mentions)
+
+
+def test_vlm_skips_dcinside_emoticon_urls_before_fetch():
+    """Fresh24 회귀: dccon.php 등 이모티콘 URL은 fetch·VLM 호출 전에 emoticon_image_url로 차단한다."""
+    from llm_batch.hybrid_m3 import vlm_ocr_assist as VOA
+
+    assert VOA.is_emoticon_url("https://dcimg5.dcinside.com/dccon.php?no=62b5df2be09d3ca567b1c5bc12d46b394aa3b105")
+    assert VOA.is_emoticon_url("https://dccon.dcinside.com/images/sample.gif")
+    assert not VOA.is_emoticon_url("https://dcimg8.dcinside.co.kr/viewimage.php?id=1234&no=5678")
+
+    fetched = []
+    post = {"post_id": 1001, "gallery_id": "genrenovel", "content_blocks": [
+        {"type": "image", "url": "https://dcimg5.dcinside.com/dccon.php?no=abc"},
+    ]}
+    out = VOA.extract_inline_post_image_ocr(post, FakeLLM(HEADER), image_fetcher=lambda u: fetched.append(u))
+    assert fetched == []
+    assert out["vlm_chunks_sent"] == 0
+    assert "emoticon_image_url" in out["limitations"]
+
+
+def test_stage2_deterministic_guards_clean_dccon_alias_title_words_channels_and_speakers():
+    """Fresh24 회귀: 밈·UI 발췌 제외, 약칭 인물화·제목 전용 소재 차단, 채널 위치 교정, 댓글러 구분 치환."""
+    raw = {
+        **STAGE2_V2,
+        "identification_rationale": "제목의 '림조'는 「무림마조」의 별칭이다. 본문에서 '림조'를 언급했다.",
+        "topic_summary": "댓글러A는 호평했고 댓글러B는 반박했다.",
+        "story_elements": ["미궁", "휴재"],
+        "characters": ["림조"],
+        "character_notes": ["림조: 무림마조의 별칭이자 인물이다."],
+        "captured_excerpt_highlights": ["우음...", "무림마조 미궁편", "조회수 1200 | 추천 10", "실제 대사 발췌다."],
+        "entity_mentions": [{"text": "림조", "entity_type": "character"}],
+    }
+    res = CE.parse_enrichment_response(
+        json.dumps(raw, ensure_ascii=False),
+        work_title="무림마조 미궁편",
+        authors=["작가명"],
+        aliases=["림조"],
+        fields={"title": "림조 휴재 실화임?", "body": "??", "comments": "댓글러A: 좋음\n댓글러B: 별로", "ocr": ""},
+        captures=[
+            {"image_kind": "meme_or_reaction", "ocr_text": "우음...", "visual_summary": ""},
+            {"image_kind": "novel_excerpt_capture", "ocr_text": "조회수 1200 | 추천 10\n실제 대사 발췌다.", "visual_summary": ""},
+        ],
+    )
+    aug = res.augmentation
+    assert aug.characters == []
+    assert aug.character_notes == []
+    assert all(m.text != "림조" for m in res.entity_mentions)
+    assert "미궁" not in aug.story_elements and "휴재" in aug.story_elements
+    assert aug.captured_excerpt_highlights == ["실제 대사 발췌다."]
+    assert "제목에서 '림조'" in (aug.identification_rationale or "")
+    assert "한 댓글 작성자는 호평했고 다른 댓글 작성자는 반박했다." == aug.topic_summary
+
+
+def test_w03_p3_answered_bracket_subtitle_lookup_and_mandatory_uev_guard(tmp_path):
+    """W03 P3 회귀: 글쓴이 부제 답변으로 [원작] 상품 조회 시 UEV 의무 플래그가 켜지고 tier2_review에 머문다."""
+    import sqlite3
+    from llm_batch.hybrid_m3.official_catalog import OfficialPlatformCatalog
+    from llm_batch.hybrid_m3.catalog import _author_answer_names_work, CanonicalWorkGroup
+    from llm_batch.hybrid_m3.output_tiers import corroboration_rules
+
+    db = tmp_path / "off.sqlite"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE product (
+            id INTEGER PRIMARY KEY, platform TEXT, product_id TEXT, source_sha256 TEXT, canonical_url TEXT,
+            title TEXT, edition_norm TEXT, normalized_title TEXT, authors_json TEXT,
+            tags_json TEXT, synopsis TEXT, first_published_at TEXT, chapter_count INTEGER
+        );
+    """)
+    conn.execute(
+        "INSERT INTO product VALUES (1,'novelpia','14143','deadbeef','https://novelpia.com/novel/14143',"
+        "'[히로아카] 핏빛 연가와 패배자의 커튼콜','히로아카핏빛연가와패배자의커튼콜','히로아카핏빛연가와패배자의커튼콜',"
+        "'[\"4평\"]','[\"패러디\"]','소개','2021-01-01',100)"
+    )
+    conn.commit()
+    conn.close()
+
+    cat = OfficialPlatformCatalog(db)
+    with cat._reader() as rconn:
+        hits = list(cat._answered_subtitles(rconn, {"author_title_answer": "핏빛 연가와 패배자의 커튼콜"}))
+    assert len(hits) == 1 and hits[0]["title"] == "[히로아카] 핏빛 연가와 패배자의 커튼콜"
+
+    grp = CanonicalWorkGroup(
+        cid="c1", group_key="히로아카핏빛연가와패배자의커튼콜", title="[히로아카] 핏빛 연가와 패배자의 커튼콜",
+        raw_titles=["[히로아카] 핏빛 연가와 패배자의 커튼콜"], work_ids=["w1"], edition_ids=["e1"],
+        verified_urls=["https://novelpia.com/novel/14143"], unverified_urls=[],
+        work_existence="verified", title_witnesses=["[히로아카] 핏빛 연가와 패배자의 커튼콜"],
+        binding_conflicts=[], top_score=120.0, aliases=[], authors=["4평"], characters=[],
+        rows=[{"title": "[히로아카] 핏빛 연가와 패배자의 커튼콜", "url": "https://novelpia.com/novel/14143"}],
+    )
+    assert _author_answer_names_work(grp, {"author_title_answer": "핏빛 연가와 패배자의 커튼콜"}) is True
+    # 원작 태그가 생략된 우회 트리거는 S_corroboration 승격 대상에서 제외되어 tier2_review를 유지한다.
+    lines = [
+        "uev_confirmed", "uev_identity=matched", "uev_attr=match",
+        "uev_discourse=primary_story", "uev_triggers=no_headline_surface,answered_bracket_subtitle_no_tag",
+    ]
+    assert corroboration_rules(lines) == ()
+
+
+def test_stage25_claim_verifier_repairs_needs_fix_and_falls_back_cleanly():
+    """Fresh24 회귀: Stage 2.5 검증기가 needs_fix를 반환하면 1회 보정 호출을 수행하고, 실패 시 초안을 보존한다."""
+    draft = {
+        **STAGE2_V2,
+        "topic_summary": "글쓴이는 천재 묘사가 압도적으로 뛰어나다고 칭찬한다.",
+        "community_reputation_summary": "압도적 극찬을 받는다.",
+    }
+    repaired = {
+        **STAGE2_V2,
+        "topic_summary": "글쓴이는 소설 속 천재 묘사가 실제 거장에 비해 부족해 보인다고 비판한다.",
+        "community_reputation_summary": "글쓴이는 천재 묘사가 아쉽다는 부정적인 견해를 밝힌다.",
+    }
+
+    class _VerifyRepairLLM:
+        def __init__(self, *, fail_verify=False):
+            self.calls = []
+            self.fail_verify = fail_verify
+            self.last_usage = {"prompt_tokens": 200, "completion_tokens": 80}
+
+        def _stream_chat_http(self, messages, **kwargs):
+            name = kwargs["response_format"]["json_schema"]["name"]
+            self.calls.append((name, kwargs.get("tag"), kwargs.get("enable_thinking"), kwargs.get("seed")))
+            if name == CE.VERIFIER_SCHEMA_NAME:
+                if self.fail_verify:
+                    raise RuntimeError("verify_timeout")
+                return json.dumps({"verdict": "needs_fix", "issues": ["비판글을 칭찬으로 반전함"]}, ensure_ascii=False)
+            if len([c for c in self.calls if c[0] == CE.SCHEMA_NAME]) == 1:
+                return json.dumps(draft, ensure_ascii=False)
+            return json.dumps(repaired, ensure_ascii=False)
+
+    llm = _VerifyRepairLLM()
+    enricher = CE.CommunityContentEnricher(llm, enable_claim_verifier=True)
+    res, usage = enricher.enrich(
+        {"title": "천재 묘사 아쉬움", "body": "범부처럼 보임", "comments": "", "ocr": DRAGON_TALK},
+        work_title=TITLE,
+        image_catalog=[{"image_kind": "dialogue_capture", "ocr_text": DRAGON_TALK, "visual_summary": ""}],
+    )
+    assert usage["calls"] == 3
+    assert [c[0] for c in llm.calls] == [CE.SCHEMA_NAME, CE.VERIFIER_SCHEMA_NAME, CE.SCHEMA_NAME]
+    assert llm.calls[1][1] == CE.VERIFIER_TAG and llm.calls[1][2] is True
+    assert "비판한다" in res.augmentation.topic_summary
+    assert res.augmentation.enrichment_status == "ok"
+
+    # 검증기 호출이 실패해도 이미 검증된 1차 Stage 2 초안을 그대로 보존한다.
+    llm_fail = _VerifyRepairLLM(fail_verify=True)
+    res_fail, _ = CE.CommunityContentEnricher(llm_fail, enable_claim_verifier=True).enrich(
+        {"title": "천재 묘사 아쉬움", "body": "범부처럼 보임", "comments": "", "ocr": DRAGON_TALK},
+        work_title=TITLE,
+        image_catalog=[{"image_kind": "dialogue_capture", "ocr_text": DRAGON_TALK, "visual_summary": ""}],
+    )
+    assert res_fail.augmentation.enrichment_status == "ok"
+    assert res_fail.augmentation.topic_summary == draft["topic_summary"]
+    # image_catalog가 디시콘만으로 구성돼 걸러진 경우 평탄화 fields['ocr']로 되돌려선 안 된다.
+    dc_only = [{"url": "https://dcimg5.dcinside.com/dccon.php?no=1", "image_kind": "meme_or_reaction", "ocr_text": "우음..."}]
+    assert CE._captures(dc_only, "우음...") == []
+
+
+def test_stage2_corrupted_katakana_in_korean_word_triggers_retry():
+    """한글 단어 사이에 일본어 가나(예: 반ロ환지폐)가 섞여 깨지면 corrupted_script로 거부·재시도한다."""
+    bad = {**STAGE2_V2, "topic_summary": "글쓴이는 반ロ환지폐라고 농담한다."}
+    good = {**STAGE2_V2, "topic_summary": "글쓴이는 반로환지폐라고 농담한다."}
+    with pytest.raises(CE.EnrichmentError, match="corrupted_script"):
+        CE.parse_enrichment_response(
+            json.dumps(bad, ensure_ascii=False),
+            work_title=TITLE,
+            fields={"title": "반로환동전 재밌네", "body": "반로환지폐는 어떨까", "comments": "", "ocr": ""},
+            captures=[],
+        )
+
+    class _RepairGlitchLLM:
+        def __init__(self):
+            self.calls = []
+            self.last_usage = {"prompt_tokens": 100, "completion_tokens": 40}
+
+        def _stream_chat_http(self, messages, **kwargs):
+            name = kwargs["response_format"]["json_schema"]["name"]
+            seed = kwargs.get("seed")
+            self.calls.append((name, seed))
+            if name == CE.VERIFIER_SCHEMA_NAME:
+                return json.dumps({"verdict": "needs_fix", "issues": ["설명 보강"]}, ensure_ascii=False)
+            if seed == CE.ENRICHMENT_SEED:
+                return json.dumps({**STAGE2_V2, "topic_summary": "초안 설명이다."}, ensure_ascii=False)
+            if seed == CE.ENRICHMENT_SEED + 2:
+                return json.dumps(bad, ensure_ascii=False)
+            return json.dumps(good, ensure_ascii=False)
+
+    llm = _RepairGlitchLLM()
+    res, usage = CE.CommunityContentEnricher(llm, enable_claim_verifier=True).enrich(
+        {"title": "반로환동전 재밌네", "body": "반로환지폐는 어떨까", "comments": "댓글 하나", "ocr": ""},
+        work_title=TITLE,
+    )
+    assert usage["calls"] == 4
+    assert "반ロ환지폐" not in res.augmentation.topic_summary
+    assert "반로환지폐" in res.augmentation.topic_summary

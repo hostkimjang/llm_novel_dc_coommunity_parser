@@ -466,11 +466,8 @@ class OfficialPlatformCatalog:
                                             single_title_subject=True)
         return list(hits.values())
 
-    def _headline_products(self, conn, fields):
-        """제목 안에서 온전한 상품명을 찾는다. 태그를 뗀 부제도 포함한다."""
-        if len(norm_compact(fields["title"])) < 5:
-            return []
-        # edition_norm에는 앞의 원작 태그가 남아 있다. 카탈로그를 열 때마다 부제를 한 번 색인한다.
+    def _tagged_subtitles(self, conn):
+        """[원작] 태그를 뗀 부제 -> 상품 id. edition_norm에는 태그가 남아 있어 카탈로그를 열 때마다 한 번 색인한다."""
         with self._condition:
             if self._tagged_titles is None:
                 subtitles = {}
@@ -480,6 +477,24 @@ class OfficialPlatformCatalog:
                     if len(plain.split()) >= 2 and len(key := norm_compact(plain)) >= 5:
                         subtitles.setdefault(key, []).append(pid)
                 self._tagged_titles = subtitles
+            return self._tagged_titles
+
+    def _answered_subtitles(self, conn, fields):
+        """제목을 묻는 댓글에 글쓴이가 [원작] 태그 없이 부제만 답한 상품. 원작 태그가 둘 이상이면 고르지 않는다."""
+        for answer in (fields.get("author_title_answer") or "").splitlines():
+            pids = self._tagged_subtitles(conn).get(norm_compact(answer), ())
+            if not pids or self._exact(conn, answer, 1):
+                continue
+            rows = conn.execute(f"SELECT * FROM product WHERE id IN ({','.join('?' * len(pids))}) ORDER BY id", pids).fetchall()
+            if len({row["edition_norm"] for row in rows}) == 1:
+                for row in rows:
+                    yield _record(row, "official_snapshot_exact_title", 120.0, answer)
+
+    def _headline_products(self, conn, fields):
+        """제목 안에서 온전한 상품명을 찾는다. 태그를 뗀 부제도 포함한다."""
+        if len(norm_compact(fields["title"])) < 5:
+            return []
+        self._tagged_subtitles(conn)
         phrases = {}
         for line in author_title_lines({"title": fields["title"]}):
             words = list(_PREFIX_WORDS.finditer(line.lower()))
@@ -766,6 +781,8 @@ class OfficialPlatformCatalog:
                 for row in self._exact(conn, phrase, limit):
                     if row["canonical_url"] not in found:
                         found[row["canonical_url"]] = _record(row, "official_snapshot_exact_title", 120.0, phrase)
+            for hit in self._answered_subtitles(conn, fields):
+                found.setdefault(hit["url"], hit)
             for retrieve in (self._author_abbreviations, self._prefixes):
                 if len(found) >= limit:
                     break

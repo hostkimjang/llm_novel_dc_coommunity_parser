@@ -2085,15 +2085,66 @@ def _compare_post_side(memo: str) -> str:
     return "" if side == "NO_META" else side
 
 
-def _identification_hint(identity, stage_notes) -> str:
-    """Stage 2가 식별 이유를 풀어 쓸 재료: 공개 reason, UEV 대조의 글 쪽, 근거 인용."""
-    parts = [identity.reason or ""]
+_HINT_CHANNELS = (("title", "제목"), ("body", "본문"), ("comments", "댓글"), ("ocr", "캡쳐"))
+
+
+def _verified_channel_facts(fields: Mapping[str, Any], decision: Optional[Mapping[str, Any]], work_title: str) -> List[str]:
+    """원문 채널(제목·본문·댓글·캡쳐)에서 코드가 직접 확인한 표기 위치만 힌트로 만든다.
+
+    Stage 1의 자유 서술 `identity.reason`은 약칭을 인물로 오기하거나 채널을 혼동할 수 있으므로 그대로 주입하지 않는다.
+    """
+    facts: List[str] = []
+    seen = set()
+    ch_norms = [(label, norm_compact(str(fields.get(key) or ""))) for key, label in _HINT_CHANNELS]
+    candidates = [
+        *((decision or {}).get("matched_surface"),),
+        work_title,
+        *((decision or {}).get("product_aliases") or ()),
+        *((decision or {}).get("aliases") or ()),
+    ]
+    for raw in candidates:
+        surface = " ".join(str(raw or "").split()).strip()
+        key = norm_compact(surface)
+        if not surface or len(key) < 2 or key in seen:
+            continue
+        found_labels = [label for label, blob in ch_norms if blob and key in blob]
+        if found_labels:
+            seen.add(key)
+            facts.append(f"{'·'.join(found_labels)}에 '{surface}' 표기 확인")
+            if len(facts) >= 3:
+                break
+    answer = " / ".join(line.strip() for line in str(fields.get("author_title_answer") or "").splitlines() if line.strip())
+    if answer:
+        facts.append(f"댓글 글쓴이 답변: '{answer[:80]}'")
+    return facts
+
+
+def _identification_hint(
+    identity,
+    stage_notes,
+    *,
+    fields: Optional[Mapping[str, Any]] = None,
+    decision: Optional[Mapping[str, Any]] = None,
+    work_title: str = "",
+) -> str:
+    """Stage 2가 식별 이유를 풀어 쓸 재료: 코드 검증 채널 팩트, UEV 대조의 글 쪽, 근거 인용."""
+    parts: List[str] = []
+    if fields is not None:
+        parts.extend(_verified_channel_facts(fields, decision, work_title))
+    elif identity.reason:
+        parts.append(identity.reason)
     compare = next((n.split("=", 1)[1] for n in reversed(stage_notes) if n.startswith("uev_compare=")), "")
     if side := _compare_post_side(compare):
         parts.append("글 요약: " + side)
     quote = (identity.evidence.source_text if identity.evidence else "") or ""
     if quote:
-        parts.append(("댓글" if identity.evidence.found_in_comment else "글") + f" 인용: {quote[:80]}")
+        q_label = "댓글" if identity.evidence.found_in_comment else "글"
+        if fields is not None:
+            q_key = norm_compact(quote)
+            matched = [label for key, label in _HINT_CHANNELS if q_key and q_key in norm_compact(str(fields.get(key) or ""))]
+            if len(matched) == 1:
+                q_label = matched[0]
+        parts.append(f"{q_label} 인용: {quote[:80]}")
     return " / ".join(p for p in parts if p)
 
 
@@ -3499,7 +3550,8 @@ class HybridM3Pipeline:
                     stage_notes=stage_notes, image_catalog=image_catalog,
                     official_url=output.identity.novel_identity.heretic_url,
                     aliases=_written_aliases(fields, decision, title),
-                    identification_hint=_identification_hint(output.identity, stage_notes))
+                    identification_hint=_identification_hint(
+                        output.identity, stage_notes, fields=fields, decision=decision, work_title=title))
                 self._emit_stage("expert_done", "ContentEnricher", pid, result.augmentation.enrichment_status)
             else:
                 promoted = promote_uev_to_augmentation(
@@ -3979,9 +4031,16 @@ class HybridM3Pipeline:
                 tags_present = all(any(surface_spans(ch, {norm_compact(tag)}) for ch in channels) for tag in tags)
                 plain_lookup = getattr(self.official_catalog, "lookup_product_homonyms", None)
                 original = (plain_lookup(bare) if plain_lookup else self._exact_snapshot_products(bare)) if self.official_catalog else []
-                if not tags_present or (not credited and not linked and any(not r["title"].lstrip().startswith("[")
-                        and work_title_key(r["title"]) == work_title_key(bare) for r in original)):
+                plain = any(not r["title"].lstrip().startswith("[")
+                            and work_title_key(r["title"]) == work_title_key(bare) for r in original)
+                # 글쓴이가 제목 질문에 부제 전체로 답했고 태그 없는 동명작이 없으면 원작 태그를 요구하지 않는다.
+                # 단, 원작 태그가 생략된 우회 건은 UEV에서 공식 소개·원작 일치를 반드시 검증하도록 표시한다.
+                answered = len(norm_compact(bare)) >= 5 and not plain and norm_compact(bare) in {
+                    norm_compact(a) for a in (fields.get("author_title_answer") or "").splitlines()}
+                if not (tags_present or answered) or (not credited and not linked and plain):
                     return "derivative_bracket_over_original"
+                if answered and not tags_present:
+                    decision["answered_bracket_subtitle_no_tag"] = True
                 tokens = {PARTICLE_SUFFIX_RE.sub("", w) or w for w in re.findall(r"[가-힣a-z0-9]+", bare.lower())}
                 distinct = {w for w in tokens if len(w) >= 2 and w not in GENERIC_2CHAR_WORDS | GENERIC_STOP_ABBREV}
                 subtitle = any(surface_spans(ch, {norm_compact(bare)}) for ch in channels)
@@ -6239,6 +6298,8 @@ class HybridM3Pipeline:
                                 has_image=has_image,
                                 lookup_character=getattr(self.catalog, "lookup_character", None),
                             ))
+                        if final_dec.get("answered_bracket_subtitle_no_tag") and "answered_bracket_subtitle_no_tag" not in triggers:
+                            triggers = [*triggers, "answered_bracket_subtitle_no_tag"]
                         mandatory = final_dec.get("l1_binding_grounded") or bool(set(triggers) - {"title_refreshed", "ocr_only_grounding"})
                         if "single_entity_only" in triggers and _single_entity_quote_mismatch(
                             fields, final_dec, refreshed_title, curl, has_image=has_image,

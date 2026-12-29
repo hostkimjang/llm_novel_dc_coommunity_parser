@@ -9,12 +9,14 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import logging
+import os
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..domain.models import CommunityAugmentation, EntityMention, SentimentProfile
 from .catalog import GENERIC_ENTITY_NAMES, norm_compact
 from .uev_verifier import DISCOURSE_ROLES, _unique_object, schema_keyword_rejected
+from .vlm_ocr_assist import is_emoticon_url, is_loading_placeholder_url
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,10 @@ SCHEMA_VERSION = "pickvel_community_aug_v2"
 SCHEMA_NAME = "m3_community_augmentation_v2"
 # DecisionTracingLLMClient가 아는 단계 접두사(`discourse_`)를 써야 호출 원장이 온전히 남는다.
 ENRICHMENT_TAG = "discourse_content_enrichment"
+VERIFIER_TAG = "discourse_content_enrichment_verify"
+VERIFIER_SCHEMA_NAME = "m3_community_augmentation_verify_v1"
 ENRICHMENT_MAX_TOKENS = 2400
+VERIFIER_MAX_TOKENS = 3072
 ENRICHMENT_SEED = 20261225
 
 STATUS_OK = "ok"
@@ -114,6 +119,61 @@ _V2_DEFAULTS: Dict[str, Any] = {
     "character_notes": [],
     "natural_search_queries": [],
 }
+
+CLAIM_VERIFIER_SCHEMA: Dict[str, Any] = _object({
+    "verdict": {"type": "string", "enum": ["ok", "needs_fix"]},
+    "issues": _strings(8, 240),
+})
+
+CLAIM_VERIFIER_SYSTEM_PROMPT = """너는 웹소설 커뮤니티 증강 초안(draft)을 원문(post, captures)과 대조해 명백한 사실 오류만 잡아내는 검증기다.
+생각은 3문장 이내로 짧게 끝내고 즉시 JSON만 출력하라. 원문에 없는 외부 지식은 금지한다.
+아래 5가지 오류만 집중 점검한다:
+1. 극성·부정 반전: 비판·하차 이유를 칭찬·예측 가능으로, 부정을 긍정으로 뒤집었는가?
+2. 행위자·대상·주어 전도: 생략된 주어(주인공)나 1인칭('나')의 행동을 다른 인물에게 돌렸는가? 'A와 사귀고 B가 꼬신다'를 A↔B 관계로 잘못 이었는가? 속마음·독백을 실제 발화로 바꿨는가? '자기 좋아하던 여자'(여자가 주체)를 반대로 썼는가?
+3. 농담·아재개그·질문·추측의 사실화: 동전→지폐 같은 말장난·웃음(장하하·ㅋㅋ), 질문('~임?'), 희망을 실제 차기작·확정 사건처럼 썼는가?
+4. 날조된 타작품명·인물·호칭: 구어 어미('수도잔데')를 타작품명으로 날조했거나, 작품 약칭을 등장인물로 넣었거나, 원문에 없는 '주인공' 호칭·공식 제목 전용 단어를 보탰는가?
+5. 질의 오염·부족: 위 오류가 natural_search_queries에 들어갔거나, 원문 근거가 충분한데도 서로 다른 서술형 질의가 3개 미만인가?
+
+명백한 오류가 없으면 verdict="ok", issues=[]를 출력한다.
+오류가 하나라도 있으면 verdict="needs_fix"와 함께 어떤 필드를 어떻게 고쳐야 하는지 한국어 1문장씩 issues에 적는다."""
+
+_HIGH_RISK_TEXT_CUE_RE = re.compile(
+    r"(?:장하하|ㅋㅋ|ㅎㅎ|반면|비교|보다|아님|아니라|않|없|못|하차|탈출|억까|걸레|비처녀|스승|좋아하던)"
+)
+
+
+def _needs_claim_verification(
+    result: EnrichmentResult,
+    fields: Mapping[str, Any],
+    captures: Sequence[Mapping[str, str]],
+) -> bool:
+    """고위험 공개 행(장면·발췌·평판·인물메모·질의 부족·극성/비교/농담 단서)만 Stage 2.5 검증으로 보낸다."""
+    aug = result.augmentation
+    if (aug.scene_or_dialogue_summary or aug.captured_excerpt_highlights
+            or aug.community_reputation_summary or aug.character_notes):
+        return True
+    if len(aug.natural_search_queries) < 3:
+        return True
+    blob = "\n".join(str(fields.get(k) or "") for k in ("title", "body", "comments"))
+    if len(blob.strip()) >= 20 and _HIGH_RISK_TEXT_CUE_RE.search(blob):
+        return True
+    return any(entry.get("ocr_text") for entry in captures if entry.get("image_kind") not in _NON_TEXT_IMAGE_KINDS)
+
+
+def _draft_for_verification(result: EnrichmentResult) -> Dict[str, Any]:
+    aug = result.augmentation
+    return {
+        "identification_rationale": aug.identification_rationale,
+        "topic_summary": aug.topic_summary,
+        "community_reputation_summary": aug.community_reputation_summary,
+        "reader_reaction_summary": aug.reader_reaction_summary,
+        "story_elements": aug.story_elements,
+        "characters": aug.characters,
+        "character_notes": aug.character_notes,
+        "scene_or_dialogue_summary": aug.scene_or_dialogue_summary,
+        "captured_excerpt_highlights": aug.captured_excerpt_highlights,
+        "natural_search_queries": aug.natural_search_queries,
+    }
 
 COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(디시인사이드 장르소설 갤러리 등)의 글을 소설 검색 서비스 Pickvel의 벡터 검색 자료로 정리한다.
 이용자는 "종지기가 조난당한 지도 제작자를 숨겨 주는 장면 나오는 소설", "유리 공방을 물려받은 장인이 주인공인 소설", "요리 묘사가 좋다는 잔잔한 소설 평가"처럼 장면·소재·평판을 문장으로 검색한다.
@@ -218,8 +278,8 @@ _SPEAKER_TAG = re.compile(r"댓글러(?:[A-Z](?![A-Za-z])|\d{1,3}(?![\d명])|\(�
 _INTERNAL_WORK = re.compile(
     r"(?<![가-힣])(?:(?:이|이미|해당|최종)\s+)?(?:확정(?:된|한)?|후보|입력(?:된|한)?|제공(?:된|한)?|주어진)\s*작품(?!들)"
     r"(?:(?P<name>명)|(?P<title>(?:인\s*|\s+)(?=[「『《〈<'\"‘“])|(?=[「『《〈])))?")
-# 한글 단어 내부에 키릴·그리스 문자 등 이질 문자가 섞여 깨진 경우(예: "긍но적인")를 감지한다.
-_CORRUPTED_SCRIPT_IN_KO = re.compile(r"(?<=[가-힣])[\u0400-\u04FF\u0370-\u03FF]+(?=[가-힣])")
+# 한글 단어 내부에 키릴·그리스·일본어 가나 등 이질 문자가 섞여 깨진 경우(예: "긍но적인", "반ロ환지폐")를 감지한다.
+_CORRUPTED_SCRIPT_IN_KO = re.compile(r"(?<=[가-힣])[\u0400-\u04FF\u0370-\u03FF\u3040-\u30FF]+(?=[가-힣])")
 # `애니화가 확정된 작품`, `수상 후보 작품`은 작품의 소식을 전하는 보통 말이다.
 _WORK_NEWS = re.compile(
     r"(?:[가-힣]{2}화|제작|방영|상영|개봉|편성|출간|출판|발매|출시|정발|번역|연재|완결|계약|입점|수상|대상|공모전|추천|투표)"
@@ -237,6 +297,24 @@ def _plain_work(text: str, source: str = "") -> str:
     return _INTERNAL_WORK.sub(replace, text)
 
 
+# 디시콘·밈·단순 삽화·판독 불가 이미지는 소설 본문 발췌 근거로 쓰지 않는다.
+_NON_TEXT_IMAGE_KINDS = frozenset({"meme_or_reaction", "generic_illustration", "unreadable"})
+# 플랫폼 뷰어·게시글 헤더의 UI 메타 줄(조회수·추천·별점·사이트명 단독 등)은 대사 발췌에서 제외한다.
+_UI_ONLY_EXCERPT_RE = re.compile(
+    r"^(?:[\s|·/]*(?:조회수?|추천|댓글|선호작?|관심|평점|★|연재|완결|총\s*\d+\s*화|답글|연관|차단|글쓰기|로그인|목록|"
+    r"이전화|다음화|RIDI|노벨피아|문피아|카카오페이지|네이버\s*시리즈|카카페|웹소설로\s*꿈꾸는\s*세상)"
+    r"[\s\d·|.,:/()★+-]*)+$",
+    re.I,
+)
+_RATIONALE_CHANNEL_RE = re.compile(r"(제목|본문|댓글|캡[쳐처])(의|에서)([^.!?'\n\"‘“]{0,24}['‘\"“]([^'’\"”]{2,60})['’\"”])")
+_RATIONALE_ALIAS_RE = re.compile(
+    r"['‘\"“]([^'’\"”]{2,30})['’\"”][은는이가]?\s+[^.!?\n]{0,40}(?:줄여\s*부르는\s*말|약칭|별칭)"
+)
+_CHANNEL_KEY_BY_LABEL = {"제목": "title", "본문": "body", "댓글": "comments", "캡쳐": "ocr", "캡처": "ocr"}
+_CHANNEL_LABEL_BY_KEY = {"title": "제목", "body": "본문", "comments": "댓글", "ocr": "캡쳐"}
+_DISTINCT_SPEAKER_LABELS = ("한 댓글 작성자", "다른 댓글 작성자", "또 다른 댓글 작성자", "네 번째 댓글 작성자")
+
+
 def _drop_input_marks(text: Any, source: str = "") -> str:
     """입력을 구분하려고 붙인 번호와 항목 이름, 내부 말투를 보통 말로 바꾼다. 글에 실제로 적힌 표기(C4 등)는 그대로 둔다."""
     written = {mark for mark, _ in _INPUT_MARK.findall(source)}
@@ -249,8 +327,100 @@ def _drop_input_marks(text: Any, source: str = "") -> str:
         if particle == "로" and noun in ("댓글", "공식 URL"):  # ㄹ 받침 뒤에는 `로`가 그대로 붙는다.
             return noun + particle
         return noun + _AFTER_FINAL_CONSONANT.get(particle, particle)
-    text = _INPUT_MARK.sub(replace, _plain_work(str(text or ""), source))
-    return _SPEAKER_TAG.sub(lambda match: match[1] or "댓글 작성자", text)
+    cleaned = _INPUT_MARK.sub(replace, _plain_work(str(text or ""), source))
+    # 서로 다른 댓글러 태그(댓글러A·댓글러B 등)가 둘 이상 나오면 순차 라벨로 구분해 비문을 막는다.
+    distinct_commenters: List[str] = []
+    for m in _SPEAKER_TAG.finditer(cleaned):
+        if not m[1] and m[0] not in distinct_commenters:
+            distinct_commenters.append(m[0])
+    use_distinct = len(distinct_commenters) >= 2
+    speaker_map = {
+        tag: _DISTINCT_SPEAKER_LABELS[idx] if idx < len(_DISTINCT_SPEAKER_LABELS) else "댓글 작성자"
+        for idx, tag in enumerate(distinct_commenters)
+    }
+
+    def replace_speaker(match: "re.Match[str]") -> str:
+        if match[1]:
+            return match[1]
+        return speaker_map.get(match[0], "댓글 작성자") if use_distinct else "댓글 작성자"
+
+    return _SPEAKER_TAG.sub(replace_speaker, cleaned)
+
+
+def _extract_verbatim_from_ocr(quote: str, raw_ocr_texts: Sequence[str]) -> Optional[str]:
+    """발췌가 단일 이미지 ocr_text 안에 있으면 공백·줄바꿈을 보존한 원문 구간을 돌려준다."""
+    target = norm_compact(quote)
+    if not target:
+        return None
+    for raw in raw_ocr_texts:
+        if not raw:
+            continue
+        compact_chars: List[str] = []
+        orig_indices: List[int] = []
+        for idx, ch in enumerate(raw):
+            c = norm_compact(ch)
+            if c:
+                for sub in c:
+                    compact_chars.append(sub)
+                    orig_indices.append(idx)
+        joined = "".join(compact_chars)
+        pos = joined.find(target)
+        if pos != -1:
+            start = orig_indices[pos]
+            end = orig_indices[pos + len(target) - 1] + 1
+            # norm_compact가 떼어낸 앞뒤 문장부호(마침표·물음표·따옴표 등)가 원문과 발췌 양쪽에 있으면 함께 보존한다.
+            stripped_q = quote.strip()
+            if stripped_q and start > 0 and stripped_q[0] in "“‘\"'([「『" and raw[start - 1] == stripped_q[0]:
+                start -= 1
+            if stripped_q and stripped_q[-1] in ".!?…~”’\"')]」』":
+                while end < len(raw) and raw[end] in ".!?…~”’\"')]」』":
+                    end += 1
+                    if raw[end - 1] == stripped_q[-1] and (end >= len(raw) or raw[end] != stripped_q[-1]):
+                        break
+            snippet = raw[start:end].strip()
+            if snippet:
+                return snippet
+    return None
+
+
+def _fix_rationale_channels(rationale: str, fields: Mapping[str, Any], text_ocr: str) -> str:
+    """식별 근거에서 인용어 앞 채널 표기('본문의 X' 등)가 실제 출현 채널과 어긋나고 유일 채널이 있으면 교정한다."""
+    if not rationale:
+        return rationale
+    blobs = {
+        "title": norm_compact(str(fields.get("title") or "")),
+        "body": norm_compact(str(fields.get("body") or "")),
+        "comments": norm_compact(str(fields.get("comments") or "")),
+        "ocr": norm_compact(text_ocr),
+    }
+
+    def fix_match(match: "re.Match[str]") -> str:
+        label, particle, quoted_part, inner = match.group(1), match.group(2), match.group(3), match.group(4)
+        claimed = _CHANNEL_KEY_BY_LABEL[label]
+        q_key = norm_compact(inner)
+        if not q_key or (blobs[claimed] and q_key in blobs[claimed]):
+            return match.group(0)
+        actual = [ch for ch, blob in blobs.items() if blob and q_key in blob]
+        if len(actual) == 1:
+            return _CHANNEL_LABEL_BY_KEY[actual[0]] + particle + quoted_part
+        return match.group(0)
+
+    fixed = _RATIONALE_CHANNEL_RE.sub(fix_match, rationale)
+    # 본문이 비었거나 '??'·'ㅈㄱㄴ'처럼 실질 글자가 2자 이하이면 '본문의/본문에서'를 '글의/글에서'로 완화한다.
+    body_substantive = re.sub(r"[^가-힣a-zA-Z0-9]", "", str(fields.get("body") or ""))
+    if len(body_substantive) <= 2 or body_substantive.lower() in {"ㅈㄱㄴ", "ㅇㅇ"}:
+        fixed = re.sub(r"본문(의|에서)", r"글\1", fixed)
+    return fixed
+
+
+def _bigram_jaccard(a: str, b: str) -> float:
+    na, nb = norm_compact(a), norm_compact(b)
+    if len(na) < 4 or len(nb) < 4:
+        return 1.0 if (na and na == nb) else 0.0
+    sa = {na[i:i + 2] for i in range(len(na) - 1)}
+    sb = {nb[i:i + 2] for i in range(len(nb) - 1)}
+    union = sa | sb
+    return len(sa & sb) / len(union) if union else 0.0
 
 
 _NAME_GAP = r"[^가-힣ㄱ-ㅎㅏ-ㅣa-z0-9\n]*"
@@ -321,9 +491,12 @@ def _note(stage_notes: Sequence[str], prefix: str) -> str:
 
 
 def _captures(image_catalog: Optional[Sequence[Mapping[str, Any]]], ocr: str = "") -> List[Dict[str, str]]:
-    """이미지별 전사와 장면 설명. 이미지별 기록이 없으면 입력에 들어 있던 OCR 하나로 대신한다."""
+    """이미지별 전사와 장면 설명. 디시콘·로딩 아이콘은 제외하고, 기록이 없으면 입력 OCR 하나로 대신한다."""
     captures = []
     for item in image_catalog or ():
+        url = str(item.get("url") or item.get("image_url") or "")
+        if url and (is_emoticon_url(url) or is_loading_placeholder_url(url)):
+            continue
         entry = {
             "image_kind": str(item.get("image_kind") or ""),
             "ocr_text": _clip_middle(item.get("ocr_text") or "", CAPTURE_MAX),
@@ -331,7 +504,8 @@ def _captures(image_catalog: Optional[Sequence[Mapping[str, Any]]], ocr: str = "
         }
         if entry["ocr_text"] or entry["visual_summary"]:
             captures.append(entry)
-    if not any(entry["ocr_text"] for entry in captures) and str(ocr or "").strip():
+    # image_catalog가 실제로 존재하면(디시콘·로딩 아이콘만 있어 걸러진 경우 포함) 평탄화된 ocr 문자열로 되돌리지 않는다.
+    if not image_catalog and str(ocr or "").strip():
         captures.append({"image_kind": "", "ocr_text": _clip_middle(ocr, CAPTURE_MAX), "visual_summary": ""})
     return captures
 
@@ -363,11 +537,14 @@ def build_search_index_text(
     credit = f"(작가 {', '.join(names)})" if names else ""
     reputation = _clean(community_reputation_summary, REPUTATION_LEN)
     reaction = _clean(reader_reaction_summary, REACTION_LEN)
+    reaction_dedup = ""
+    if reaction and reaction != reputation and _bigram_jaccard(reaction, reputation) < 0.72:
+        reaction_dedup = _sentence(reaction)
     # (우선순위, 이름표, 항목, 구분자). 목록의 순서가 읽는 순서다.
     sections = [
         (0, "", [_sentence(_clean(topic_summary, TOPIC_LEN))], ""),
         (1, "독자 평판과 여론: ", [_sentence(reputation)], ""),
-        (6, "독자 반응: ", [_sentence(reaction) if reaction != reputation else ""], ""),
+        (6, "독자 반응: ", [reaction_dedup], ""),
         (2, "주요 소재와 설정: ", _unique(story_elements, STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN), ", "),
         (3, "등장인물: ", _unique(characters, CHARACTERS_MAX, CHARACTER_LEN), ", "),
         (8, "인물의 역할과 평가: ", [_sentence(n) for n in _unique(character_notes, CHARACTER_NOTES_MAX, CHARACTER_NOTE_LEN)], " "),
@@ -483,20 +660,44 @@ def parse_enrichment_response(
     _check(obj, COMMUNITY_AUGMENTATION_SCHEMA, "$")
 
     original = "\n".join(str(fields.get(ch) or "") for ch in ("title", "body", "comments", "ocr"))
-    transcripts = [norm_compact(entry["ocr_text"]) for entry in captures]
+    text_captures = [entry for entry in captures if entry.get("image_kind") not in _NON_TEXT_IMAGE_KINDS]
+    raw_text_ocrs = [entry["ocr_text"] for entry in text_captures if entry.get("ocr_text")]
+    transcripts = [norm_compact(text) for text in raw_text_ocrs]
     # `ocr`는 모든 이미지의 글자를 이어 붙인 값이므로 이미지별 전사가 없을 때만 쓴다. 댓글도 하나씩 따로 본다.
     comments = fields.get("comment_items") or str(fields.get("comments") or "").splitlines()
     units = [norm_compact(text) for text in (fields.get("title"), fields.get("body"), *comments)]
-    units += transcripts if any(transcripts) else [norm_compact(fields.get("ocr"))]
+    units += transcripts if any(transcripts) else ([norm_compact(fields.get("ocr"))] if not captures else [])
 
     def grounded(text: Any, places: Sequence[str]) -> bool:
         key = norm_compact(text)
         return bool(key) and any(key in place for place in places)
 
-    lines = "\n".join([original, *(entry["ocr_text"] for entry in captures)]).casefold()
+    lines = "\n".join([original, *(entry["ocr_text"] for entry in text_captures)]).casefold()
+    non_title_lines = "\n".join([
+        str(fields.get("body") or ""),
+        *(str(c) for c in comments),
+        *(entry["ocr_text"] for entry in text_captures),
+    ]).casefold()
+    title_key = norm_compact(work_title)
+    raw_rationale_pre = _clean(_drop_input_marks(obj["identification_rationale"], original), RATIONALE_LEN)
+    rationale_alias_keys = {norm_compact(m.group(1)) for m in _RATIONALE_ALIAS_RE.finditer(raw_rationale_pre) if norm_compact(m.group(1))}
+    alias_keys = {norm_compact(a) for a in _names(aliases, 12) if norm_compact(a)} | rationale_alias_keys
+    author_keys = {norm_compact(a) for a in _names(authors, 8) if norm_compact(a)}
+
+    def is_work_alias_not_character(name: Any) -> bool:
+        key = norm_compact(name)
+        if not key:
+            return True
+        if title_key and key == title_key:
+            return True
+        # 작품 약칭·제목 일부가 본문·댓글·캡쳐에는 한 번도 안 나오고 글 제목에만 있으면 작품 호칭이지 인물이 아니다.
+        if (key in alias_keys or (title_key and len(key) >= 2 and key in title_key)):
+            if not _name_written(name, non_title_lines):
+                return True
+        return False
 
     def named(name: Any) -> bool:
-        return _name_written(name, lines)
+        return _name_written(name, lines) and not is_work_alias_not_character(name)
 
     def prose(name: str, limit: int) -> str:
         return _clean(_drop_input_marks(obj[name], original), limit)
@@ -506,15 +707,33 @@ def parse_enrichment_response(
 
     # 이름과 발췌는 원문에 있는지 코드로 확인한다. 요약 문장은 표현이 달라 확인할 수 없어 프롬프트로만 제한한다.
     characters = _unique((c for c in obj["characters"] if named(c)), CHARACTERS_MAX, CHARACTER_LEN)
-    # 발췌는 이미지 한 장 안에 그대로 있어야 한다. 여러 장의 글자를 이어 붙인 문장은 버린다.
-    highlights = _unique((h for h in obj["captured_excerpt_highlights"] if grounded(h, transcripts)),
-                         HIGHLIGHTS_MAX, HIGHLIGHT_LEN)
+    # 발췌는 텍스트 캡처 이미지 한 장 안에 그대로 있어야 하며, 제목·작가명 단독이나 UI 메타 줄은 버린다.
+    verbatim_highlights: List[str] = []
+    for h in obj["captured_excerpt_highlights"]:
+        h_clean = _clean(h, HIGHLIGHT_LEN)
+        h_key = norm_compact(h_clean)
+        if not h_key or h_key == title_key or h_key in author_keys or _UI_ONLY_EXCERPT_RE.match(h_clean):
+            continue
+        exact_slice = _extract_verbatim_from_ocr(h_clean, raw_text_ocrs)
+        if exact_slice:
+            verbatim_highlights.append(exact_slice)
+    highlights = _unique(verbatim_highlights, HIGHLIGHTS_MAX, HIGHLIGHT_LEN)
     notes = _unique(_grounded_notes(phrases("character_notes"), named), CHARACTER_NOTES_MAX, CHARACTER_NOTE_LEN)
-    elements = _unique(phrases("story_elements"), STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN)
+    # 공식 제목에만 있고 원문(제목·본문·댓글)과 텍스트 캡처에 전혀 안 나온 단어('미궁', '다크 판타지' 등)는 소재에서 뺀다.
+    all_source_compact = norm_compact(
+        "\n".join([str(fields.get("title") or ""), str(fields.get("body") or ""), *(str(c) for c in comments), *raw_text_ocrs])
+    )
+    raw_elements = [
+        el for el in phrases("story_elements")
+        if not (title_key and len(norm_compact(el)) >= 2 and norm_compact(el) in title_key
+                and norm_compact(el) not in all_source_compact)
+    ]
+    elements = _unique(raw_elements, STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN)
     queries = _search_queries(phrases("natural_search_queries"), [str(work_title or ""), *_names(aliases, 12)])
     topic = prose("topic_summary", TOPIC_LEN)
     scene = prose("scene_or_dialogue_summary", SCENE_LEN) or None
-    rationale = prose("identification_rationale", RATIONALE_LEN) or None
+    raw_rationale = prose("identification_rationale", RATIONALE_LEN)
+    rationale = _fix_rationale_channels(raw_rationale, fields, "\n".join(raw_text_ocrs)) or None
     reputation = prose("community_reputation_summary", REPUTATION_LEN) or None
     # 평판은 독자 반응이기도 하므로 반응이 비면 대신 쓴다. 한 번의 반응을 작품 평판으로 올리지는 않는다.
     reaction = prose("reader_reaction_summary", REACTION_LEN) or reputation
@@ -540,12 +759,11 @@ def parse_enrichment_response(
 
     mentions: List[EntityMention] = []
     seen = set()
-    title_key = norm_compact(work_title)
     for item in obj["entity_mentions"]:
         text, kind = _clean(item["text"], 60), item["entity_type"]
         key = (norm_compact(text), kind)
         if (key in seen or len(key[0]) < 2 or not grounded(text, units)
-                or (kind == "character" and text in GENERIC_ENTITY_NAMES)
+                or (kind == "character" and (text in GENERIC_ENTITY_NAMES or is_work_alias_not_character(text)))
                 or (kind == "author" and _is_ocr_author_typo(key[0], text))):
             continue
         seen.add(key)
@@ -601,11 +819,21 @@ def _without_limits(schema: Any) -> Any:
 
 
 class CommunityContentEnricher:
-    """공개 행 하나를 모델 호출 한 번으로 구조화한다. 예외는 밖으로 내보내지 않는다."""
+    """공개 행 하나를 구조화하고 고위험 행은 선택적 Stage 2.5 검증·보정을 거친다. 예외는 밖으로 내보내지 않는다."""
 
-    def __init__(self, llm: Any, *, max_tokens: int = ENRICHMENT_MAX_TOKENS) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        max_tokens: int = ENRICHMENT_MAX_TOKENS,
+        enable_claim_verifier: Optional[bool] = None,
+    ) -> None:
         self.llm = llm
         self.max_tokens = int(max_tokens)
+        if enable_claim_verifier is None:
+            self.enable_claim_verifier = os.getenv("M3_STAGE2_CLAIM_VERIFIER", "1").strip().lower() not in {"0", "false", "off", "no"}
+        else:
+            self.enable_claim_verifier = bool(enable_claim_verifier)
 
     def _call(self, messages: List[Dict[str, str]], schema: Dict[str, Any], *, seed: int = ENRICHMENT_SEED) -> Any:
         return self.llm._stream_chat_http(
@@ -614,6 +842,109 @@ class CommunityContentEnricher:
             response_format={"type": "json_schema", "json_schema": {
                 "name": SCHEMA_NAME, "strict": True, "schema": schema}},
         )
+
+    def _call_verifier(self, messages: List[Dict[str, str]], schema: Dict[str, Any]) -> Any:
+        return self.llm._stream_chat_http(
+            messages, tag=VERIFIER_TAG, use_grammar=True, quiet=True, temperature=0.0,
+            max_tokens=VERIFIER_MAX_TOKENS, seed=ENRICHMENT_SEED, enable_thinking=True,
+            response_format={"type": "json_schema", "json_schema": {
+                "name": VERIFIER_SCHEMA_NAME, "strict": True, "schema": schema}},
+        )
+
+    def _verify_and_repair(
+        self,
+        result: EnrichmentResult,
+        *,
+        payload: Dict[str, Any],
+        active_schema: Dict[str, Any],
+        fields: Mapping[str, Any],
+        captures: Sequence[Mapping[str, str]],
+        work_title: str,
+        stage_notes: Sequence[str],
+        authors: Sequence[str],
+        aliases: Sequence[str],
+        usage: Dict[str, int],
+        accumulate: Callable[[Any], None],
+    ) -> EnrichmentResult:
+        """고위험 초안을 thinking 검증기로 대조하고, 명백한 오류가 지적되면 1회 수술적 보정 호출을 수행한다."""
+        if not self.enable_claim_verifier or not _needs_claim_verification(result, fields, captures):
+            return result
+        verify_payload = {
+            "confirmed_work": payload["confirmed_work"]["title"],
+            "post": payload["post"],
+            "captures": payload["captures"],
+            "draft": _draft_for_verification(result),
+        }
+        v_messages = [
+            {"role": "system", "content": CLAIM_VERIFIER_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(verify_payload, ensure_ascii=False)},
+        ]
+        v_schema = deepcopy(CLAIM_VERIFIER_SCHEMA)
+        if active_schema != COMMUNITY_AUGMENTATION_SCHEMA:
+            v_schema = _without_limits(v_schema)
+        try:
+            usage["calls"] += 1
+            try:
+                raw_v = self._call_verifier(v_messages, v_schema)
+            except Exception as exc:
+                accumulate(getattr(exc, "rejection_usage", None))
+                if not schema_keyword_rejected(exc):
+                    raise
+                v_schema = _without_limits(CLAIM_VERIFIER_SCHEMA)
+                usage["calls"] += 1
+                raw_v = self._call_verifier(v_messages, v_schema)
+            accumulate(getattr(self.llm, "last_usage", None))
+            if isinstance(raw_v, bytes):
+                raw_v = raw_v.decode("utf-8")
+            v_obj = json.loads(raw_v, object_pairs_hook=_unique_object)
+            _check(v_obj, CLAIM_VERIFIER_SCHEMA, "$verify")
+        except Exception as exc:
+            logger.debug("stage 2.5 verifier skipped: %s", type(exc).__name__)
+            return result
+
+        issues = _unique(v_obj.get("issues") or (), 8, 240)
+        if v_obj.get("verdict") != "needs_fix" or not issues:
+            return result
+
+        # 지적된 오류를 명시해 1회만 빠르게 재생성하고, 모든 결정론적 가드를 다시 통과할 때만 채택한다.
+        repair_payload = {
+            **payload,
+            "previous_draft": _draft_for_verification(result),
+            "verification_issues_to_fix": issues,
+        }
+        repair_instruction = (
+            COMMUNITY_AUGMENTATION_SYSTEM_PROMPT
+            + "\n\n[수정 지시] previous_draft에 아래 verification_issues_to_fix 오류가 발견되었다. "
+            + "지적된 오류를 원문에 맞게 정확히 고치고, 오류가 연관된 topic_summary·community_reputation_summary·"
+            + "reader_reaction_summary·character_notes·scene_or_dialogue_summary·natural_search_queries를 일관되게 수정해 "
+            + "완전한 JSON 객체 하나만 다시 출력하라."
+        )
+        r_messages = [
+            {"role": "system", "content": repair_instruction},
+            {"role": "user", "content": json.dumps(repair_payload, ensure_ascii=False)},
+        ]
+        try:
+            usage["calls"] += 1
+            raw_fix = self._call(r_messages, active_schema, seed=ENRICHMENT_SEED + 2)
+            accumulate(getattr(self.llm, "last_usage", None))
+            try:
+                return parse_enrichment_response(
+                    raw_fix, work_title=work_title, fields=fields, captures=captures,
+                    stage_notes=stage_notes, authors=authors, aliases=aliases,
+                )
+            except EnrichmentError as exc:
+                if str(exc) != "corrupted_script":
+                    raise
+                usage["calls"] += 1
+                raw_fix_retry = self._call(r_messages, active_schema, seed=ENRICHMENT_SEED + 3)
+                accumulate(getattr(self.llm, "last_usage", None))
+                return parse_enrichment_response(
+                    raw_fix_retry, work_title=work_title, fields=fields, captures=captures,
+                    stage_notes=stage_notes, authors=authors, aliases=aliases,
+                )
+        except Exception as exc:
+            logger.debug("stage 2.5 repair kept initial draft: %s", type(exc).__name__)
+            return result
 
     def enrich(
         self,
@@ -669,9 +1000,9 @@ class CommunityContentEnricher:
                 raw = self._call(messages, active_schema)
             accumulate(getattr(self.llm, "last_usage", None))
             try:
-                return parse_enrichment_response(
+                parsed = parse_enrichment_response(
                     raw, work_title=work_title, fields=fields, captures=captures, stage_notes=stage_notes,
-                    authors=authors, aliases=aliases), usage
+                    authors=authors, aliases=aliases)
             except EnrichmentError as exc:
                 if str(exc) != "corrupted_script":
                     raise
@@ -679,9 +1010,23 @@ class CommunityContentEnricher:
                 usage["calls"] += 1
                 raw_retry = self._call(messages, active_schema, seed=ENRICHMENT_SEED + 1)
                 accumulate(getattr(self.llm, "last_usage", None))
-                return parse_enrichment_response(
+                parsed = parse_enrichment_response(
                     raw_retry, work_title=work_title, fields=fields, captures=captures, stage_notes=stage_notes,
-                    authors=authors, aliases=aliases), usage
+                    authors=authors, aliases=aliases)
+            parsed = self._verify_and_repair(
+                parsed,
+                payload=payload,
+                active_schema=active_schema,
+                fields=fields,
+                captures=captures,
+                work_title=work_title,
+                stage_notes=stage_notes,
+                authors=authors,
+                aliases=aliases,
+                usage=usage,
+                accumulate=accumulate,
+            )
+            return parsed, usage
         except Exception as exc:
             reason = str(exc) if isinstance(exc, EnrichmentError) else type(exc).__name__
             logger.warning("content enrichment skipped: %s", reason)

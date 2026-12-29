@@ -2446,7 +2446,7 @@ def _author_answer_names_work(group, fields):
             continue
         surface, reason = _grounded_surface(group, {"title": answer}, channel_check=True)
         if (reason in {"exact_base_title", "exact_2char_title_token", "provenance_alias",
-                       "title_wordstart_abbrev", "title_intraword_abbrev"}
+                       "title_wordstart_abbrev", "title_intraword_abbrev", "parody_full_subtitle_in_post"}
                 and norm_compact(surface) in _strip_particles(norm_compact(answer))):
             return True
     return False
