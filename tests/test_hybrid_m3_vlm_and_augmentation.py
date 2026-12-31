@@ -959,10 +959,13 @@ def test_stage25_claim_verifier_repairs_needs_fix_and_falls_back_cleanly():
 
         def _stream_chat_http(self, messages, **kwargs):
             name = kwargs["response_format"]["json_schema"]["name"]
-            self.calls.append((name, kwargs.get("tag"), kwargs.get("enable_thinking"), kwargs.get("seed")))
+            self.calls.append((name, kwargs.get("tag"), kwargs.get("enable_thinking"), kwargs.get("seed"), kwargs.get("max_tokens")))
             if name == CE.VERIFIER_SCHEMA_NAME:
                 if self.fail_verify:
                     raise RuntimeError("verify_timeout")
+                # 1차 thinking 검증은 needs_fix, 보정 후 비사고 재검사는 ok 반환
+                if kwargs.get("enable_thinking") is False:
+                    return json.dumps({"verdict": "ok", "issues": []}, ensure_ascii=False)
                 return json.dumps({"verdict": "needs_fix", "issues": ["비판글을 칭찬으로 반전함"]}, ensure_ascii=False)
             if len([c for c in self.calls if c[0] == CE.SCHEMA_NAME]) == 1:
                 return json.dumps(draft, ensure_ascii=False)
@@ -975,13 +978,15 @@ def test_stage25_claim_verifier_repairs_needs_fix_and_falls_back_cleanly():
         work_title=TITLE,
         image_catalog=[{"image_kind": "dialogue_capture", "ocr_text": DRAGON_TALK, "visual_summary": ""}],
     )
-    assert usage["calls"] == 3
-    assert [c[0] for c in llm.calls] == [CE.SCHEMA_NAME, CE.VERIFIER_SCHEMA_NAME, CE.SCHEMA_NAME]
-    assert llm.calls[1][1] == CE.VERIFIER_TAG and llm.calls[1][2] is True
+    assert usage["calls"] == 4
+    assert [c[0] for c in llm.calls] == [CE.SCHEMA_NAME, CE.VERIFIER_SCHEMA_NAME, CE.SCHEMA_NAME, CE.VERIFIER_SCHEMA_NAME]
+    assert llm.calls[1][1] == CE.VERIFIER_TAG and llm.calls[1][2] is True and llm.calls[1][4] == CE.VERIFIER_MAX_TOKENS
+    assert llm.calls[3][1] == CE.VERIFIER_TAG and llm.calls[3][2] is False and llm.calls[3][4] == CE.VERIFIER_FALLBACK_MAX_TOKENS
     assert "비판한다" in res.augmentation.topic_summary
     assert res.augmentation.enrichment_status == "ok"
+    assert res.verification_status == "repaired_rechecked_ok"
 
-    # 검증기 호출이 실패해도 이미 검증된 1차 Stage 2 초안을 그대로 보존한다.
+    # 검증기 호출이 thinking + 비사고 폴백 모두 실패해도 이미 검증된 1차 Stage 2 초안을 보존하고 상태를 기록한다.
     llm_fail = _VerifyRepairLLM(fail_verify=True)
     res_fail, _ = CE.CommunityContentEnricher(llm_fail, enable_claim_verifier=True).enrich(
         {"title": "천재 묘사 아쉬움", "body": "범부처럼 보임", "comments": "", "ocr": DRAGON_TALK},
@@ -990,6 +995,8 @@ def test_stage25_claim_verifier_repairs_needs_fix_and_falls_back_cleanly():
     )
     assert res_fail.augmentation.enrichment_status == "ok"
     assert res_fail.augmentation.topic_summary == draft["topic_summary"]
+    assert res_fail.verification_status == "unverified_error"
+    assert [c[2] for c in llm_fail.calls if c[0] == CE.VERIFIER_SCHEMA_NAME] == [True, False]
     # image_catalog가 디시콘만으로 구성돼 걸러진 경우 평탄화 fields['ocr']로 되돌려선 안 된다.
     dc_only = [{"url": "https://dcimg5.dcinside.com/dccon.php?no=1", "image_kind": "meme_or_reaction", "ocr_text": "우음..."}]
     assert CE._captures(dc_only, "우음...") == []
@@ -1017,6 +1024,8 @@ def test_stage2_corrupted_katakana_in_korean_word_triggers_retry():
             seed = kwargs.get("seed")
             self.calls.append((name, seed))
             if name == CE.VERIFIER_SCHEMA_NAME:
+                if kwargs.get("enable_thinking") is False:
+                    return json.dumps({"verdict": "ok", "issues": []}, ensure_ascii=False)
                 return json.dumps({"verdict": "needs_fix", "issues": ["설명 보강"]}, ensure_ascii=False)
             if seed == CE.ENRICHMENT_SEED:
                 return json.dumps({**STAGE2_V2, "topic_summary": "초안 설명이다."}, ensure_ascii=False)
@@ -1029,9 +1038,10 @@ def test_stage2_corrupted_katakana_in_korean_word_triggers_retry():
         {"title": "반로환동전 재밌네", "body": "반로환지폐는 어떨까", "comments": "댓글 하나", "ocr": ""},
         work_title=TITLE,
     )
-    assert usage["calls"] == 4
+    assert usage["calls"] == 5
     assert "반ロ환지폐" not in res.augmentation.topic_summary
     assert "반로환지폐" in res.augmentation.topic_summary
+    assert res.verification_status == "repaired_rechecked_ok"
 
 
 def test_fresh24_v2_generic_illustration_visual_summary_and_ui_author_excerpts_filtered():
@@ -1133,3 +1143,134 @@ def test_fresh24_v3_four_fixes_uev_visual_ui_nick_and_queries():
         authors=["ashbeck"],
     )
     assert res_ui.augmentation.captured_excerpt_highlights == ["걱정하지 말고 자. 잘될 거야."]
+
+
+def test_fresh24_v4_stage25_fallback_recheck_and_status_note():
+    """Fresh24 v4 1안 회귀: thinking 검증 잘림 시 비사고 폴백으로 복구하고, 보정 재검사 및 analysis.notes에 상태를 남긴다."""
+    from llm_batch.domain.models import NovelIdentity, PickvelOutputItemV2
+
+    class _ThinkingTruncatesThenFallbackFixesLLM:
+        def __init__(self, *, recheck_warns=False):
+            self.calls = []
+            self.recheck_warns = recheck_warns
+            self.last_usage = {"prompt_tokens": 120, "completion_tokens": 60}
+
+        def _stream_chat_http(self, messages, **kwargs):
+            name = kwargs["response_format"]["json_schema"]["name"]
+            thinking = kwargs.get("enable_thinking")
+            seed = kwargs.get("seed")
+            self.calls.append((name, thinking, seed, kwargs.get("max_tokens")))
+            if name == CE.VERIFIER_SCHEMA_NAME:
+                if thinking is True:
+                    raise RuntimeError("InvalidProviderResponse: truncated thinking")
+                if seed == CE.ENRICHMENT_SEED + 10:
+                    return json.dumps({"verdict": "needs_fix", "issues": ["농담을 작중 설정으로 오독함"]}, ensure_ascii=False)
+                if self.recheck_warns:
+                    return json.dumps({"verdict": "needs_fix", "issues": ["잔여 오류"]}, ensure_ascii=False)
+                return json.dumps({"verdict": "ok", "issues": []}, ensure_ascii=False)
+            if seed == CE.ENRICHMENT_SEED:
+                return json.dumps({**STAGE2_V2, "topic_summary": "초안 오독 문장이다."}, ensure_ascii=False)
+            return json.dumps({**STAGE2_V2, "topic_summary": "원문에 맞게 고친 문장이다."}, ensure_ascii=False)
+
+    llm_ok = _ThinkingTruncatesThenFallbackFixesLLM(recheck_warns=False)
+    res_ok, usage_ok = CE.CommunityContentEnricher(llm_ok, enable_claim_verifier=True).enrich(
+        {"title": "인생픽 바꿨더니 ㅋㅋ", "body": "지조 없다는 소리 들음", "comments": "", "ocr": ""},
+        work_title=TITLE,
+    )
+    assert usage_ok["calls"] == 5  # draft + thinking_err + fallback_needs_fix + repair + recheck_ok
+    assert res_ok.verification_status == "fallback_repaired_rechecked_ok"
+    assert res_ok.augmentation.topic_summary == "원문에 맞게 고친 문장이다."
+
+    out = PickvelOutputItemV2(
+        post_id=10855962,
+        identity=PickvelIdentity(
+            is_relevant=True, is_novel_related=True, publication_status="published", discussion_type="general",
+            novel_identity=NovelIdentity(official_title=TITLE, heretic_url=MUNPIA, confidence="High"),
+        ),
+        analysis=PickvelAnalysis(notes="hybrid_m3 elapsed=1.2s; uev_confirmed"),
+    )
+    CE.apply_enrichment(out, res_ok)
+    assert "stage25_status=fallback_repaired_rechecked_ok" in (out.analysis.notes or "")
+
+    llm_warn = _ThinkingTruncatesThenFallbackFixesLLM(recheck_warns=True)
+    res_warn, _ = CE.CommunityContentEnricher(llm_warn, enable_claim_verifier=True).enrich(
+        {"title": "인생픽 바꿨더니 ㅋㅋ", "body": "지조 없다는 소리 들음", "comments": "", "ocr": ""},
+        work_title=TITLE,
+    )
+    assert res_warn.verification_status == "repaired_recheck_warn"
+
+
+def test_fresh24_v4_edition_title_card_cover_subtitle_channel_dedup_and_op_guard():
+    """Fresh24 v4 1안 회귀: [단행본] 제목카드·표지 장르부제 차단, 본문과 본문 중복 해소, 동일닉 글쓴이 오귀속 교정."""
+    # 1. [단행본] 제목 카드(#9428124)와 표지 장르 부제(#11504273) 차단, 실제 서사 문장은 보존
+    ocr_cover = "\n".join([
+        "내 해골병 수 1,682,935,170,627[단행본]",
+        "역사 판타지 장편소설",
+        "무협 장편소설",
+        "역사 속에 기록된 진실이었다.",
+    ])
+    res_cover = CE.parse_enrichment_response(
+        json.dumps({
+            **STAGE2_V2,
+            "captured_excerpt_highlights": [
+                "내 해골병 수 1,682,935,170,627[단행본]",
+                "역사 판타지 장편소설",
+                "무협 장편소설",
+                "역사 속에 기록된 진실이었다.",
+            ],
+        }, ensure_ascii=False),
+        work_title="내 해골병 수 1,682,935,170,627",
+        fields={"title": "제목 길다", "body": "표지 캡처", "comments": "", "ocr": ocr_cover},
+        captures=[{"image_kind": "platform_reader_or_listing", "ocr_text": ocr_cover, "visual_summary": ""}],
+    )
+    assert res_cover.augmentation.captured_excerpt_highlights == ["역사 속에 기록된 진실이었다."]
+
+    # 2. _fix_rationale_channels 중복 채널 연결 해소(#10026524 '본문과 본문에서')
+    fixed_dup = CE._fix_rationale_channels(
+        "본문과 제목에서 '제작스킬'을 언급해 작품을 특정했다.",
+        {"title": "요즘 볼거 없네", "body": "제작스킬 나오는 아포칼립스 재밌더라", "comments": ""},
+        "",
+    )
+    assert "본문과 본문" not in fixed_dup
+    assert "본문에서 '제작스킬'" in fixed_dup
+
+    # 3. 동일닉(글쓴이 미확인) 댓글 전용 근거의 글쓴이 오귀속 교정(#11504273) + 실제 본문 발언 및 확인 글쓴이 보존
+    fields_unv = {
+        "title": "근육조선 표지 멋있네",
+        "body": "표지 퀄리티가 좋다",
+        "comments": "1부가 최고임. 2부는 좀 늘어짐",
+        "comment_thread": "[C1 · 댓글러A] 몇 부가 재밌음?\n[C2→C1 · 글쓴이(동일닉)] 1부가 최고임. 2부는 좀 늘어짐",
+    }
+    res_unv = CE.parse_enrichment_response(
+        json.dumps({
+            **STAGE2_V2,
+            "topic_summary": "글쓴이는 표지 퀄리티가 좋다고 감상을 남긴다. 글쓴이는 1부가 최고이며 2부는 늘어진다고 평가한다.",
+            "community_reputation_summary": "글쓴이는 댓글에서 1부가 최고라고 평가한다.",
+            "reader_reaction_summary": "글쓴이는 1부가 최고라고 답한다.",
+        }, ensure_ascii=False),
+        work_title="근육조선",
+        fields=fields_unv,
+        captures=[],
+    )
+    aug_unv = res_unv.augmentation
+    assert "글쓴이는 표지 퀄리티가 좋다고 감상을 남긴다." in aug_unv.topic_summary
+    assert "한 댓글 작성자는 1부가 최고이며 2부는 늘어진다고 평가한다." in aug_unv.topic_summary
+    assert aug_unv.community_reputation_summary == "한 댓글 작성자는 댓글에서 1부가 최고라고 평가한다."
+    assert aug_unv.reader_reaction_summary == "한 댓글 작성자는 1부가 최고라고 답한다."
+    assert "한 댓글 작성자는 1부가 최고이며" in aug_unv.vector_document
+
+    # 검증된 글쓴이(확인) 댓글은 교정하지 않는다.
+    fields_cfm = {
+        **fields_unv,
+        "comment_thread": "[C1 · 댓글러A] 몇 부가 재밌음?\n[C2→C1 · 글쓴이(확인)] 1부가 최고임. 2부는 좀 늘어짐",
+    }
+    res_cfm = CE.parse_enrichment_response(
+        json.dumps({
+            **STAGE2_V2,
+            "community_reputation_summary": "글쓴이는 댓글에서 1부가 최고라고 평가한다.",
+        }, ensure_ascii=False),
+        work_title="근육조선",
+        fields=fields_cfm,
+        captures=[],
+    )
+    assert res_cfm.augmentation.community_reputation_summary == "글쓴이는 댓글에서 1부가 최고라고 평가한다."

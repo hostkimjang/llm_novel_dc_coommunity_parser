@@ -27,7 +27,8 @@ ENRICHMENT_TAG = "discourse_content_enrichment"
 VERIFIER_TAG = "discourse_content_enrichment_verify"
 VERIFIER_SCHEMA_NAME = "m3_community_augmentation_verify_v1"
 ENRICHMENT_MAX_TOKENS = 2400
-VERIFIER_MAX_TOKENS = 3072
+VERIFIER_MAX_TOKENS = 5120
+VERIFIER_FALLBACK_MAX_TOKENS = 1024
 ENRICHMENT_SEED = 20261225
 
 STATUS_OK = "ok"
@@ -240,6 +241,7 @@ class EnrichmentResult:
     sentiment_profile: Optional[SentimentProfile] = None
     is_nsfw: Optional[bool] = None
     queries_backfilled: bool = False  # 질의를 보충해도 원래 검증 대상이던 초안은 계속 대조한다.
+    verification_status: Optional[str] = None
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -303,14 +305,18 @@ def _plain_work(text: str, source: str = "") -> str:
 
 # 디시콘·밈·단순 삽화·판독 불가 이미지는 소설 본문 발췌 근거로 쓰지 않는다.
 _NON_TEXT_IMAGE_KINDS = frozenset({"meme_or_reaction", "generic_illustration", "unreadable"})
-# 플랫폼 뷰어·게시글 헤더의 UI 메타 줄(조회수·추천·별점·장르/연재 배지·사이트명 단독 등)은 대사 발췌에서 제외한다.
+# 플랫폼 뷰어·게시글 헤더의 UI 메타 줄(조회수·추천·별점·장르/연재 배지·표지 부제·사이트명 단독 등)은 대사 발췌에서 제외한다.
 _UI_ONLY_EXCERPT_RE = re.compile(
     r"^(?:[\s|·/]*(?:조회수?|추천|댓글|선호작?|관심|평점|★|매일\s*연재|자유\s*연재|독점\s*연재|연재|완결|"
-    r"웹소설|판타지|무협|현대\s*판타지|현판|로맨스(?:\s*판타지)?|로판|라이트노벨|대체역사|퓨전|독점|플러스|PLUS|"
+    r"웹소설|장편\s*소설|단편\s*소설|판타지|무협|현대\s*판타지|현판|역사(?:\s*판타지)?|로맨스(?:\s*판타지)?|로판|"
+    r"라이트노벨|대체역사|퓨전|독점|플러스|PLUS|"
     r"총\s*\d+\s*화|답글|연관|차단|글쓰기|로그인|목록|이전화|다음화|RIDI|노벨피아|문피아|카카오페이지|네이버\s*시리즈|"
     r"카카페|웹소설로\s*꿈꾸는\s*세상)"
     r"[\s\d·|.,:/()★+-]*)+$",
     re.I,
+)
+_EDITION_TAG_RE = re.compile(
+    r"[\[(]\s*(?:단행본|연재|완결|독점|개정판|합본|외전\s*포함|무삭제|19금|15금|완)\s*[\])]"
 )
 _AUTHOR_LABEL_EXCERPT_RE = re.compile(r"^(?:작가(?:명)?|저자|지은이)\s*[:·|]?\s*(.+)$")
 _CARD_BADGE_RE = re.compile(r"^(?:\[독점\]|(?:UP|PLUS|NEW|HOT|19\s*PLUS|독점)\b)", re.I)
@@ -360,9 +366,12 @@ def _drop_input_marks(text: Any, source: str = "") -> str:
 
 
 def _is_ui_or_meta_excerpt(h_clean: str, title_key: str, author_keys: Set[str]) -> bool:
-    """작품명·작가명 단독 표기와 플랫폼 목록 카드의 배지·회차 정보를 제외한다."""
+    """작품명·작가명 단독 표기와 플랫폼 목록 카드의 배지·판본 태그·회차 정보를 제외한다."""
     h_key = norm_compact(h_clean)
     if not h_key or h_key == title_key or h_key in author_keys or _UI_ONLY_EXCERPT_RE.match(h_clean):
+        return True
+    stripped_edition_key = norm_compact(_EDITION_TAG_RE.sub("", h_clean))
+    if not stripped_edition_key or (title_key and stripped_edition_key == title_key) or stripped_edition_key in author_keys:
         return True
     label = _AUTHOR_LABEL_EXCERPT_RE.match(h_clean)
     if label and (len(h_clean) <= 32 or norm_compact(label.group(1)) in author_keys):
@@ -451,7 +460,94 @@ def _fix_rationale_channels(rationale: str, fields: Mapping[str, Any], text_ocr:
     body_substantive = re.sub(r"[^가-힣a-zA-Z0-9]", "", str(fields.get("body") or ""))
     if len(body_substantive) <= 2 or body_substantive.lower() in {"ㅈㄱㄴ", "ㅇㅇ"}:
         fixed = re.sub(r"본문(의|에서)", r"글\1", fixed)
+    # 치환 뒤 '본문과 본문에서', '글과 글에서'처럼 같은 채널이 중복 연결되면 하나로 정리한다.
+    fixed = re.sub(
+        r"(제목|본문|댓글|캡[쳐처]|글)(?:과|와|·|\s*및)\s*\1(?=(?:의|에서))",
+        r"\1",
+        fixed,
+    )
     return fixed
+
+
+_UNVERIFIED_OP_LINE_RE = re.compile(
+    r"^\[C\d{1,3}(?:→C\d{1,3})?\s*·\s*(?:글쓴이\(동일닉\)|동일닉댓글러\(글쓴이 미확인\))\]\s*(.+)$"
+)
+_CONFIRMED_OP_LINE_RE = re.compile(
+    r"^\[C\d{1,3}(?:→C\d{1,3})?\s*·\s*글쓴이\(확인\)\]\s*(.+)$"
+)
+_OP_COMMENT_CLAIM_RE = re.compile(
+    r"글쓴이(?:는|가|도)\s+(?:댓글|답글)(?:에서|로|을\s*통해)|(?:댓글|답글)(?:에서|로)\s+글쓴이(?:는|가|도)"
+)
+_KO_STEM_TAIL_RE = re.compile(
+    r"(?:에서|부터|까지|으로|이며|이고|이라|라고|은|는|이|가|을|를|의|도|만|와|과|로|임|함|됨|다|요|네|지)$"
+)
+_OP_GUARD_STOPWORDS = frozenset({
+    "진짜", "정말", "그냥", "너무", "많이", "조금", "근데", "그거", "이거", "저거",
+    "소설", "작품", "내용", "댓글", "작가", "글쓴이", "사람", "이야기", "느낌", "정도",
+    "부분", "생각", "본문", "제목", "표지", "장면", "주인공", "독자", "리뷰", "추천",
+    "완결", "연재", "최신", "초반", "중반", "후반",
+})
+
+
+def _substantive_stems(text: str) -> Set[str]:
+    stems: Set[str] = set()
+    for tok in re.findall(r"[가-힣a-zA-Z0-9]{2,}", str(text or "")):
+        stem = _KO_STEM_TAIL_RE.sub("", tok)
+        candidate = stem if len(stem) >= 2 else tok
+        key = norm_compact(candidate)
+        if len(key) >= 2 and key not in _OP_GUARD_STOPWORDS:
+            stems.add(key)
+    return stems
+
+
+def _guard_unverified_op_attribution(text: str, fields: Mapping[str, Any]) -> str:
+    """동일닉(글쓴이 미확인) 댓글만 있는 글에서 댓글 전용 근거를 글쓴이 발언으로 단정한 문장을 교정한다."""
+    if not text or "글쓴이" not in text:
+        return text
+    raw_thread = str(fields.get("comment_thread") or "")
+    if "글쓴이(동일닉)" not in raw_thread and "동일닉댓글러" not in raw_thread:
+        return text
+    unverified_lines: List[str] = []
+    confirmed_lines: List[str] = []
+    for raw_line in raw_thread.splitlines():
+        line = raw_line.strip()
+        m_unv = _UNVERIFIED_OP_LINE_RE.match(line)
+        if m_unv:
+            unverified_lines.append(m_unv.group(1))
+            continue
+        m_cfm = _CONFIRMED_OP_LINE_RE.match(line)
+        if m_cfm:
+            confirmed_lines.append(m_cfm.group(1))
+    if not unverified_lines:
+        return text
+
+    title_body = f"{fields.get('title') or ''}\n{fields.get('body') or ''}"
+    confirmed_blob = norm_compact(title_body + "\n" + "\n".join(confirmed_lines))
+    unverified_blob = norm_compact("\n".join(unverified_lines))
+    unverified_only_stems = {
+        s for s in _substantive_stems("\n".join(unverified_lines)) if s not in confirmed_blob
+    }
+    body_only_stems = {
+        s for s in _substantive_stems(str(fields.get("body") or "")) if s not in unverified_blob
+    }
+
+    sentences = re.split(r"(?<=[.!?。])\s+", text)
+    rebuilt: List[str] = []
+    for sent in sentences:
+        if "글쓴이" not in sent:
+            rebuilt.append(sent)
+            continue
+        if not confirmed_lines and _OP_COMMENT_CLAIM_RE.search(sent):
+            rebuilt.append(re.sub(r"(?<![가-힣])글쓴이(는|가|도)", r"한 댓글 작성자\1", sent))
+            continue
+        sent_compact = norm_compact(sent)
+        has_unv_only = any(stem in sent_compact for stem in unverified_only_stems)
+        has_body_only = any(stem in sent_compact for stem in body_only_stems)
+        if has_unv_only and not has_body_only and re.search(r"(?<![가-힣])글쓴이(는|가|도)", sent):
+            rebuilt.append(re.sub(r"(?<![가-힣])글쓴이(는|가|도)", r"한 댓글 작성자\1", sent))
+        else:
+            rebuilt.append(sent)
+    return " ".join(rebuilt)
 
 
 def _bigram_jaccard(a: str, b: str) -> float:
@@ -821,7 +917,7 @@ def parse_enrichment_response(
                 and norm_compact(el) not in all_source_compact)
     ]
     elements = _unique(raw_elements, STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN)
-    topic = prose("topic_summary", TOPIC_LEN)
+    topic = _guard_unverified_op_attribution(prose("topic_summary", TOPIC_LEN), fields)
     work_names = [str(work_title or ""), *_names(aliases, 12)]
     queries = _search_queries(phrases("natural_search_queries"), work_names)
     original_query_count = len(queries)
@@ -833,9 +929,11 @@ def parse_enrichment_response(
     scene = prose("scene_or_dialogue_summary", SCENE_LEN) or None
     raw_rationale = prose("identification_rationale", RATIONALE_LEN)
     rationale = _fix_rationale_channels(raw_rationale, fields, "\n".join(raw_text_ocrs)) or None
-    reputation = prose("community_reputation_summary", REPUTATION_LEN) or None
+    reputation_raw = prose("community_reputation_summary", REPUTATION_LEN)
+    reputation = _guard_unverified_op_attribution(reputation_raw, fields) or None
     # 평판은 독자 반응이기도 하므로 반응이 비면 대신 쓴다. 한 번의 반응을 작품 평판으로 올리지는 않는다.
-    reaction = prose("reader_reaction_summary", REACTION_LEN) or reputation
+    reaction_raw = prose("reader_reaction_summary", REACTION_LEN)
+    reaction = (_guard_unverified_op_attribution(reaction_raw, fields) or None) or reputation
     if not (topic or elements or characters or scene):
         raise EnrichmentError("empty_content")
 
@@ -943,10 +1041,18 @@ class CommunityContentEnricher:
                 "name": SCHEMA_NAME, "strict": True, "schema": schema}},
         )
 
-    def _call_verifier(self, messages: List[Dict[str, str]], schema: Dict[str, Any]) -> Any:
+    def _call_verifier(
+        self,
+        messages: List[Dict[str, str]],
+        schema: Dict[str, Any],
+        *,
+        enable_thinking: bool = True,
+        max_tokens: Optional[int] = None,
+        seed: int = ENRICHMENT_SEED,
+    ) -> Any:
         return self.llm._stream_chat_http(
             messages, tag=VERIFIER_TAG, use_grammar=True, quiet=True, temperature=0.0,
-            max_tokens=VERIFIER_MAX_TOKENS, seed=ENRICHMENT_SEED, enable_thinking=True,
+            max_tokens=int(max_tokens or VERIFIER_MAX_TOKENS), seed=seed, enable_thinking=enable_thinking,
             response_format={"type": "json_schema", "json_schema": {
                 "name": VERIFIER_SCHEMA_NAME, "strict": True, "schema": schema}},
         )
@@ -966,9 +1072,42 @@ class CommunityContentEnricher:
         usage: Dict[str, int],
         accumulate: Callable[[Any], None],
     ) -> EnrichmentResult:
-        """고위험 초안을 thinking 검증기로 대조하고, 명백한 오류가 지적되면 1회 수술적 보정 호출을 수행한다."""
-        if not self.enable_claim_verifier or not _needs_claim_verification(result, fields, captures):
+        """고위험 초안을 thinking 검증기로 대조하고, 잘림/오류 시 비사고 폴백과 보정 후 재검사를 수행한다."""
+        if not self.enable_claim_verifier:
             return result
+        if not _needs_claim_verification(result, fields, captures):
+            result.verification_status = "skipped_low_risk"
+            return result
+
+        def _invoke_verifier(
+            v_msgs: List[Dict[str, str]],
+            schema_cur: Dict[str, Any],
+            *,
+            enable_thinking: bool,
+            max_tokens: int,
+            seed: int,
+        ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            usage["calls"] += 1
+            try:
+                raw_v = self._call_verifier(
+                    v_msgs, schema_cur, enable_thinking=enable_thinking, max_tokens=max_tokens, seed=seed,
+                )
+            except Exception as exc:
+                accumulate(getattr(exc, "rejection_usage", None))
+                if not schema_keyword_rejected(exc):
+                    raise
+                schema_cur = _without_limits(CLAIM_VERIFIER_SCHEMA)
+                usage["calls"] += 1
+                raw_v = self._call_verifier(
+                    v_msgs, schema_cur, enable_thinking=enable_thinking, max_tokens=max_tokens, seed=seed,
+                )
+            accumulate(getattr(self.llm, "last_usage", None))
+            if isinstance(raw_v, bytes):
+                raw_v = raw_v.decode("utf-8")
+            v_parsed = json.loads(raw_v, object_pairs_hook=_unique_object)
+            _check(v_parsed, CLAIM_VERIFIER_SCHEMA, "$verify")
+            return v_parsed, schema_cur
+
         verify_payload = {
             "confirmed_work": payload["confirmed_work"]["title"],
             "post": payload["post"],
@@ -982,28 +1121,31 @@ class CommunityContentEnricher:
         v_schema = deepcopy(CLAIM_VERIFIER_SCHEMA)
         if active_schema != COMMUNITY_AUGMENTATION_SCHEMA:
             v_schema = _without_limits(v_schema)
+
+        used_fallback = False
         try:
-            usage["calls"] += 1
-            try:
-                raw_v = self._call_verifier(v_messages, v_schema)
-            except Exception as exc:
-                accumulate(getattr(exc, "rejection_usage", None))
-                if not schema_keyword_rejected(exc):
-                    raise
-                v_schema = _without_limits(CLAIM_VERIFIER_SCHEMA)
-                usage["calls"] += 1
-                raw_v = self._call_verifier(v_messages, v_schema)
-            accumulate(getattr(self.llm, "last_usage", None))
-            if isinstance(raw_v, bytes):
-                raw_v = raw_v.decode("utf-8")
-            v_obj = json.loads(raw_v, object_pairs_hook=_unique_object)
-            _check(v_obj, CLAIM_VERIFIER_SCHEMA, "$verify")
+            v_obj, v_schema = _invoke_verifier(
+                v_messages, v_schema, enable_thinking=True, max_tokens=VERIFIER_MAX_TOKENS, seed=ENRICHMENT_SEED,
+            )
         except Exception as exc:
-            logger.debug("stage 2.5 verifier skipped: %s", type(exc).__name__)
-            return result
+            logger.warning(
+                "stage 2.5 thinking verifier failed (%s); retrying non-thinking fallback",
+                type(exc).__name__,
+            )
+            used_fallback = True
+            try:
+                v_obj, v_schema = _invoke_verifier(
+                    v_messages, v_schema,
+                    enable_thinking=False, max_tokens=VERIFIER_FALLBACK_MAX_TOKENS, seed=ENRICHMENT_SEED + 10,
+                )
+            except Exception as exc2:
+                logger.warning("stage 2.5 verifier failed after fallback: %s", type(exc2).__name__)
+                result.verification_status = "unverified_error"
+                return result
 
         issues = _unique(v_obj.get("issues") or (), 8, 240)
         if v_obj.get("verdict") != "needs_fix" or not issues:
+            result.verification_status = "fallback_nonthinking_ok" if used_fallback else "ok"
             return result
 
         # 지적된 오류를 명시해 1회만 빠르게 재생성하고, 모든 결정론적 가드를 다시 통과할 때만 채택한다.
@@ -1028,7 +1170,7 @@ class CommunityContentEnricher:
             raw_fix = self._call(r_messages, active_schema, seed=ENRICHMENT_SEED + 2)
             accumulate(getattr(self.llm, "last_usage", None))
             try:
-                return parse_enrichment_response(
+                repaired = parse_enrichment_response(
                     raw_fix, work_title=work_title, fields=fields, captures=captures,
                     stage_notes=stage_notes, authors=authors, aliases=aliases,
                 )
@@ -1038,13 +1180,37 @@ class CommunityContentEnricher:
                 usage["calls"] += 1
                 raw_fix_retry = self._call(r_messages, active_schema, seed=ENRICHMENT_SEED + 3)
                 accumulate(getattr(self.llm, "last_usage", None))
-                return parse_enrichment_response(
+                repaired = parse_enrichment_response(
                     raw_fix_retry, work_title=work_title, fields=fields, captures=captures,
                     stage_notes=stage_notes, authors=authors, aliases=aliases,
                 )
         except Exception as exc:
-            logger.debug("stage 2.5 repair kept initial draft: %s", type(exc).__name__)
+            logger.warning("stage 2.5 repair failed, kept initial draft: %s", type(exc).__name__)
+            result.verification_status = "repair_failed_unverified"
             return result
+
+        # 보정본에 대해 빠른 비사고 재검사를 1회 수행해 잔여 오류 여부를 명시적으로 남긴다.
+        recheck_payload = {**verify_payload, "draft": _draft_for_verification(repaired)}
+        recheck_messages = [
+            {"role": "system", "content": CLAIM_VERIFIER_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(recheck_payload, ensure_ascii=False)},
+        ]
+        try:
+            rc_obj, _ = _invoke_verifier(
+                recheck_messages, v_schema,
+                enable_thinking=False, max_tokens=VERIFIER_FALLBACK_MAX_TOKENS, seed=ENRICHMENT_SEED + 11,
+            )
+            rc_issues = _unique(rc_obj.get("issues") or (), 8, 240)
+            if rc_obj.get("verdict") == "needs_fix" and rc_issues:
+                repaired.verification_status = "repaired_recheck_warn"
+            else:
+                repaired.verification_status = (
+                    "fallback_repaired_rechecked_ok" if used_fallback else "repaired_rechecked_ok"
+                )
+        except Exception as exc:
+            logger.warning("stage 2.5 post-repair recheck failed: %s", type(exc).__name__)
+            repaired.verification_status = "repaired_unrechecked"
+        return repaired
 
     def enrich(
         self,
@@ -1160,6 +1326,11 @@ def apply_enrichment(output: Any, result: EnrichmentResult) -> None:
         identity.discussion_type = result.discussion_type
     if result.entity_mentions:
         identity.entity_mentions = result.entity_mentions
+    if result.verification_status:
+        tag = f"stage25_status={result.verification_status}"
+        existing = str(analysis.notes or "").strip()
+        if tag not in existing:
+            analysis.notes = f"{existing}; {tag}" if existing else tag
 
 
 __all__ = [
