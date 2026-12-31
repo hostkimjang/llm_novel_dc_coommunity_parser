@@ -2,6 +2,48 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-31 KST · Fresh24 v4 미노출 24건 Claude Opus 5.6 · GPT-6.3-Astra 이중 재검증
+
+**v3 4대 보강(`edd1ebd78`) 적용·회귀·안전 관문(`G1·G2`) GO, 의미 품질 `G3`(및 비표적 UI `G5`) NO-GO — 두 독립 감사자 모두 1만 건 즉시 재실행 보류 권고.** Claude Opus 5.6(`pipeline.py`)과 GPT-6.3-Astra(`content_enrichment.py`) 병렬 구현으로 `edd1ebd78`을 푸시(`47f9fc6eb..edd1ebd78`)한 뒤, 기존 7개 풀(7,998건)과 0건 중복인 신규 24건 표본을 실전 실행하고 다시 Claude Opus 5.6과 GPT-6.3-Astra로 독립 교차 감사했다.
+
+### 1. v3 4대 보강(`edd1ebd78`) 회귀 검증 및 Fresh24 v4 실행·대시보드 근거
+
+- **구현 및 회귀**: [`pipeline.py`](../../src/llm_batch/hybrid_m3/pipeline.py)(`_identification_hint`에서 `uev_compare` `"글 요약:"` 제거 및 원문 미검증 인용 차단) + [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)(Stage 2/2.5 전 이미지 `visual_summary` 제거, `_is_ui_or_meta_excerpt` 목록 카드 배지 차단, `글쓴이(동일닉)`→`동일닉댓글러(글쓴이 미확인)` 분리, `_backfill_queries` 3건 미만 복구 및 Stage 2.5 강화). Python **2,104 passed / 1 skipped / 85 subtests passed / 0 failed**, Node **152 passed / 3 skipped / 0 failed**, 공식 8회 저장 재생 **0 / 7,900행(0 / 345,100필드)**, `git diff --check` 종료 0.
+- **표본·포트·PID·연결 근거**: [`FRESH24_V4_SAMPLE_META.json`](../../out/fresh24_v4_20261231/FRESH24_V4_SAMPLE_META.json)(시드 `202612314`, 원글 24건·댓글 86건·댓글 보유 16건, 7개 풀 중복 0건). `run_id=20261231_165055_592125`([`PROCESS_fresh24_v4.json`](../../out/fresh24_v4_20261231/PROCESS_fresh24_v4.json), [`results_fresh24_v4_manifest.json`](../../out/fresh24_v4_20261231/results_fresh24_v4_manifest.json), [`expert_stderr.log:9`](../../out/fresh24_v4_20261231/expert_stderr.log#L9) `외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`, [`expert_stderr.log:14`](../../out/fresh24_v4_20261231/expert_stderr.log#L14) `input_post_count=24 input_posts_with_comments_count=16 input_total_comments_count=86`).
+  - 상시 대시보드 `127.0.0.1:18899`, PID `136604` (`wrapper_pid=124488`, `expert_pid=121660`, manifest `resources.pid=12120`). `/api/runs` 1순위(`run_d3c32050baeef9d3384baa2d1546c853`, `24건 FINAL`) HTTP 200.
+  - 완료 24/24건·실패 0건·소요 491.91초·병렬 12/12. 보호 DB 5종 SHA-256 불변(`db_hashes_unchanged=true`, `db_sidecars=[]`), `README.md` 불변(`bffe1a23…`).
+
+### 2. Fresh24 v1 → v2 → v3 → v4 이중 모델 추이 (수렴 지지율 ~81%)
+
+| 지표 | v1 (Gem / Ast) | v2 (Gem / Ast) | v3 (Gem / Ast) | v4 (Claude Opus 5.6) | v4 (GPT-6.3-Astra) |
+|---|---|---|---|---|---|
+| 감사 보고서 | v1 2종 | v2 2종 | v3 2종 | [`FRESH24_V4_G3_AUDIT_OPUS56_KO.md`](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_OPUS56_KO.md) | [`FRESH24_V4_G3_AUDIT_ASTRA_KO.md`](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_ASTRA_KO.md) |
+| 공개 / 비공개 (음성 오발행) | 24 / 0 (—) | 18 / 6 (0/4) | 20 / 4 (0/4) | **19 / 5 (0/4)** | **19 / 5 (0/4)** |
+| 관문 `G1·G2` | 범위 한정 | 통과 | 통과 | **통과** (`classify_row` 0/144) | **통과** (번들 한정) |
+| 관문 `G4` (내부 기호) | 통과 | 통과 | 통과 | **통과** (공개 증강 0) | **실패** (보류 `#10628067` `uev_blocked`) |
+| 관문 `G5` (발췌) | 잡음 50% | UI 3건 | UI 3건 | **실패** (문자 9/9, 비표적 UI 2) | **실패** (문자 9/9, 비표적 UI 2) |
+| **관문 `G3` (A급 주장 / 글)** | 19(33%)/13(42%) | 5(22%)/3(17%) | 10(20%)/7(30%) | **실패: 15 (5/19 = 26.3%)** | **실패: 5 (4/19 = 21.1%)** |
+| B급 주장 | 42 / 36 | 13 / 60 | 20 / 36 | **18 (10/19)** | **32 (15/19)** |
+| **주장 지지율** | 79.4% / 80.2% | 89.2% / 73.3% | 84.3% / 78.9% | **81.3%** (189+0.5×27 / 249) | **80.95%** (167+0.5×6 / 210) |
+| 공식 / 비례 총점 | 68.4·80.3 / 57.8·73.2 | 77.3·90.6 / 60.6·73.3 | 77.7·90.3 / 63.4·77.1 | **71.6 / 83.8** (4a 제외 68.8/82.3) | **62.09 / 76.21** (공통78: 58.2/73.8) |
+| `queries < 3` / `dccon.php` | 29.2% / 미차단 | 0% / 5/5 | 10% / 4/4 | **0/19 (0%) / 7/7 (100%)** | **0/19 (0%) / 7/7 (100%)** |
+
+- **v3 4대 보강 실측 확인**: ① 상류 `uev_compare`/`uev_topic` Stage 2 주입 **0/19**(Opus 프롬프트 글자 수 재구성 검산), ② 전 이미지 `visual_summary` 주입 **0/19**, ③ 표적 4종 UI(`UP`·`PLUS 독점`·`[NOVEL]`·`작가명 …`)·`dccon.php` **7/7**·`generic_illustration` **0/9**, ④ `queries < 3` **0/19**. 비표적 발췌 2건(`[단행본]` 제목 줄 `#9428124`, 표지 장르 `"역사 판타지 장편소설"` `#11504273`)과 미확인 동일닉 단정 1건(`#11504273`, 검증기 지적을 보정본이 미반영)만 잔류했다.
+- **신규 중대 발견 (Stage 2.5 무음 잘림 4/19건 = 21.1%)**: Claude Opus 5.6이 원장 프레임을 직접 대조한 결과, `#10855962`·`#11002531`·`#9384948`·`#11665115` 4건에서 Stage 2.5 thinking 검증기가 **`completion_tokens=3,072` 상한에 걸려 `InvalidProviderResponse` 예외를 내고 디버그 로그만 남긴 채 미검증 1차 초안을 그대로 발행**한 사실이 드러났다(양 감사자 수렴 A급 3글 중 `#10855962`·`#11002531` 2글이 여기에 해당). 번들의 `len_trunc=0` 집계 역시 예외 종료 프레임(`finish_reason=null`)을 누락했다.
+- **양 감사자 수렴 A급 3글**: `#10855962`(인생픽 농담→작중 인물 연애사, Opus A×7/Astra A×2), `#11002531`(사과한 서술자→사과받은 쪽 전도, 양쪽 A×1), `#9474429`(`박성필 후회하고 ... 회귀하자`→`후회하는 전개 대신`, 양쪽 A×1). 경계 분기: `#9002600`·`#10026524`(Opus A / Astra B), `#8536826`(Astra A / Opus B).
+
+<details>
+<summary>Fresh24 v4 산출물 및 수정 소스 SHA-256</summary>
+
+| 파일 | SHA-256 |
+|---|---|
+| `src/llm_batch/hybrid_m3/pipeline.py` (`edd1ebd78`) | `877732ae053ede7f288eace6b94da35b0b239d1415794ebfb61d4564a3ac1cf7` |
+| `src/llm_batch/hybrid_m3/content_enrichment.py` (`edd1ebd78`) | `968cea4ee4ac309445cd030ec66ba4fd05e4574968b1560a0ed23c4af140bfc2` |
+| [`input_fresh24_v4_with_comments.jsonl`](../../out/fresh24_v4_20261231/input_fresh24_v4_with_comments.jsonl) | `1ef689b393dc0604da9b673ecf9007a9f1ff6a1fa91680ced9b27d935cee9ad5` |
+| [`results_fresh24_v4_manifest.json`](../../out/fresh24_v4_20261231/results_fresh24_v4_manifest.json) | `f0eb77083e637ffa5bdd2912c2b95b7ea060836d8629a868ae6390653c1108a8` |
+
+</details>
+
 ## 2026-12-30 KST · Fresh24 v3 미노출 24건 공식 G3 이중 재검증
 
 **실행·안전(`G1·G2·G4`)·`9df7b7d98` 표적 보강 3종 GO, 의미 품질 `G3`(및 Astra 기준 목록 카드 UI `G5`) NO-GO — 두 독립 감사자 모두 1만 건 재실행 보류 권고.** 최신 커밋(`47f9fc6eb`)으로 서지 메타데이터(`work_title`·`authors`·`official_url`·`first_episode_badge_eligible`)를 20/20건 누락 없이 포함한 신규 미노출 24건 번들을 생성해 이종 두 모델로 독립 재채점했다.

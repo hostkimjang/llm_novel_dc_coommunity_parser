@@ -2,6 +2,15 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2026-12-31 KST · Fresh24 v4 이중 재검증과 다음 전략 결정
+
+- [x] Claude Opus 5.6(`pipeline.py`) + GPT-6.3-Astra(`content_enrichment.py`) 병렬 구현으로 v3 4대 원인 보강(`edd1ebd78`)을 완료하고 Python **2,104 passed**, Node **152 passed**, 공식 8회 저장 재생 **0/7,900행** 확인 후 `origin/main`에 푸시(`47f9fc6eb..edd1ebd78`)했다.
+- [x] 기존 7개 풀(7,998건)과 0건 중복인 [Fresh24 v4 미노출 24건 표본](../../out/fresh24_v4_20261231/FRESH24_V4_SAMPLE_META.json)(댓글 86건, 음성 대조군 4건 포함)을 `run_id=20261231_165055_592125`로 완주했다(491.91초, 병렬 12/12, 대시보드 `127.0.0.1:18899` PID `136604` [`PROCESS_fresh24_v4.json`](../../out/fresh24_v4_20261231/PROCESS_fresh24_v4.json), `G1·G2`·`dccon.php` 7/7·`queries<3` 0/19·`uev_compare`/`visual_summary` 0/19 차단 확인, 보호 DB 5종 SHA-256 불변·사이드카 0개).
+- [x] Claude Opus 5.6([보고서](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_OPUS56_KO.md), 지지율 81.3%, 공식 71.6/비례 83.8, A급 15/5글)과 GPT-6.3-Astra([보고서](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_ASTRA_KO.md), 지지율 80.95%, 공식 62.09/비례 76.21, A급 5/4글) 동시 독립 감사를 마쳤다. 두 모델 모두 **NO-GO(1만 건 보류 권고)** 로 수렴했다.
+- [ ] **Stage 2.5 3,072토큰 무음 잘림(`InvalidProviderResponse`, 4/19건) 수정** · 검증기 토큰 한도 상향/재시도·검증 상태 필드(`stage25_status`) 명시 기록·잘림 시 미검증 초안 무음 발행 차단.
+- [ ] **보정본 재검사 및 비표적 UI 2종 보강** · `[단행본]` 제목 줄(`#9428124`)·표지 장르(`#11504273`) 발췌 차단, 미확인 동일닉 단정(`#11504273`) 코드 가드, `_fix_rationale_channels` `"본문과 본문에서"` 중복 방지.
+- [ ] **Stage 2 모델 전략 및 1만 건 투입 방향 결정** · 4회 연속 단일 26B 모델(`Gemma-4-26B-NVFP4`) 지지율 ~81% 정체 확인에 따라 ① 무음 잘림 패치 후 재검증 / ② Stage 2·2.5만 상위 추론 모델 분리(엄격 W09 ≥95%·0-A 목표) / ③ 원문+증강 하이브리드 색인 조건부 1만 건 투입 중 사용자 결정.
+
 ## 2026-12-30 KST · Fresh24 v3 이중 재검증과 1만 건 전 필수 보강
 
 - [x] 기존 8회 원장·카나리·Fresh24 v1/v2·Verify15와 0건 중복인 [Fresh24 v3 미노출 24건 표본](../../out/fresh24_v3_20261230/FRESH24_V3_SAMPLE_META.json)(댓글 91건, 음성 대조군 4건 포함)을 최신 코드(`47f9fc6eb`)로 완주했다(`run_id=20261230_035416_221842`, 506.85초, 병렬 12/12, 대시보드 `127.0.0.1:18899` PID `136604` [`PROCESS_fresh24_v3.json`](../../out/fresh24_v3_20261230/PROCESS_fresh24_v3.json), 서지 메타데이터 20/20 완비, `G1·G2·G4`·`dccon.php` 4/4·`9df7b7d98` 표적 3종 전부 통과, 보호 DB 5종 SHA-256 불변·사이드카 0개).
