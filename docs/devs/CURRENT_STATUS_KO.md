@@ -1,5 +1,14 @@
 # 현재 상태와 남은 작업
 
+## 2027-01-01 KST · 1안 신뢰성·가드 패치 푸시 및 1만 건 v3 실전 실행 중
+
+**Fresh24 v4에서 발견된 Stage 2.5 무음 잘림·비표적 UI·중복 채널·미확인 동일닉 오귀속을 수정(`5ac22a7d8`)해 `origin/main`에 푸시(`edd1ebd78..5ac22a7d8`)했고, 사용자 승인(`1안 3안`)에 따라 댓글 포함 1만 건 v3 실전 실행을 대시보드 `127.0.0.1:18899` 연동으로 기동했다(진행 중).** 이번 1만 건 v3 결과는 Pickvel 하이브리드 검색(원문·댓글·OCR + Stage 2/2.5 `vector_document` + `stage25_status`)을 위한 실험적 증강 데이터이며, 엄격한 W09 `G3` GO를 주장하지 않는다. [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 기존과 같이 텍스트 전용 Wave 50 기준선에 한정된다.
+
+- **[1안 신뢰성·가드 패치(`5ac22a7d8`)](VERIFICATION_RESULTS.md#2027-01-01-kst--1안-신뢰성가드-패치-및-1만-건-v3-실전-착수)** · [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)에서 ① `VERIFIER_MAX_TOKENS`를 `3072→5120`으로 상향하고 thinking 검증기 실패·잘림 시 비사고 폴백(`enable_thinking=False`, `1024`) 재시도와 보정본 1회 비사고 재검사 및 `analysis.notes`의 `stage25_status=...` 명시 기록(미검증 무음 발행 차단), ② `[단행본]` 제목 카드(`#9428124`)·표지 장르 부제(`#11504273`) 발췌 차단, ③ `_fix_rationale_channels` 중복 채널(`본문과 본문에서` `#10026524`) 정리, ④ `_guard_unverified_op_attribution` 동일닉 미확인 댓글 전용 근거의 `글쓴이` 오귀속 교정(`#11504273`)을 반영했다. 회귀 검증에서 Python **2,701 passed / 1 skipped / 85 subtests passed / 0 failed**, Node **152 passed / 3 skipped / 0 failed**, 공식 8회 저장 재생 **0/7,900행(0/345,100필드)**, 보호 DB 5종 SHA-256 불변·사이드카 0개, `README.md` 불변(`bffe1a23…`)을 확인했다.
+- **[1만 건 v3 실전 기동·대시보드 18899 연결](VERIFICATION_RESULTS.md#2027-01-01-kst--1안-신뢰성가드-패치-및-1만-건-v3-실전-착수)** · `run_id=20270101_034756_023363`(입력 [`input_10000_with_comments.jsonl`](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl) 원글 10,000건·댓글 35,050건·댓글 보유 7,525건, 출력 `out/test_run_10000_v3_20270101/results_10000_v3.json`, `hybrid-m3`, 요청/실효 병렬 **12/12**, `VLM=ON`, `OCR=ON`, `M3_STAGE2_CLAIM_VERIFIER=1`, `M3_VERIFIER_MODE=unified_uev`, `LLM_HTTP_MAX_CONCURRENCY=2`, MCP 샤드 12/12 OK)을 기동했다. 상시 대시보드 `127.0.0.1:18899`(PID `136604`, `wrapper_pid=146780`, `expert_pid=55820`, `resources.pid=141976`) 포워딩 근거([`PROCESS_test10000_v3.json`](../../out/test_run_10000_v3_20270101/PROCESS_test10000_v3.json), [`expert_stderr.log:9`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L9), `/api/status` `batch_running=true`, 12 워커 활성·오류 0건)를 확인했다.
+
+[남은 과제](CHECKLIST.md#2027-01-01-kst--1안-신뢰성-패치-및-1만-건-v3-실전-실행)로 1만 건 v3 완료(예상 ~14–16시간) 후 `PROCESS_test10000_v3.json` 종료 지표·`stage25_status` 분포·보호 DB 사후 해시 확인, 1만 건 v2 대비 비교 및 표본 사후 점검, 그리고 엄격한 W09 `G3` 통과가 필요할 경우 Stage 2·2.5 상위 모델 분리 검토를 남긴다.
+
 ## 2026-12-31 KST · Fresh24 v4 미노출 24건 Claude·GPT 동시 재검증 및 1만 건 보류
 
 **v3 4대 보강(`edd1ebd78`)은 `origin/main`에 푸시 완료했고, 상류 메모·시각 요약·표적 UI 차단은 검증 통과했으나 Claude Opus 5.6과 GPT-6.3-Astra 모두 `G3` NO-GO(지지율 ~81%, A급 4~5글)로 1만 건 즉시 재실행 보류(HOLD)를 권고했다.** [Gate 5 승인](../../out/m4_frozen200_final_20261224/GATE5_FINAL_GRADUATION_RECORD_KO.md)은 텍스트 전용 Wave 50 기준선에 한정된다.

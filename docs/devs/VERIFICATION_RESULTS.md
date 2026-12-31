@@ -2,6 +2,39 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2027-01-01 KST · 1안 신뢰성·가드 패치 및 1만 건 v3 실전 착수
+
+**1안 패치(`5ac22a7d8`) 회귀·재생·원격 푸시 완료 및 1만 건 v3 실전 실행(`run_id=20270101_034756_023363`) 기동 확인(진행 중).** Fresh24 v4에서 드러난 Stage 2.5 무음 잘림(4/19건)·비표적 UI 2종·중복 채널·미확인 동일닉 오귀속을 코드로 보강한 뒤 `origin/main`에 푸시(`edd1ebd78..5ac22a7d8`)하고, 사용자 지시(`1안 3안`)에 따라 댓글 포함 1만 건 v3 배치를 상시 대시보드 `127.0.0.1:18899`에 연동해 시작했다.
+
+### 1. 1안 패치(`5ac22a7d8`) 구현·회귀·재생 검증
+
+- **수정 범위**: [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)(SHA-256 `bd07faf2c4bb4821f934d7a5f6d40a71253a73e22702452c13f23a370587a4ff`) 및 [`test_hybrid_m3_vlm_and_augmentation.py`](../../tests/test_hybrid_m3_vlm_and_augmentation.py) (`models.py`·`pipeline.py`·`README.md` 미변경).
+  1. **Stage 2.5 신뢰성 보강**: `VERIFIER_MAX_TOKENS` `3072→5120` 상향, thinking 검증기 실패·잘림 시 비사고 폴백(`enable_thinking=False`, `VERIFIER_FALLBACK_MAX_TOKENS=1024`) 1회 재시도, `needs_fix` 보정본 1회 비사고 재검사, 및 `apply_enrichment()`에서 `analysis.notes`에 `stage25_status=<ok|fallback_nonthinking_ok|repaired_rechecked_ok|fallback_repaired_rechecked_ok|repaired_recheck_warn|repaired_unrechecked|repair_failed_unverified|unverified_error|skipped_low_risk>` 명시 기록(실패 시 `logger.warning`).
+  2. **비표적 발췌 2종 차단**: `_EDITION_TAG_RE`(`[(단행본|연재|완결|독점|개정판|합본|외전 포함|무삭제|19금|15금|완)]`) 제거 후 제목·작가 키 일치 시 차단(`#9428124`) + `_UI_ONLY_EXCERPT_RE`에 `장편소설`/`단편소설`/`역사(판타지)` 표지 부제 추가(`#11504273`).
+  3. **식별 근거 채널 중복 정리**: `_fix_rationale_channels` 말미에 같은 채널 중복 연결(`본문과 본문에서`, `글과 글에서` 등 `#10026524`) 축약.
+  4. **미확인 동일닉 OP 오귀속 가드**: `_guard_unverified_op_attribution`으로 `글쓴이(동일닉)` 댓글만 있는 글에서 댓글 전용 근거 문장 또는 `"글쓴이는 댓글에서"` 표현을 `"한 댓글 작성자는 ..."`으로 결정론 교정(`#11504273`, 본문 발언·`글쓴이(확인)` 보존).
+- **자동 검증 결과**:
+  - `py_compile`: 2개 파일 오류 0건.
+  - Python `pytest` (`test_hybrid_m3_vlm_and_augmentation.py`, Wave 32/48/49/50, 대시보드 3종, `test_expert_main_input_loader.py`): **2,701 passed, 1 skipped, 85 subtests passed, 0 failed** (32.10초).
+  - 공식 8회차 저장본 재생(`verify_8run_replay.py`, W44–W50 + M4): **7,900행 / 345,100필드 차이 0건**.
+  - Node `tests/*.test.cjs` 5개 파일: **152 passed, 0 failed, 3 skipped**.
+  - `git diff --check`: 종료 0. 보호 DB 5종 SHA-256 전부 일치·SQLite 사이드카 0개, `README.md` SHA-256 `bffe1a230812cdb9954700dd2037a4c5b9f84e2bf3bcca0752f664974ec86192` 불변.
+
+### 2. 1만 건 v3 실전 실행 착수 및 대시보드 18899 연결 근거 (진행 중)
+
+- **실행 식별·인프라·포트·PID**:
+  - `run_id=20270101_034756_023363`, `git_head=5ac22a7d810f227fc6a8b5bdf778eeed4d590251`, 시작 시각 `2026-12-31T18:47:53Z` (`2027-01-01 03:47:53 KST`).
+  - 입력: [`input_10000_with_comments.jsonl`](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl) (원글 **10,000건**, 댓글 보유 **7,525건**, 총 댓글 **35,050건**, 이미지 포함 **5,277건**).
+  - 출력: `out/test_run_10000_v3_20270101/results_10000_v3.json` (실험적 Pickvel 하이브리드 색인용: 원문·댓글·OCR + Stage 2/2.5 `vector_document` + `stage25_status` 동시 보존, W09 `G3` GO 미주장).
+  - 상시 대시보드: **`http://127.0.0.1:18899`** (`standalone=true`, **`dashboard_pid=136604`**, `/api/health` HTTP 200).
+  - 실행 프로세스: `wrapper_pid=146780`, `expert_pid=55820`, `resources.pid=141976`, 요청/실효 병렬 **12/12**, `LLM_HTTP_MAX_CONCURRENCY=2`, `M3_VERIFIER_MODE=unified_uev`, `M3_STAGE2_CLAIM_VERIFIER=1`, `VLM=True`, `OCR=True`, `content_enrichment=True`, MCP 샤드 `3333..3344` **12/12 OK**.
+- **연결 로그 근거**:
+  - [`PROCESS_test10000_v3.json`](../../out/test_run_10000_v3_20270101/PROCESS_test10000_v3.json) (`status="RUNNING"`, 보호 DB 5종 `pre_db_hashes` 기록).
+  - [`expert_stderr.log:9`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L9): `[expert_main] 외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899 (내장 대시보드 생략)`.
+  - [`expert_stderr.log:14`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L14): `[expert_main] input_post_count=10000 input_posts_with_comments_count=7525 input_total_comments_count=35050`.
+  - [`expert_stderr.log:39`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L39): `[expert_main] 검색 서버 헬스체크 완료: ok=12/12 (checked=12, required_ok=12)`.
+  - `/api/status` 실시간 확인: `batch_running=true`, `total_posts=10000`, `parallel_count=12`, W0–W11 활성·LLM 스트리밍 동작·오류 0건.
+
 ## 2026-12-31 KST · Fresh24 v4 미노출 24건 Claude Opus 5.6 · GPT-6.3-Astra 이중 재검증
 
 **v3 4대 보강(`edd1ebd78`) 적용·회귀·안전 관문(`G1·G2`) GO, 의미 품질 `G3`(및 비표적 UI `G5`) NO-GO — 두 독립 감사자 모두 1만 건 즉시 재실행 보류 권고.** Claude Opus 5.6(`pipeline.py`)과 GPT-6.3-Astra(`content_enrichment.py`) 병렬 구현으로 `edd1ebd78`을 푸시(`47f9fc6eb..edd1ebd78`)한 뒤, 기존 7개 풀(7,998건)과 0건 중복인 신규 24건 표본을 실전 실행하고 다시 Claude Opus 5.6과 GPT-6.3-Astra로 독립 교차 감사했다.

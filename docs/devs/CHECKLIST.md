@@ -2,14 +2,21 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
+## 2027-01-01 KST · 1안 신뢰성 패치 및 1만 건 v3 실전 실행
+
+- [x] **1안 신뢰성·UI·채널·화자 가드 패치 구현 및 푸시(`5ac22a7d8`)** · [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)에 `VERIFIER_MAX_TOKENS=5120`, thinking 잘림 시 비사고 폴백(`1024`) 재시도, 보정본 1회 비사고 재검사, `analysis.notes`의 `stage25_status=...` 명시 기록, `[단행본]`/표지 장르 부제 발췌 차단, `_fix_rationale_channels` 중복 채널 축약, `_guard_unverified_op_attribution` 동일닉 미확인 오귀속 교정을 반영하고 Python **2,701 passed**(하위 85건 포함), Node **152 passed**, 공식 8회 저장 재생 **0/7,900행**, 보호 DB 5종·`README.md` 불변 확인 후 `origin/main`에 푸시(`edd1ebd78..5ac22a7d8`)했다.
+- [x] **1만 건 v3 실전 실행 기동 및 대시보드 18899 연결 검증** · `run_id=20270101_034756_023363`(입력 10,000건·댓글 35,050건, `hybrid-m3`, 병렬 12/12, VLM/OCR ON, Stage 2.5 ON, MCP 12/12 OK)을 상시 대시보드 `127.0.0.1:18899`(PID `136604`, `wrapper_pid=146780`, `expert_pid=55820`, `resources.pid=141976`) 포워딩으로 기동하고 [`PROCESS_test10000_v3.json`](../../out/test_run_10000_v3_20270101/PROCESS_test10000_v3.json)·[`expert_stderr.log:9`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L9)·`/api/status` 정상 처리를 확인했다.
+- [ ] **1만 건 v3 완료 후 사후 검증 및 문서 갱신** · 완료(예상 ~14–16시간) 후 `PROCESS_test10000_v3.json`의 `returncode=0`·`db_hashes_unchanged=true`·`db_sidecars=[]` 확인, 1만 건 v2 대비 발행·VLM(`dccon.php` 절감)·`stage25_status` 분포(무음 잘림 0건 여부) 집계, 및 대시보드 `18899` 이력 API 조회 검증.
+- [ ] **Pickvel 하이브리드 색인 품질 점검 및 필요 시 상위 모델 분리 검토** · 1만 건 v3 완료 결과에서 `stage25_status`별 표본 점검을 수행하고, 엄격한 W09 `G3`(지지율 ≥95%·A급 0건) 달성이 필요하면 Stage 2·2.5만 상위 추론 모델로 분리하는 2안을 검토한다.
+
 ## 2026-12-31 KST · Fresh24 v4 이중 재검증과 다음 전략 결정
 
 - [x] Claude Opus 5.6(`pipeline.py`) + GPT-6.3-Astra(`content_enrichment.py`) 병렬 구현으로 v3 4대 원인 보강(`edd1ebd78`)을 완료하고 Python **2,104 passed**, Node **152 passed**, 공식 8회 저장 재생 **0/7,900행** 확인 후 `origin/main`에 푸시(`47f9fc6eb..edd1ebd78`)했다.
 - [x] 기존 7개 풀(7,998건)과 0건 중복인 [Fresh24 v4 미노출 24건 표본](../../out/fresh24_v4_20261231/FRESH24_V4_SAMPLE_META.json)(댓글 86건, 음성 대조군 4건 포함)을 `run_id=20261231_165055_592125`로 완주했다(491.91초, 병렬 12/12, 대시보드 `127.0.0.1:18899` PID `136604` [`PROCESS_fresh24_v4.json`](../../out/fresh24_v4_20261231/PROCESS_fresh24_v4.json), `G1·G2`·`dccon.php` 7/7·`queries<3` 0/19·`uev_compare`/`visual_summary` 0/19 차단 확인, 보호 DB 5종 SHA-256 불변·사이드카 0개).
 - [x] Claude Opus 5.6([보고서](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_OPUS56_KO.md), 지지율 81.3%, 공식 71.6/비례 83.8, A급 15/5글)과 GPT-6.3-Astra([보고서](../../out/fresh24_v4_20261231/audit/FRESH24_V4_G3_AUDIT_ASTRA_KO.md), 지지율 80.95%, 공식 62.09/비례 76.21, A급 5/4글) 동시 독립 감사를 마쳤다. 두 모델 모두 **NO-GO(1만 건 보류 권고)** 로 수렴했다.
-- [ ] **Stage 2.5 3,072토큰 무음 잘림(`InvalidProviderResponse`, 4/19건) 수정** · 검증기 토큰 한도 상향/재시도·검증 상태 필드(`stage25_status`) 명시 기록·잘림 시 미검증 초안 무음 발행 차단.
-- [ ] **보정본 재검사 및 비표적 UI 2종 보강** · `[단행본]` 제목 줄(`#9428124`)·표지 장르(`#11504273`) 발췌 차단, 미확인 동일닉 단정(`#11504273`) 코드 가드, `_fix_rationale_channels` `"본문과 본문에서"` 중복 방지.
-- [ ] **Stage 2 모델 전략 및 1만 건 투입 방향 결정** · 4회 연속 단일 26B 모델(`Gemma-4-26B-NVFP4`) 지지율 ~81% 정체 확인에 따라 ① 무음 잘림 패치 후 재검증 / ② Stage 2·2.5만 상위 추론 모델 분리(엄격 W09 ≥95%·0-A 목표) / ③ 원문+증강 하이브리드 색인 조건부 1만 건 투입 중 사용자 결정.
+- [x] **Stage 2.5 3,072토큰 무음 잘림(`InvalidProviderResponse`, 4/19건) 수정** · `5ac22a7d8`에서 `VERIFIER_MAX_TOKENS=5120`, 비사고 폴백(`1024`) 재시도, `stage25_status` 명시 기록으로 해소했다.
+- [x] **보정본 재검사 및 비표적 UI 2종 보강** · `5ac22a7d8`에서 보정본 1회 비사고 재검사, `[단행본]`/표지 장르 발췌 차단, 미확인 동일닉 오귀속 가드, `_fix_rationale_channels` 중복 채널 정리를 반영했다.
+- [x] **Stage 2 모델 전략 및 1만 건 투입 방향 결정** · 사용자 결정(`1안 3안`)에 따라 1안 패치 적용·푸시 후 원문+증강 하이브리드 색인 조건부 1만 건 v3 실전 실행을 착수했다.
 
 ## 2026-12-30 KST · Fresh24 v3 이중 재검증과 1만 건 전 필수 보강
 
