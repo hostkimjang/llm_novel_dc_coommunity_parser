@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..domain.models import CommunityAugmentation, EntityMention, SentimentProfile
 from .catalog import GENERIC_ENTITY_NAMES, norm_compact
@@ -38,6 +38,7 @@ STORY_ELEMENTS_MAX = 16
 CHARACTERS_MAX = 12
 CHARACTER_NOTES_MAX = 12
 HIGHLIGHTS_MAX = 8
+SEARCH_QUERIES_MIN = 3
 SEARCH_QUERIES_MAX = 6
 TITLED_QUERIES_MAX = 2
 MICRO_TAGS_MAX = 10
@@ -125,14 +126,13 @@ CLAIM_VERIFIER_SCHEMA: Dict[str, Any] = _object({
     "issues": _strings(8, 240),
 })
 
-CLAIM_VERIFIER_SYSTEM_PROMPT = """너는 웹소설 커뮤니티 증강 초안(draft)을 원문(post, captures)과 대조해 명백한 사실 오류만 잡아내는 검증기다.
+CLAIM_VERIFIER_SYSTEM_PROMPT = """웹소설 커뮤니티 증강 초안(draft)을 원문(post, captures의 ocr_text)과 대조하라.
 생각은 3문장 이내로 짧게 끝내고 즉시 JSON만 출력하라. 원문에 없는 외부 지식은 금지한다.
-아래 5가지 오류만 집중 점검한다:
-1. 극성·부정 반전: 비판·하차 이유를 칭찬·예측 가능으로, 부정을 긍정으로 뒤집었는가?
-2. 행위자·대상·주어 전도: 생략된 주어(주인공)나 1인칭('나')의 행동을 다른 인물에게 돌렸는가? 'A와 사귀고 B가 꼬신다'를 A↔B 관계로 잘못 이었는가? 속마음·독백을 실제 발화로 바꿨는가? '자기 좋아하던 여자'(여자가 주체)를 반대로 썼는가?
-3. 농담·아재개그·질문·추측의 사실화: 동전→지폐 같은 말장난·웃음(장하하·ㅋㅋ), 질문('~임?'), 희망을 실제 차기작·확정 사건처럼 썼는가?
-4. 날조된 타작품명·인물·호칭: 구어 어미('수도잔데')나 글에 나온 약칭('검머대' 등)을 원문에 없는 타작품 풀네임으로 날조·확장했거나, 작품 약칭이나 신체 부위·비속어·성적 은어·사물(일반 명사)을 등장인물로 넣었거나, 원문에 없는 '주인공' 호칭·공식 제목 전용 단어를 보탰는가?
-5. 질의 오염·부족: 위 오류가 natural_search_queries에 들어갔거나, 원문 근거가 충분한데도 서로 다른 서술형 질의가 3개 미만인가?
+1. 비판·하차 이유를 칭찬으로, 부정을 긍정으로 뒤집었는가?
+2. 생략된 주어·1인칭·관계('A와 사귀고 B가 꼬신다', '자기 좋아하던 여자')를 바꾸거나 독백을 발화로 썼는가? OCR에서 'X가 말했다'와 '…….'의 발화자·침묵 주체를 대조하라. Q&A는 정보 전달 방향을 확인하라('A가 대화하고 알려줬다'에서 A의 정보를 A에게 알려준 것으로 오독 금지). 선호 취향을 본인 외모로, 아이템 가격을 사용 조건으로 바꾸지 마라. 동일닉 댓글을 글쓴이 발언으로 단정하지 마라(identification_rationale의 post.author_title_answer 인용만 예외).
+3. 말장난(동전→지폐)·웃음·질문·추측을 확정 사건으로 썼는가? 독자의 재독 농담·희망('기억 잃고 무한회귀해서 다시 보고 싶다', '~했으면 좋겠다')을 작품 설정·장르·질의로 옮기거나 댓글 하나의 비판을 '호불호가 갈린다'로 과장하지 마라.
+4. 구어 어미나 약칭을 타작품명으로 확장하거나 약칭·신체 부위·은어·사물을 인물로 썼는가? 근거 없는 '주인공' 호칭·공식 제목에만 있는 단어를 보탰는가? "X의 이름에 'Y'가 들어간다"면 실제 글자가 일치하는지 확인하라.
+5. natural_search_queries에도 위 오류가 없는지 점검하라. 서로 다른 서술형 질의가 3개 미만이고 원문에 보충 근거가 있으면 반드시 verdict="needs_fix"로 판정하고 issues에 원문에 근거한 추가 서술형 질의를 제안하라.
 
 명백한 오류가 없으면 verdict="ok", issues=[]를 출력한다.
 오류가 하나라도 있으면 verdict="needs_fix"와 함께 어떤 필드를 어떻게 고쳐야 하는지 한국어 1문장씩 issues에 적는다."""
@@ -152,7 +152,7 @@ def _needs_claim_verification(
     if (aug.scene_or_dialogue_summary or aug.captured_excerpt_highlights
             or aug.community_reputation_summary or aug.character_notes):
         return True
-    if len(aug.natural_search_queries) < 3:
+    if result.queries_backfilled or len(aug.natural_search_queries) < SEARCH_QUERIES_MIN:
         return True
     blob = "\n".join(str(fields.get(k) or "") for k in ("title", "body", "comments"))
     if len(blob.strip()) >= 20 and _HIGH_RISK_TEXT_CUE_RE.search(blob):
@@ -180,13 +180,13 @@ COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(�
 글이 다루는 작품은 confirmed_work로 주어진다. 작품을 다시 판정하거나 바꾸지 않는다.
 
 근거 규칙 (가장 중요하다. 분량이나 개수를 채우는 것보다 항상 먼저다)
-- post(제목·본문·댓글)와 captures(이미지에서 옮긴 글자와 장면 설명)에 적힌 내용만 사실로 쓴다.
+- post(제목·본문·댓글)와 captures(이미지에서 옮긴 글자 ocr_text)에 적힌 내용만 사실로 쓴다. 이미지에서 글자로 확인되지 않는 장면·외모·행동은 추측하지 않는다.
 - 공식 소개·원작 지식·태그를 기억에서 보태지 않는다. 장르 통념이나 추측으로 빈칸을 채우지도 않는다. 글에 없는 '주인공'이라는 호칭, 장르명(현대 판타지, 무협 등), 직업, 배경을 작품 제목이나 기억에서 끌어오지 않는다. '~인 것 같다'는 말을 사실로 단정하지 않는다.
 - 근거 없는 항목은 빈 배열이나 null로 둔다. 짧은 글이면 결과도 짧아야 한다.
 - 이 지시문에 나오는 예문의 작품·인물·소재는 형식을 보여 주려고 지어낸 것이다. 결과에 옮기지 않는다.
 - confirmed_work의 aliases, official_url, identification_hint는 글의 약칭이나 URL이 이 작품을 가리키는지 확인할 때만 쓴다. 글에 없는 별칭이나 URL을 글에 있는 것처럼 쓰지 않는다. 거기에만 있는 소재·장르·인물은 어떤 필드에도 옮기지 않는다.
-- 댓글 앞 대괄호는 댓글 번호와 화자 태그다. `글쓴이(확인)`과 `글쓴이(동일닉)`은 모두 이 글의 글쓴이다. 제목을 묻는 댓글에 글쓴이가 답했거나 설정을 보충했으면 그 내용을 글쓴이의 직접 발언으로 반영하고, 댓글 참여자의 의견과 글쓴이 발언을 섞지 않는다.
-- post에 author_title_answer가 있으면 제목을 묻는 댓글에 글쓴이가 남긴 답이다. 작품명이나 약칭이 들어 있으면 identification_rationale에서 글쓴이의 답으로 인용한다.
+- 댓글 앞 대괄호는 댓글 번호와 화자 태그다. 오직 `글쓴이(확인)`만 검증된 글쓴이의 직접 발언으로 반영한다. 댓글 참여자의 의견과 글쓴이 발언을 섞지 않는다.
+- `동일닉댓글러(글쓴이 미확인)`과 `글쓴이(동일닉)`은 닉네임만 같고 계정이 미검증된 댓글이다. 절대로 글쓴이가 댓글에서 말했다거나 주장했다고 단정하지 말고 '한 댓글 작성자'로만 기술한다. 예외로 post.author_title_answer에 담긴 제목 답변만 identification_rationale에서 글쓴이의 답으로 인용할 수 있다.
 - 한 사람의 개인 감상을 '독자들은', '다수 반응'처럼 다수 평판으로 과장하지 않는다. 한 명의 말이면 글쓴이나 댓글 하나의 의견이라고 밝힌다. 의견이 갈리면 갈린 대로 쓴다. 농담과 반어는 사실로 옮기지 않는다.
 - 비교나 예시로 나온 다른 작품의 인물·무기·설정·평가를 이 작품의 것으로 쓰지 않는다. characters, character_notes, story_elements, natural_search_queries에는 절대 넣지 않는다. 댓글이나 본문에 나온 다른 작품의 약칭(예: '검머대')은 원문에 정식 제목이 적혀 있지 않으면 절대로 임의의 풀네임으로 확장해 쓰지 않는다. 주인공의 능력이나 처지를 남과 견주는 글에서 "그쪽 장인은 마법 등불이라도 있었지"처럼 견주려고 꺼낸 인물과 물건은 다른 작품의 것으로 본다. 그런 글에서는 이 작품 안에서 한 일이 적힌 인물만 넣고, 어느 작품의 것인지 분명하지 않으면 뺀다.
 - 부정 표현과 주어를 뒤집지 않는다. 글쓴이 개인의 태도("안 접는다", "못 보겠다")를 작품 속 전개로 바꾸지 않는다. 작품이 한 일이나 작품에 생긴 일(플랫폼 입점, 연재 재개 등)을 독자가 한 일로 바꾸지 않는다. 숫자·등급·단계는 원문에서 가리키던 대상에만 붙인다. 주어가 생략되어 누구 이야기인지 알 수 없으면 지어내지 말고 뺀다.
@@ -198,7 +198,7 @@ COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(�
   나쁜 예: "유리 장인과 의뢰인 관계 질문"
   좋은 예: "글쓴이는 유리 장인이 정체를 숨긴 의뢰인을 왜 계속 돕는지 묻는다. 한 댓글은 두 사람이 어릴 때 헤어진 남매라서 그렇다고 답한다."
 - 커뮤니티 은어와 줄임말은 뜻을 풀어 쓰고, 검색에 쓰이는 말이면 원래 표기를 괄호에 함께 적는다(예: 답답한 전개가 이어진다(고구마)).
-- c1, c2 같은 후보 번호, [C1], C2→C1 같은 댓글 번호, 글쓴이(동일닉), 댓글러A 같은 화자 태그, confirmed_work, aliases, author_title_answer 같은 입력 항목 이름은 어떤 필드에도 쓰지 않는다. 작품은 작품명으로, 사람은 글쓴이나 댓글 작성자로 부른다. '확정된 작품', '확정 작품', '후보 작품' 같은 작업 용어도 쓰지 않는다.
+- c1, c2 같은 후보 번호, [C1], C2→C1 같은 댓글 번호, 동일닉댓글러(글쓴이 미확인), 글쓴이(동일닉), 댓글러A 같은 화자 태그, confirmed_work, aliases, author_title_answer 같은 입력 항목 이름은 어떤 필드에도 쓰지 않는다. 작품은 작품명으로, 동일닉 댓글은 '한 댓글 작성자'로만 쓴다. '확정된 작품', '확정 작품', '후보 작품' 같은 작업 용어도 쓰지 않는다.
 - 같은 사실을 세 필드 이상에서 되풀이하지 않는다. 가장 알맞은 필드에 한 번 자세히 쓰고, 다른 필드에는 새로 더할 내용이 있을 때만 쓴다. 배열은 검색 가치가 높은 것부터 담는다. 전체 결과는 1,800자를 넘기지 않는다.
 
 필드
@@ -211,7 +211,7 @@ COMMUNITY_AUGMENTATION_SYSTEM_PROMPT = """너는 한국 웹소설 커뮤니티(�
 - characters: 글·댓글·캡쳐에 실제로 적힌 등장인물의 이름이나 호칭을 표기 그대로 쓴다. 줄여 적힌 이름을 정식 이름으로 고치지 않는다. 신체 부위·성적 은어·비속어·사물·일반 명사처럼 사람이 아닌 말, 인물인지 분명하지 않은 말, 이 작품의 주인공과 견주는 상대로만 나온 이름은 절대 넣지 않는다.
 - character_notes: "인물명: 내용" 형식으로 그 인물의 역할·관계·평판을 한 문장으로 쓴다. 인물명은 characters에 쓴 표기와 같아야 하며, 한 항목에는 한 인물만 쓴다. 이름만 나오고 설명할 내용이 없는 인물은 뺀다.
 - scene_or_dialogue_summary: 작품 속 장면이나 대화가 언급되거나 캡쳐되었으면 누가 무엇을 하고 어떤 말을 주고받는지 2~3문장으로 쓴다. 없으면 null이다.
-- captured_excerpt_highlights: captures의 ocr_text에서 검색에 쓸 만한 구절을 글자 그대로 옮긴다. 고치거나 잇지 않는다. 화면 메뉴나 광고 문구는 뺀다. 보통 1~4개면 충분하다.
+- captured_excerpt_highlights: captures의 ocr_text에서 검색에 쓸 만한 구절을 글자 그대로 옮긴다. 고치거나 잇지 않는다. 화면 메뉴·광고·목록 헤더·배지·작가명은 뺀다. 보통 1~4개면 충분하다.
 - natural_search_queries: 이 글을 찾을 이용자가 입력할 만한 검색 문장을 반드시 3~6개 쓴다. 위 필드에 정리한 내용만 쓴다.
   작품명을 모르는 이용자가 소재, 장면, 인물 관계, 평판을 설명하는 문장을 최소 3개 먼저 쓴다(예: "의뢰인의 정체를 모른 채 돕는 유리 장인 이야기", "조난자와 종지기가 가까워지는 소설"). 작품명이나 약칭을 넣은 질의는 그 뒤에 2개까지만 쓴다. 작품명이나 약칭만 단독으로 적은 질의는 절대 쓰지 않는다.
 - spoiler_level: 결말·반전·주요 사건을 밝히면 major, 초반이나 사소한 내용이면 mild, 내용 노출이 없으면 none, 알 수 없으면 unknown이다.
@@ -239,6 +239,7 @@ class EnrichmentResult:
     micro_tags: List[str] = field(default_factory=list)
     sentiment_profile: Optional[SentimentProfile] = None
     is_nsfw: Optional[bool] = None
+    queries_backfilled: bool = False  # 질의를 보충해도 원래 검증 대상이던 초안은 계속 대조한다.
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -273,7 +274,10 @@ _INPUT_MARK = re.compile(
     + "|".join(_INPUT_NAMES) + r")(?:\.title)?(?![A-Za-z0-9_]))([와는가를로](?![가-힣]))?")
 _AFTER_FINAL_CONSONANT = {"와": "과", "는": "은", "가": "이", "를": "을", "로": "으로"}
 # 대괄호 없이 옮겨 적은 화자 태그(댓글러A, 댓글러27, 글쓴이(확인) 등).
-_SPEAKER_TAG = re.compile(r"댓글러(?:[A-Z](?![A-Za-z])|\d{1,3}(?![\d명])|\(유동\))|(글쓴이)\((?:확인|동일닉)\)")
+_SPEAKER_TAG = re.compile(
+    r"댓글러(?:[A-Z](?![A-Za-z])|\d{1,3}(?![\d명])|\(유동\))|동일닉댓글러\(글쓴이 미확인\)|"
+    r"글쓴이\(동일닉\)|(글쓴이)\(확인\)"
+)
 # 판정 과정에서만 쓰는 호칭. 바로 뒤에 작품명이 따옴표로 나오면 호칭 없이 작품명만 남긴다.
 _INTERNAL_WORK = re.compile(
     r"(?<![가-힣])(?:(?:이|이미|해당|최종)\s+)?(?:확정(?:된|한)?|후보|입력(?:된|한)?|제공(?:된|한)?|주어진)\s*작품(?!들)"
@@ -309,6 +313,11 @@ _UI_ONLY_EXCERPT_RE = re.compile(
     re.I,
 )
 _AUTHOR_LABEL_EXCERPT_RE = re.compile(r"^(?:작가(?:명)?|저자|지은이)\s*[:·|]?\s*(.+)$")
+_CARD_BADGE_RE = re.compile(r"^(?:\[독점\]|(?:UP|PLUS|NEW|HOT|19\s*PLUS|독점)\b)", re.I)
+_CARD_TOKEN_RE = re.compile(
+    r"\b(?:UP|PLUS|NEW|HOT|19(?:\s*PLUS)?|독점|연재|완결|웹소설|NOVEL|\d+\s*화)\b|[|·/:\[\]()]",
+    re.I,
+)
 _RATIONALE_CHANNEL_RE = re.compile(r"(제목|본문|댓글|캡[쳐처])(의|에서)([^.!?'\n\"‘“]{0,24}['‘\"“]([^'’\"”]{2,60})['’\"”])")
 _RATIONALE_ALIAS_RE = re.compile(
     r"['‘\"“]([^'’\"”]{2,30})['’\"”][은는이가]?\s+[^.!?\n]{0,40}(?:줄여\s*부르는\s*말|약칭|별칭)"
@@ -348,6 +357,35 @@ def _drop_input_marks(text: Any, source: str = "") -> str:
         return speaker_map.get(match[0], "댓글 작성자") if use_distinct else "댓글 작성자"
 
     return _SPEAKER_TAG.sub(replace_speaker, cleaned)
+
+
+def _is_ui_or_meta_excerpt(h_clean: str, title_key: str, author_keys: Set[str]) -> bool:
+    """작품명·작가명 단독 표기와 플랫폼 목록 카드의 배지·회차 정보를 제외한다."""
+    h_key = norm_compact(h_clean)
+    if not h_key or h_key == title_key or h_key in author_keys or _UI_ONLY_EXCERPT_RE.match(h_clean):
+        return True
+    label = _AUTHOR_LABEL_EXCERPT_RE.match(h_clean)
+    if label and (len(h_clean) <= 32 or norm_compact(label.group(1)) in author_keys):
+        return True
+    # 닫는 대괄호 뒤에 공백이 오면 단어 경계가 없으므로 대괄호 자체로 헤더를 판별한다.
+    if h_clean.upper().startswith("[NOVEL]"):
+        return True
+    badge = _CARD_BADGE_RE.match(h_clean)
+    if not badge:
+        return False
+    # OCR이 모음 ㅣ를 구분자 |로 읽기도 한다. 카드 비교에만 두 글자를 모두 무시한다.
+    card = h_clean[badge.end():]
+    rest = norm_compact(_CARD_TOKEN_RE.sub(" ", card)).replace("ㅣ", "")
+    title = title_key.replace("ㅣ", "")
+    authors = {key.replace("ㅣ", "") for key in author_keys} - {""}
+    if not rest or rest in authors or rest in title or (title and title in rest):
+        return True
+    if len(h_clean) > 45:
+        return False
+    # 짧은 카드에서는 제목 자체에 [독점] 등 배지가 포함된 경우도 대조한다.
+    card_key = norm_compact(card).replace("ㅣ", "")
+    return (bool(title and title in card_key) or any(author in card_key for author in authors)
+            or bool(re.search(r"\d+\s*화\b", card)))
 
 
 def _extract_verbatim_from_ocr(quote: str, raw_ocr_texts: Sequence[str]) -> Optional[str]:
@@ -461,10 +499,7 @@ def _grounded_notes(notes: Iterable[str], grounded: Callable[[Any], bool]) -> It
 
 
 def _search_queries(values: Sequence[str], names: Sequence[str]) -> List[str]:
-    """작품명이나 별칭만 적은 질의는 빼고, 그 이름이 들어간 질의는 앞의 2개만 남긴다.
-
-    모든 질의가 걸러지면 첫 질의 하나는 남긴다.
-    """
+    """작품명이나 별칭만 적은 질의는 빼고, 그 이름이 들어간 질의는 앞의 2개만 남긴다."""
     queries = _unique(values, len(values), SEARCH_QUERY_LEN)
     keys = {norm_compact(name) for name in names}
     kept: List[str] = []
@@ -477,7 +512,47 @@ def _search_queries(values: Sequence[str], names: Sequence[str]) -> List[str]:
             if titled > TITLED_QUERIES_MAX:
                 continue
         kept.append(query)
-    return (kept or queries[:1])[:SEARCH_QUERIES_MAX]
+    return kept[:SEARCH_QUERIES_MAX]
+
+
+def _backfill_queries(
+    queries: List[str], *, topic: str, elements: Sequence[str], characters: Sequence[str],
+    names: Sequence[str], sources: Sequence[str],
+) -> List[str]:
+    """한 출처에서 확인한 표현으로만 글을 찾는 질의를 만든다. 인물 관계나 작품 설정은 추론하지 않는다."""
+    if len(queries) >= SEARCH_QUERIES_MIN:
+        return queries
+    # 독자의 재독 희망이나 가정만으로는 작품의 소재를 검색어로 만들지 않는다.
+    evidence = [line.strip() for source in sources for line in re.split(r"(?<=[.!?。])\s+|\n+", source)
+                if line and not re.search(r"면\s*좋겠|(?:다시|또|계속)\s*(?:보|읽)고\s*싶", line)]
+    folded = [line.casefold() for line in evidence]
+    name_keys = {norm_compact(name) for name in names}
+    clues = _unique([*characters, *elements], CHARACTERS_MAX + STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN)
+    clues = [clue for clue in clues if norm_compact(clue) not in name_keys
+             and any(_name_written(clue, line) for line in folded)]
+    candidates = []
+    # 요약은 의역될 수 있다. 실제 한 문장이 원문에도 적혀 있을 때만 그 문장을 인용한다.
+    for sentence in re.split(r"(?<=[.!?。])\s+", topic):
+        key = norm_compact(sentence)
+        if len(key) >= 4 and key not in name_keys and sentence in evidence:
+            candidates.append(f"‘{sentence}’라는 문구가 나오는 웹소설 게시글")
+    # 아직 쓰지 않은 단서를 우선한다. 단서 하나를 작품명 유무만 바꿔 두 번 더하지 않는다.
+    used = [norm_compact(query) for query in queries]
+    covered = {clue for clue in clues if any(norm_compact(clue) in query for query in used)}
+    title = names[0] if names else ""
+    titled = any(_name_written(name, query.casefold()) for query in queries for name in names)
+    for clue in sorted(clues, key=lambda c: c in covered):
+        with_title = f"{clue} 이야기가 나온 「{title}」 관련 글"
+        if title and not titled and clue in covered and len(with_title) <= SEARCH_QUERY_LEN:
+            candidates.append(with_title)
+            titled = True
+        else:
+            candidates.append(f"{clue}에 대해 이야기한 웹소설 게시글")
+    if len(clues) >= 2 and any(all(_name_written(c, line) for c in clues[:2]) for line in folded):
+        candidates.append(f"{clues[0]} 이야기에 {clues[1]}도 함께 언급된 웹소설 게시글")
+    # 제목·약칭 상한과 중복 규칙을 기존 질의까지 합쳐 적용하고, 문장을 잘라 새 의미를 만들지 않는다.
+    additions = [q for q in candidates if len(q) <= SEARCH_QUERY_LEN]
+    return _search_queries([*queries, *additions], names)[:SEARCH_QUERIES_MIN]
 
 
 def _clip_middle(text: str, limit: int) -> str:
@@ -493,26 +568,31 @@ def _note(stage_notes: Sequence[str], prefix: str) -> str:
                  if isinstance(line, str) and line.startswith(prefix)), "")
 
 
-def _captures(image_catalog: Optional[Sequence[Mapping[str, Any]]], ocr: str = "") -> List[Dict[str, str]]:
-    """이미지별 전사와 장면 설명. 디시콘·로딩 아이콘·비텍스트 밈/단순 삽화는 제외하고, 기록이 없으면 입력 OCR 하나로 대신한다."""
-    captures = []
+def _capture_sources(
+    image_catalog: Optional[Sequence[Mapping[str, Any]]], ocr: str,
+) -> Iterable[Mapping[str, Any]]:
+    """디시콘·로딩 아이콘·비텍스트 이미지를 제외하고, 이미지 기록이 없을 때만 통합 OCR을 쓴다."""
     for item in image_catalog or ():
         url = str(item.get("url") or item.get("image_url") or "")
         if url and (is_emoticon_url(url) or is_loading_placeholder_url(url)):
             continue
-        kind = str(item.get("image_kind") or "")
-        if kind in _NON_TEXT_IMAGE_KINDS:
-            continue
+        if str(item.get("image_kind") or "") not in _NON_TEXT_IMAGE_KINDS:
+            yield item
+    if not image_catalog and str(ocr or "").strip():
+        yield {"ocr_text": ocr}
+
+
+def _captures(image_catalog: Optional[Sequence[Mapping[str, Any]]], ocr: str = "") -> List[Dict[str, str]]:
+    """UEV 대체 경로용 이미지별 전사와 장면 설명."""
+    captures = []
+    for item in _capture_sources(image_catalog, ocr):
         entry = {
-            "image_kind": kind,
+            "image_kind": str(item.get("image_kind") or ""),
             "ocr_text": _clip_middle(item.get("ocr_text") or "", CAPTURE_MAX),
             "visual_summary": _clean(item.get("visual_summary"), 300),
         }
         if entry["ocr_text"] or entry["visual_summary"]:
             captures.append(entry)
-    # image_catalog가 실제로 존재하면(디시콘·로딩·단순 삽화만 있어 걸러진 경우 포함) 평탄화된 ocr 문자열로 되돌리지 않는다.
-    if not image_catalog and str(ocr or "").strip():
-        captures.append({"image_kind": "", "ocr_text": _clip_middle(ocr, CAPTURE_MAX), "visual_summary": ""})
     return captures
 
 
@@ -661,6 +741,7 @@ def parse_enrichment_response(
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     obj = json.loads(raw, object_pairs_hook=_unique_object)
+    has_query_field = isinstance(obj, dict) and "natural_search_queries" in obj
     if isinstance(obj, dict):
         obj = {**_V2_DEFAULTS, **obj}
     _check(obj, COMMUNITY_AUGMENTATION_SCHEMA, "$")
@@ -714,32 +795,41 @@ def parse_enrichment_response(
     # 이름과 발췌는 원문에 있는지 코드로 확인한다. 요약 문장은 표현이 달라 확인할 수 없어 프롬프트로만 제한한다.
     characters = _unique((c for c in obj["characters"] if named(c)), CHARACTERS_MAX, CHARACTER_LEN)
     # 발췌는 텍스트 캡처 이미지 한 장 안에 그대로 있어야 하며, 제목·작가명 단독이나 UI 메타 줄은 버린다.
-    verbatim_highlights: List[str] = []
+    highlights: List[str] = []
+    highlight_keys: Set[str] = set()
     for h in obj["captured_excerpt_highlights"]:
         h_clean = _clean(h, HIGHLIGHT_LEN)
-        h_key = norm_compact(h_clean)
-        author_label_m = _AUTHOR_LABEL_EXCERPT_RE.match(h_clean)
-        if (not h_key or h_key == title_key or h_key in author_keys
-                or _UI_ONLY_EXCERPT_RE.match(h_clean)
-                or (author_label_m and (len(h_clean) <= 32 or norm_compact(author_label_m.group(1)) in author_keys))):
+        if _is_ui_or_meta_excerpt(h_clean, title_key, author_keys):
             continue
         exact_slice = _extract_verbatim_from_ocr(h_clean, raw_text_ocrs)
-        if exact_slice:
-            verbatim_highlights.append(exact_slice)
-    highlights = _unique(verbatim_highlights, HIGHLIGHTS_MAX, HIGHLIGHT_LEN)
+        if not exact_slice or len(exact_slice) > HIGHLIGHT_LEN:
+            continue
+        # _unique는 줄바꿈도 공백으로 바꾸므로 중복 판정에만 정규화한 키를 쓴다.
+        key = norm_compact(exact_slice)
+        if key not in highlight_keys:
+            highlights.append(exact_slice)
+            highlight_keys.add(key)
+            if len(highlights) == HIGHLIGHTS_MAX:
+                break
     notes = _unique(_grounded_notes(phrases("character_notes"), named), CHARACTER_NOTES_MAX, CHARACTER_NOTE_LEN)
     # 공식 제목에만 있고 원문(제목·본문·댓글)과 텍스트 캡처에 전혀 안 나온 단어('미궁', '다크 판타지' 등)는 소재에서 뺀다.
-    all_source_compact = norm_compact(
-        "\n".join([str(fields.get("title") or ""), str(fields.get("body") or ""), *(str(c) for c in comments), *raw_text_ocrs])
-    )
+    sources = [str(fields.get("title") or ""), str(fields.get("body") or ""), *(str(c) for c in comments), *raw_text_ocrs]
+    all_source_compact = norm_compact("\n".join(sources))
     raw_elements = [
         el for el in phrases("story_elements")
         if not (title_key and len(norm_compact(el)) >= 2 and norm_compact(el) in title_key
                 and norm_compact(el) not in all_source_compact)
     ]
     elements = _unique(raw_elements, STORY_ELEMENTS_MAX, STORY_ELEMENT_LEN)
-    queries = _search_queries(phrases("natural_search_queries"), [str(work_title or ""), *_names(aliases, 12)])
     topic = prose("topic_summary", TOPIC_LEN)
+    work_names = [str(work_title or ""), *_names(aliases, 12)]
+    queries = _search_queries(phrases("natural_search_queries"), work_names)
+    original_query_count = len(queries)
+    # v1 응답에는 질의 필드 자체가 없으므로 기존 빈 배열 계약을 유지한다.
+    if has_query_field and original_query_count < SEARCH_QUERIES_MIN:
+        queries = _backfill_queries(
+            queries, topic=topic, elements=elements, characters=characters, names=work_names, sources=sources,
+        )
     scene = prose("scene_or_dialogue_summary", SCENE_LEN) or None
     raw_rationale = prose("identification_rationale", RATIONALE_LEN)
     rationale = _fix_rationale_channels(raw_rationale, fields, "\n".join(raw_text_ocrs)) or None
@@ -818,6 +908,7 @@ def parse_enrichment_response(
         micro_tags=_unique(obj["micro_tags"], MICRO_TAGS_MAX, 30),
         sentiment_profile=SentimentProfile(**obj["sentiment_profile"]),
         is_nsfw=obj["is_nsfw"],
+        queries_backfilled=len(queries) > original_query_count,
     )
 
 
@@ -975,7 +1066,13 @@ class CommunityContentEnricher:
 
         ocr = str(fields.get("ocr") or "")
         try:
-            captures = _captures(image_catalog, ocr)
+            # 모델에는 OCR만 전달한다. 생략 부호 양쪽을 잇는 발췌를 막기 위해 파서는 이미지별 원문과 대조한다.
+            captures = [
+                {"image_kind": str(item.get("image_kind") or ""), "ocr_text": text}
+                for item in _capture_sources(image_catalog, ocr) if (text := str(item.get("ocr_text") or "").strip())
+            ]
+            comments = str(fields.get("comment_thread") or fields.get("comments") or "")
+            comments = comments.replace("· 글쓴이(동일닉)]", "· 동일닉댓글러(글쓴이 미확인)]")
             answer = "\n".join(_unique(str(fields.get("author_title_answer") or "").splitlines(), 4, 160))
             payload = {
                 "confirmed_work": {
@@ -988,10 +1085,10 @@ class CommunityContentEnricher:
                 "post": {
                     "title": str(fields.get("title") or "")[:300],
                     "body": _clip_middle(fields.get("body") or "", BODY_MAX),
-                    "comments": _clip_middle(fields.get("comment_thread") or fields.get("comments") or "", COMMENTS_MAX),
+                    "comments": _clip_middle(comments, COMMENTS_MAX),
                     **({"author_title_answer": answer} if answer else {}),
                 },
-                "captures": captures,
+                "captures": [{**entry, "ocr_text": _clip_middle(entry["ocr_text"], CAPTURE_MAX)} for entry in captures],
             }
             messages = [{"role": "system", "content": COMMUNITY_AUGMENTATION_SYSTEM_PROMPT},
                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]

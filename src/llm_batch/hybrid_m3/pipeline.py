@@ -2127,24 +2127,29 @@ def _identification_hint(
     decision: Optional[Mapping[str, Any]] = None,
     work_title: str = "",
 ) -> str:
-    """Stage 2가 식별 이유를 풀어 쓸 재료: 코드 검증 채널 팩트, UEV 대조의 글 쪽, 근거 인용."""
+    """Stage 2가 식별 이유를 풀어 쓸 재료: 코드가 검증한 채널 팩트와 원문에 실제로 있는 근거 인용.
+
+    상류 UEV의 자유 서술(`uev_compare`, `uev_topic`)은 모델이 지어낸 요약이라 Stage 2가 원문처럼 옮겨 적는다.
+    그래서 `stage_notes`는 호출 계약으로만 받고 읽지 않는다. `fields`가 있으면 원문 채널에 없는 인용도 버린다.
+    """
     parts: List[str] = []
     if fields is not None:
         parts.extend(_verified_channel_facts(fields, decision, work_title))
     elif identity.reason:
-        parts.append(identity.reason)
-    compare = next((n.split("=", 1)[1] for n in reversed(stage_notes) if n.startswith("uev_compare=")), "")
-    if side := _compare_post_side(compare):
-        parts.append("글 요약: " + side)
+        # 원문 채널이 없는 호환 경로. 판정 이유에 섞인 `공식:` 구간은 글에 적힌 내용이 아니므로 뗀다.
+        parts.append(_compare_post_side(identity.reason))
     quote = (identity.evidence.source_text if identity.evidence else "") or ""
     if quote:
         q_label = "댓글" if identity.evidence.found_in_comment else "글"
         if fields is not None:
             q_key = norm_compact(quote)
             matched = [label for key, label in _HINT_CHANNELS if q_key and q_key in norm_compact(str(fields.get(key) or ""))]
-            if len(matched) == 1:
+            if not matched:
+                quote = ""
+            elif len(matched) == 1:
                 q_label = matched[0]
-        parts.append(f"{q_label} 인용: {quote[:80]}")
+        if quote:
+            parts.append(f"{q_label} 인용: {quote[:80]}")
     return " / ".join(p for p in parts if p)
 
 
