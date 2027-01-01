@@ -2,14 +2,14 @@
 
 > 현재 상태는 [현재 상태 문서](CURRENT_STATUS_KO.md)를 따른다. 날짜별 기록과 `out/`·`logs/` 링크는 로컬 보존 자료이며 Git checkout에 포함되지 않을 수 있다.
 
-## 2027-01-01 KST · 1안 신뢰성·가드 패치 및 1만 건 v3 실전 착수
+## 2027-01-01 KST · 1안 신뢰성·가드 패치 및 1만 건 v3 실전 완료
 
-**1안 패치(`5ac22a7d8`) 회귀·재생·원격 푸시 완료 및 1만 건 v3 실전 실행(`run_id=20270101_034756_023363`) 기동 확인(진행 중).** Fresh24 v4에서 드러난 Stage 2.5 무음 잘림(4/19건)·비표적 UI 2종·중복 채널·미확인 동일닉 오귀속을 코드로 보강한 뒤 `origin/main`에 푸시(`edd1ebd78..5ac22a7d8`)하고, 사용자 지시(`1안 3안`)에 따라 댓글 포함 1만 건 v3 배치를 상시 대시보드 `127.0.0.1:18899`에 연동해 시작했다.
+**1안 패치(`5ac22a7d8`) 회귀·재생·원격 푸시 완료 및 댓글 포함 1만 건 v3 실전 실행(`run_id=20270101_034756_023363`) `10,000/10,000` 완료·실패 `0`건(`65,147.23초`).** 실행·안정성·Stage 2.5 무음 잘림 해소 GO, 의미 품질은 `semantic_approval=NOT_EVALUATED`(W09 `G3` GO 미주장)이며 Pickvel 하이브리드 색인(원문·댓글·OCR + Stage 2/2.5 `vector_document` + `stage25_status`)을 위한 실험적 증강 산출물이다.
 
 ### 1. 1안 패치(`5ac22a7d8`) 구현·회귀·재생 검증
 
 - **수정 범위**: [`content_enrichment.py`](../../src/llm_batch/hybrid_m3/content_enrichment.py)(SHA-256 `bd07faf2c4bb4821f934d7a5f6d40a71253a73e22702452c13f23a370587a4ff`) 및 [`test_hybrid_m3_vlm_and_augmentation.py`](../../tests/test_hybrid_m3_vlm_and_augmentation.py) (`models.py`·`pipeline.py`·`README.md` 미변경).
-  1. **Stage 2.5 신뢰성 보강**: `VERIFIER_MAX_TOKENS` `3072→5120` 상향, thinking 검증기 실패·잘림 시 비사고 폴백(`enable_thinking=False`, `VERIFIER_FALLBACK_MAX_TOKENS=1024`) 1회 재시도, `needs_fix` 보정본 1회 비사고 재검사, 및 `apply_enrichment()`에서 `analysis.notes`에 `stage25_status=<ok|fallback_nonthinking_ok|repaired_rechecked_ok|fallback_repaired_rechecked_ok|repaired_recheck_warn|repaired_unrechecked|repair_failed_unverified|unverified_error|skipped_low_risk>` 명시 기록(실패 시 `logger.warning`).
+  1. **Stage 2.5 신뢰성 보강**: `VERIFIER_MAX_TOKENS` `3072→5120` 상향, thinking 검증기 실패·잘림 시 비사고 폴백(`enable_thinking=False`, `VERIFIER_FALLBACK_MAX_TOKENS=1024`) 1회 재시도, `needs_fix` 보정본 1회 비사고 재검사, 및 `apply_enrichment()`에서 `analysis.notes`에 `stage25_status=<...>` 명시 기록(실패 시 `logger.warning`).
   2. **비표적 발췌 2종 차단**: `_EDITION_TAG_RE`(`[(단행본|연재|완결|독점|개정판|합본|외전 포함|무삭제|19금|15금|완)]`) 제거 후 제목·작가 키 일치 시 차단(`#9428124`) + `_UI_ONLY_EXCERPT_RE`에 `장편소설`/`단편소설`/`역사(판타지)` 표지 부제 추가(`#11504273`).
   3. **식별 근거 채널 중복 정리**: `_fix_rationale_channels` 말미에 같은 채널 중복 연결(`본문과 본문에서`, `글과 글에서` 등 `#10026524`) 축약.
   4. **미확인 동일닉 OP 오귀속 가드**: `_guard_unverified_op_attribution`으로 `글쓴이(동일닉)` 댓글만 있는 글에서 댓글 전용 근거 문장 또는 `"글쓴이는 댓글에서"` 표현을 `"한 댓글 작성자는 ..."`으로 결정론 교정(`#11504273`, 본문 발언·`글쓴이(확인)` 보존).
@@ -18,22 +18,38 @@
   - Python `pytest` (`test_hybrid_m3_vlm_and_augmentation.py`, Wave 32/48/49/50, 대시보드 3종, `test_expert_main_input_loader.py`): **2,701 passed, 1 skipped, 85 subtests passed, 0 failed** (32.10초).
   - 공식 8회차 저장본 재생(`verify_8run_replay.py`, W44–W50 + M4): **7,900행 / 345,100필드 차이 0건**.
   - Node `tests/*.test.cjs` 5개 파일: **152 passed, 0 failed, 3 skipped**.
-  - `git diff --check`: 종료 0. 보호 DB 5종 SHA-256 전부 일치·SQLite 사이드카 0개, `README.md` SHA-256 `bffe1a230812cdb9954700dd2037a4c5b9f84e2bf3bcca0752f664974ec86192` 불변.
+  - `git diff --check`: 종료 0.
 
-### 2. 1만 건 v3 실전 실행 착수 및 대시보드 18899 연결 근거 (진행 중)
+### 2. 1만 건 v3 실전 완료 결과 및 v1 · v2 · v3 비교
 
-- **실행 식별·인프라·포트·PID**:
-  - `run_id=20270101_034756_023363`, `git_head=5ac22a7d810f227fc6a8b5bdf778eeed4d590251`, 시작 시각 `2026-12-31T18:47:53Z` (`2027-01-01 03:47:53 KST`).
+- **실행 식별·포트·PID·연결 근거**:
+  - `run_id=20270101_034756_023363`, `git_head=5ac22a7d810f227fc6a8b5bdf778eeed4d590251`, 시작 `2026-12-31T18:47:53Z` → 종료 `2027-01-01T12:53:42Z` (**`65,147.23초`**, `returncode=0`, `large_run_complete=true`).
   - 입력: [`input_10000_with_comments.jsonl`](../../out/test_run_10000_v2_20261227/input_10000_with_comments.jsonl) (원글 **10,000건**, 댓글 보유 **7,525건**, 총 댓글 **35,050건**, 이미지 포함 **5,277건**).
-  - 출력: `out/test_run_10000_v3_20270101/results_10000_v3.json` (실험적 Pickvel 하이브리드 색인용: 원문·댓글·OCR + Stage 2/2.5 `vector_document` + `stage25_status` 동시 보존, W09 `G3` GO 미주장).
-  - 상시 대시보드: **`http://127.0.0.1:18899`** (`standalone=true`, **`dashboard_pid=136604`**, `/api/health` HTTP 200).
+  - 출력: [`results_10000_v3.json`](../../out/test_run_10000_v3_20270101/results_10000_v3.json) (`760,862,064`바이트, **725.6 MiB**), [`results_10000_v3_manifest.json`](../../out/test_run_10000_v3_20270101/results_10000_v3_manifest.json), [`SUMMARY_10K_V3.json`](../../out/test_run_10000_v3_20270101/SUMMARY_10K_V3.json).
+  - 상시 대시보드: **`http://127.0.0.1:18899`** (`standalone=true`, **`dashboard_pid=136604`**, `/api/health` HTTP 200, `/api/status` `COMPLETED 10,000/10,000`, `/api/runs` 1순위 `run_9028ff42b55106e04977d2f1fec296b4`).
   - 실행 프로세스: `wrapper_pid=146780`, `expert_pid=55820`, `resources.pid=141976`, 요청/실효 병렬 **12/12**, `LLM_HTTP_MAX_CONCURRENCY=2`, `M3_VERIFIER_MODE=unified_uev`, `M3_STAGE2_CLAIM_VERIFIER=1`, `VLM=True`, `OCR=True`, `content_enrichment=True`, MCP 샤드 `3333..3344` **12/12 OK**.
-- **연결 로그 근거**:
-  - [`PROCESS_test10000_v3.json`](../../out/test_run_10000_v3_20270101/PROCESS_test10000_v3.json) (`status="RUNNING"`, 보호 DB 5종 `pre_db_hashes` 기록).
-  - [`expert_stderr.log:9`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L9): `[expert_main] 외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899 (내장 대시보드 생략)`.
-  - [`expert_stderr.log:14`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L14): `[expert_main] input_post_count=10000 input_posts_with_comments_count=7525 input_total_comments_count=35050`.
-  - [`expert_stderr.log:39`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L39): `[expert_main] 검색 서버 헬스체크 완료: ok=12/12 (checked=12, required_ok=12)`.
-  - `/api/status` 실시간 확인: `batch_running=true`, `total_posts=10000`, `parallel_count=12`, W0–W11 활성·LLM 스트리밍 동작·오류 0건.
+  - 연결 로그 근거: [`PROCESS_test10000_v3.json`](../../out/test_run_10000_v3_20270101/PROCESS_test10000_v3.json)(`status="COMPLETED"`, `db_hashes_unchanged=true`, `db_sidecars=[]`), [`expert_stderr.log:9`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L9) (`외부 대시보드 감지 → 포워딩: http://127.0.0.1:18899`), [`expert_stderr.log:14`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L14) (`input_post_count=10000 ... input_total_comments_count=35050`), [`expert_stderr.log:39`](../../out/test_run_10000_v3_20270101/expert_stderr.log#L39) (`ok=12/12`).
+
+| 지표 | 1만 건 v1 (12-24, 댓글 0건) | 1만 건 v2 (12-28, Stage 2만) | 1만 건 v3 (01-01, Stage 2.5+1안) |
+|---|---|---|---|
+| 완료 / 실패 / 소요 | 9,991 / 0 / 18,529.2초 | 10,000 / 0 / 35,254.3초 | **10,000 / 0 / 65,147.2초** |
+| 발행 (`published`) | 1,535건 | 1,714건 | **1,758건** (+44 vs v2, W03 P3 `#9145666` 포함) |
+| Work `tier1_auto` / Product `tier1_auto` | 1,295 / 1,138 | 1,287 / 1,135 | **1,287 / 1,130** |
+| 1화 배지 (`lastVolumeUpdateDate`) | 1,027 (0) | 1,024 (0) | **1,017 (0)** |
+| OCR 단독 양쪽 `tier2_review` 격리 | — (VLM OFF) | 145 / 145 (100%) | **201 / 201 (100%)** |
+| `dccon.php` VLM 차단 / 카탈로그 유입 | — | 미차단 (701장 소모) | **677글 선제 차단 / 카탈로그 0건** |
+| `llm_stage2:ok` (비공개 증강) | — | 1,702 / 1,714 (0) | **1,747 / 1,758 (99.37%, 비공개 0)** |
+| `vector_document` 평균 / 중앙값 | 34.8자 (v1) | 469.8자 / 455.0자 | **479.9자 / 456자** (최대 1,249자) |
+| `queries < 3` 비율 | — | 676 / 1,702 (39.72%) | **101 / 1,747 (5.78%, -85.1%)** |
+| `c1`–`c5`·내부말투·문자깨짐·중복채널 | `c1` 209건 | 0 / 0 / 0 / — | **0 / 0 / 0 / 0** |
+| `stage25_status` `unverified_error` | — | — (Stage 2.5 OFF) | **0 / 1,747 (0.00%)** |
+
+- **`stage25_status` 전수 분포 (`llm_stage2:ok` 1,747건, 누락 0건)**:
+  - `ok` **1,002건 (57.36%)** · `repaired_rechecked_ok` **485건 (27.76%)** · `repaired_recheck_warn` **136건 (7.78%)** · `skipped_low_risk` **89건 (5.09%)** · `fallback_nonthinking_ok` **29건 (1.66%)** · `fallback_repaired_rechecked_ok` **4건 (0.23%)** · `repair_failed_unverified` **1건 (0.06%)** · `repaired_unrechecked` **1건 (0.06%)** · **`unverified_error` 0건 (0.00%)**.
+- **표본·안전성·대시보드 725.6 MiB 이력 API 검증**:
+  - `classify_row` 등급 재계산 차이 **0 / 10,000건**, 보호 DB 5종 SHA-256 전부 일치·SQLite 사이드카 **0개**, `README.md` SHA-256 `bffe1a230812cdb9954700dd2037a4c5b9f84e2bf3bcca0752f664974ec86192` 불변.
+  - 주요 확인 글: `#9145666`(「[히로아카] 핏빛 연가와 패배자의 커튼콜」 W03 P3 `tier2_review`, `stage25_status=ok`, 600자·질의 3개), `#9526467`(「갓 오브 블랙필드」 발행, `repaired_recheck_warn`, 761자·질의 4개), `#9981256`·`#8323735`(양쪽 `tier1_auto`, `stage25_status=ok`), `#10855962`(「괴담 호텔 탈출기」 무음 잘림 해소 `repaired_rechecked_ok`·540자, 단 26B 모델 반어 오독 잔존 확인).
+  - 대시보드 `18899` (`PID 136604`) 725.6 MiB 이력 API(`run_9028ff42b55106e04977d2f1fec296b4`): `?summary=1` **108.8ms**, `/results?filter=relevant` **50.9ms**, `/results?q=드래곤` **73.8ms**(24건), `/posts/9145666` **62.1ms**, `/posts/10855962` **60.3ms**, `/post_log/9145666` **176.0ms**(137줄), 전원 HTTP 200.
 
 ## 2026-12-31 KST · Fresh24 v4 미노출 24건 Claude Opus 5.6 · GPT-6.3-Astra 이중 재검증
 
